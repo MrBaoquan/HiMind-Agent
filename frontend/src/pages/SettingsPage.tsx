@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { PersonalImPanel } from '../components/PersonalImPanel';
 import { agentApi, type AgentBackupExportReport, type AgentBackupInspectReport, type AgentBackupRestoreReport, type AgentBackupScope, type AgentUpdateStatus, type ApprovalSettings, type ConnectorStateItem, type DashboardAuthorizationProgress, type DashboardIdentityStatus, type EngineInstallation, type GithubAccountStatus, type GithubAppAuthorization, type GithubAppInstallation, type LogItem, type LoginState, type RemoteClientOverview, type RemoteClientStatus, type RemoteClientVendor, type RemoteExecutionSettings, type SvnConnection, type SvnConnectionInput, type UnityEditorSettings, type WorkbenchConnection, type WorkbenchConnectionsSnapshot, type WorkbenchProbe } from '../services/agentApi';
-import { Bell, BellOff, Bot, Check, CheckCircle2, ChevronDown, Clock3, Database, Download, ExternalLink, FolderOpen, Github, Globe2, Inbox, KeyRound, Link2, LockKeyhole, LogIn, Monitor, MoreHorizontal, PencilLine, PlugZap, Power, RefreshCw, RotateCcw, ScanSearch, Search, ShieldAlert, ShieldCheck, ShieldX, Trash2, UnlockKeyhole, Wrench, X } from 'lucide-react';
+import { Bell, BellOff, Bot, Check, CheckCircle2, ChevronDown, Download, ExternalLink, FolderOpen, Github, Inbox, KeyRound, Link2, LockKeyhole, LogIn, Monitor, MoreHorizontal, PencilLine, PlugZap, Power, RefreshCw, RotateCcw, ScanSearch, Search, ShieldAlert, ShieldCheck, ShieldX, Trash2, UnlockKeyhole, Wrench, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { copyText } from '../lib/clipboard';
 import { useConfirm } from '../components/ConfirmDialog';
@@ -18,7 +18,7 @@ import { localRuntimeMeta } from './runtimeProviderView';
 import { settingsRoute, settingsSectionMeta, settingsSectionTabFor, settingsSectionTabs, type SettingsSection, type SettingsTab } from '../settingsModel';
 import { AppearancePanel } from '../components/AppearancePanel';
 
-const BUILTIN_APPROVAL_RULES = new Set(['remote_connect', 'upload_code', 'upload_placeholder', 'controlled_operation', '*', 'risk:R1', 'risk:R2', 'risk:R3', 'risk:R4']);
+
 
 /** Tauri 拒绝时抛出的通常是字符串，这里统一取出可读原因，避免把真实失败原因盖成通用文案。 */
 function failureText(error: unknown, fallback: string) {
@@ -27,8 +27,8 @@ function failureText(error: unknown, fallback: string) {
   return fallback;
 }
 
-type ApprovalProfile = 'strict' | 'balanced' | 'relaxed' | 'trusted' | 'full_access' | 'silent_deny';
-type ApprovalRuleMode = 'inherit' | 'manual' | 'auto_approve' | 'auto_deny';
+type ApprovalProfile = 'standard' | 'full_access';
+
 
 function connectorAvailabilityLabel(availability: string) {
   if (availability === 'local') return '本机连接';
@@ -38,12 +38,8 @@ function connectorAvailabilityLabel(availability: string) {
 }
 
 const APPROVAL_PROFILE_OPTIONS = [
-  { value: 'strict', label: '更安全', description: '除单独授权外，受控操作都先确认', icon: ShieldAlert },
-  { value: 'balanced', label: '推荐', description: '查询预览自动执行，修改操作先确认', icon: ShieldCheck },
-  { value: 'relaxed', label: '少打扰', description: '查询和普通修改自动执行', icon: BellOff },
-  { value: 'trusted', label: '完全信任', description: '常规及高风险操作自动执行，最高风险仍确认', icon: KeyRound },
-  { value: 'full_access', label: '完全放行', description: '所有受控操作自动执行，含工作流步骤与最高风险操作', icon: UnlockKeyhole },
-  { value: 'silent_deny', label: '只执行已授权项', description: '其他受控请求直接拒绝，不弹审批', icon: ShieldX },
+  { value: 'standard', label: '标准（默认）', description: '可信工作区内日常开发自动执行；新影响确认一次后复用范围授权', icon: ShieldCheck },
+  { value: 'full_access', label: '完全放行', description: '所有本机审批自动通过，含安装、激活、工作流及定时任务', icon: UnlockKeyhole },
 ] satisfies ChoiceOption[];
 
 const APPROVAL_NOTIFICATION_OPTIONS = [
@@ -52,14 +48,7 @@ const APPROVAL_NOTIFICATION_OPTIONS = [
   { value: 'inbox', label: '仅审批中心', icon: Inbox },
 ] satisfies ChoiceOption[];
 
-const APPROVAL_RULE_OPTIONS = [
-  { value: 'inherit', label: '跟随整体' },
-  { value: 'manual', label: '每次确认' },
-  { value: 'auto_approve', label: '自动允许' },
-  { value: 'auto_deny', label: '自动拒绝' },
-] satisfies ChoiceOption[];
 
-const APPROVAL_CREATE_RULE_OPTIONS = APPROVAL_RULE_OPTIONS.filter(option => option.value !== 'inherit');
 
 export function SettingsPage({
   runtimeStatus,
@@ -94,7 +83,6 @@ export function SettingsPage({
   onOpenAiServices,
   onRemoteExecutionChange,
   onRemoteClientsChange,
-  onRuleChange,
   onApprovalProfileChange,
   onApprovalNotificationModeChange,
   onTimeoutChange,
@@ -124,8 +112,6 @@ export function SettingsPage({
   tab: requestedTab = null,
   onTabChange,
   onNavigateSection,
-  extensionAutoInstall,
-  onToggleExtensionAutoInstall,
 }: {
   settings: ApprovalSettings | null;
   remoteExecutionSettings: RemoteExecutionSettings | null;
@@ -159,7 +145,6 @@ export function SettingsPage({
   onOpenAiServices: () => void;
   onRemoteExecutionChange: (settings: RemoteExecutionSettings, fullAccessConfirmed?: boolean) => void;
   onRemoteClientsChange: (overview: RemoteClientOverview) => void;
-  onRuleChange: (requestType: string, mode: string) => void;
   onApprovalProfileChange: (profile: string, confirmed?: boolean, durationSeconds?: number) => void;
   onApprovalNotificationModeChange: (mode: string) => void;
   onTimeoutChange: (seconds: number) => void;
@@ -191,9 +176,6 @@ export function SettingsPage({
   tab?: SettingsTab | null;
   onTabChange?: (tab: SettingsTab) => void;
   onNavigateSection?: (section: SettingsSection, tab?: SettingsTab) => void;
-  /// 扩展开发偏好：构建成功后是否直接装到本机。
-  extensionAutoInstall: boolean;
-  onToggleExtensionAutoInstall: (next: boolean) => void;
 }) {
   const confirm = useConfirm();
   const route = settingsRoute({ section: requestedSection, tab: requestedTab });
@@ -218,9 +200,6 @@ export function SettingsPage({
   const [backupInspectReport, setBackupInspectReport] = useState<AgentBackupInspectReport | null>(null);
   const [backupRestoreReport, setBackupRestoreReport] = useState<AgentBackupRestoreReport | null>(null);
   const [pendingBackupRestore, setPendingBackupRestore] = useState(false);
-  const [approvalCapabilityId, setApprovalCapabilityId] = useState('');
-  const [approvalCapabilityMode, setApprovalCapabilityMode] = useState<Exclude<ApprovalRuleMode, 'inherit'>>('manual');
-  const exactApprovalRules = Object.entries(settings?.rules || {}).filter(([requestType]) => !BUILTIN_APPROVAL_RULES.has(requestType));
   const refreshConnectors = async () => {
     setConnectorFeedback('');
     try {
@@ -370,7 +349,6 @@ export function SettingsPage({
   const [editorFeedback, setEditorFeedback] = useState('');
   const [editorSaving, setEditorSaving] = useState(false);
   const [pendingRemoteRuntimeUnrestricted, setPendingRemoteRuntimeUnrestricted] = useState<RemoteExecutionSettings | null>(null);
-  const [pendingApprovalProfile, setPendingApprovalProfile] = useState<'trusted' | 'full_access' | null>(null);
   const [remoteClientDrafts, setRemoteClientDrafts] = useState<Record<RemoteClientVendor, string>>({ sunlogin: '', todesk: '' });
   const remoteClientDraftsInitialized = useRef(false);
   const [remoteClientBusy, setRemoteClientBusy] = useState<RemoteClientVendor | 'detect' | null>(null);
@@ -660,17 +638,14 @@ export function SettingsPage({
     if (enteringFullAccess) setPendingRemoteRuntimeUnrestricted(next);
     else onRemoteExecutionChange(next);
   };
-  const approvalProfile = (settings.profile === 'focus' ? 'balanced' : settings.profile || 'balanced') as ApprovalProfile;
-  const profileOption = APPROVAL_PROFILE_OPTIONS.find(option => option.value === approvalProfile) || APPROVAL_PROFILE_OPTIONS[1];
-  const exactRuleCount = exactApprovalRules.length;
-  const effectiveProfile = ['trusted', 'full_access'].includes(approvalProfile) && !settings.risk_acknowledged ? 'strict' : approvalProfile;
-  const effectiveModes = { ...fallbackEffectiveModes(effectiveProfile, settings.rules || {}), ...(settings.effective_modes || {}) };
+  const approvalProfile: ApprovalProfile = settings.profile === 'full_access' ? 'full_access' : 'standard';
+  const fullyActive = approvalProfile === 'full_access' && settings.effective_full_access === true;
   const changeApprovalProfile = (next: string) => {
-    if (next === 'trusted' || next === 'full_access') {
-      setPendingApprovalProfile(next);
+    if (next === 'full_access') {
+      onApprovalProfileChange('full_access', true, 0);
       return;
     }
-    onApprovalProfileChange(next, next === 'trusted');
+    onApprovalProfileChange(next, false);
   };
   const sectionMeta = settingsSectionMeta(section);
   const sectionTabs = settingsSectionTabs(section);
@@ -725,60 +700,25 @@ export function SettingsPage({
             <div data-setting="notification-subscriptions"><NotificationChannelsPanel mode="subscriptions" onOpenConnections={() => onNavigateSection?.('channels', 'outbound')} /></div>
           </> : null}
           {section === 'approval' ? <section className="card settings-section approval-settings-card">
-              <div className="card-header"><span>当前策略</span><Pill kind={approvalProfile === 'trusted' || approvalProfile === 'full_access' ? 'warn' : approvalProfile === 'silent_deny' ? 'neutral' : 'success'}>{profileOption.label}</Pill></div>
-              <div className="approval-settings-body">
-                <p className="approval-scope-summary">{independentMode || !settings.owner_user_id ? '设置与审批记录保存在本机。' : '设置与当前账号和这台电脑绑定。'} 其他工具直接执行的操作不经过这里。</p>
-                {approvalProfile === 'full_access' && settings.risk_acknowledged ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>所有本机审批自动通过，包括扩展安装、启用、工作流及定时/群聊合同；已有待审请求也会通过。<br />单项规则暂不生效，撤销或到期后恢复。文件校验、工作台权限与系统保护仍然有效。</span></div> : null}
-
-                <div className="approval-settings-group" data-setting="approval-profile">
-                  <div className="approval-group-heading"><strong>什么时候需要我确认</strong><span>{approvalProfile === 'full_access' && settings.risk_acknowledged ? '完全放行优先于所有单项规则' : '单项例外会优先于整体设置'}</span></div>
-                  <ChoiceGroup className="approval-profile-grid" label="操作审批确认程度" value={approvalProfile} options={APPROVAL_PROFILE_OPTIONS} onChange={changeApprovalProfile} />
-                  {(approvalProfile === 'trusted' || approvalProfile === 'full_access') && (settings.risk_acknowledged ? (
-                    <div className="approval-trust-expired"><ShieldAlert size={14} />{approvalProfile === 'full_access' ? '完全放行授权' : '完全信任授权'}生效中{settings.risk_acknowledged_duration_seconds ? `，剩余约 ${formatTrustRemaining(settings.risk_acknowledged_remaining_seconds)}` : '（永久，直到撤销）'}</div>
-                  ) : (
-                    <div className="approval-trust-expired"><ShieldAlert size={14} />{approvalProfile === 'full_access' ? '完全放行授权' : '完全信任授权'}已过期或未确认，请重新确认授权时长</div>
-                  ))}
-                </div>
-
-                <div className="settings-scope-links"><span>提醒方式不会改变审批规则。</span>{onNavigateSection ? <button type="button" className="btn btn-quiet" onClick={() => onNavigateSection('notifications')}>管理通知</button> : null}</div>
-
-                <div className="approval-settings-group approval-effective-group" data-setting="approval-effective">
-                  <div className="approval-group-heading"><strong>当前实际行为</strong><span>{approvalProfile === 'full_access' && settings.risk_acknowledged ? '所有本机审批自动通过，单项规则保留待恢复' : exactRuleCount ? `另有 ${exactRuleCount} 条单项例外优先生效` : '没有额外的单项例外'}</span></div>
-                  <div className="approval-effective-summary">
-                    <ApprovalEffectiveItem icon={Search} label="查询与预览" mode={effectiveModes.read} />
-                    <ApprovalEffectiveItem icon={PencilLine} label="新增与普通修改" mode={effectiveModes.write} />
-                    <ApprovalEffectiveItem icon={Trash2} label="删除、发布与权限变更" mode={effectiveModes.high_risk} />
-                    <ApprovalEffectiveItem icon={ShieldX} label="最高风险操作" mode={effectiveModes.system} />
-                  </div>
-                </div>
-
-                <details className="approval-advanced">
-                  <summary><span><strong>高级设置与单项例外</strong><small>按操作类别或功能 ID 精确调整</small></span><ChevronDown size={16} /></summary>
-                  <div className="approval-advanced-body setting-list">
-                    <SettingRow title="远程协助" anchor="approval-remote-assistance" description="由运维工作台发起的远程连接"><Pill kind="success">自动允许</Pill></SettingRow>
-                    <SettingRow title="文件上传" anchor="approval-upload" description="代码、清单表和制品上传到本机"><ApprovalRuleChoice label="文件上传" value={approvalRuleValue(settings, 'upload_code')} onChange={mode => onRuleChange('upload_code', mode)} /></SettingRow>
-                    <SettingRow title="查询与预览" anchor="approval-read" description="只读取信息，不修改文件或业务数据"><ApprovalRuleChoice label="查询与预览" value={approvalRuleValue(settings, 'risk:R1')} onChange={mode => onRuleChange('risk:R1', mode)} /></SettingRow>
-                    <SettingRow title="新增与普通修改" anchor="approval-write" description="新增记录、更新项目或写入普通文件"><ApprovalRuleChoice label="新增与普通修改" value={approvalRuleValue(settings, 'risk:R2')} onChange={mode => onRuleChange('risk:R2', mode)} /></SettingRow>
-                    <SettingRow title="删除、发布与权限变更" anchor="approval-high-risk" description="高风险操作；自动允许仅在完全信任或完全放行下可用"><ApprovalRuleChoice label="删除、发布与权限变更" value={approvalRuleValue(settings, 'risk:R3')} autoApproveDisabled={!['trusted', 'full_access'].includes(approvalProfile)} onChange={mode => onRuleChange('risk:R3', mode)} /></SettingRow>
-                    <SettingRow title="系统级操作" anchor="approval-system" description="仅在完全放行时可设为自动允许"><ApprovalRuleChoice label="系统级操作" value={approvalRuleValue(settings, 'risk:R4')} autoApproveDisabled={approvalProfile !== 'full_access'} onChange={mode => onRuleChange('risk:R4', mode)} /></SettingRow>
-                <SettingRow title="系统保护边界" anchor="approval-protection" description="系统目录、应用数据、安装目录、磁盘根与越界路径"><Pill kind="danger">始终阻止</Pill></SettingRow>
-                    <SettingRow title="其他受控操作" anchor="approval-controlled" description="没有单独分类但仍需审批的操作"><ApprovalRuleChoice label="其他受控操作" value={approvalRuleValue(settings, 'controlled_operation')} onChange={mode => onRuleChange('controlled_operation', mode)} /></SettingRow>
-                    <SettingRow title="未分类普通操作" anchor="approval-unclassified" description="尚未分类的非高风险操作"><ApprovalRuleChoice label="未分类普通操作" value={approvalRuleValue(settings, '*')} onChange={mode => onRuleChange('*', mode)} /></SettingRow>
-                    {exactApprovalRules.map(([requestType, mode]) => <SettingRow key={requestType} title={requestType} description="功能单项例外"><ApprovalRuleChoice label={requestType} value={mode as ApprovalRuleMode} autoApproveDisabled={(requestType === 'risk:R4' && approvalProfile !== 'full_access') || (isHighRiskRuleKey(requestType) && !['trusted', 'full_access'].includes(approvalProfile))} onChange={next => onRuleChange(requestType, next)} /></SettingRow>)}
-                    <SettingRow title="新增功能例外" anchor="approval-exception" description="按功能 ID 设置精确授权">
-                      <div className="approval-rule-editor">
-                        <input aria-label="功能 ID" placeholder="例如 ai.client.import" value={approvalCapabilityId} onChange={event => setApprovalCapabilityId(event.target.value)} />
-                        <ChoiceGroup className="approval-create-rule-options" label="新规则处理方式" value={approvalCapabilityMode} options={APPROVAL_CREATE_RULE_OPTIONS} onChange={value => setApprovalCapabilityMode(value as Exclude<ApprovalRuleMode, 'inherit'>)} />
-                        <button type="button" className="btn" disabled={!approvalCapabilityId.trim()} onClick={() => { onRuleChange(approvalCapabilityId.trim(), approvalCapabilityMode); setApprovalCapabilityId(''); }}>保存</button>
-                      </div>
-                    </SettingRow>
-                    <SettingRow title="等待确认时间" anchor="approval-timeout" description="到期未处理时自动拒绝">
-                      <ChoiceGroup className="approval-timeout-options" label="审批等待时间" value={String(settings.timeout_seconds)} options={[{ value: '15', label: '15 秒' }, { value: '30', label: '30 秒' }, { value: '60', label: '1 分钟' }, { value: '120', label: '2 分钟' }]} onChange={value => onTimeoutChange(Number(value))} />
-                    </SettingRow>
-                  </div>
-                </details>
+            <div className="card-header"><span>当前策略</span><Pill kind={fullyActive ? 'warn' : 'success'}>{fullyActive ? '完全放行 · 生效中' : '标准 · 生效中'}</Pill></div>
+            <div className="approval-settings-body">
+              <p className="approval-scope-summary">当前实例：{settings.instance_id || '读取中'}。设置和审批记录保存在本机；其他执行器与业务系统各自验证实际权限。</p>
+              {fullyActive ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>所有本机审批自动通过，包括来源审核、安装、激活、工作流及定时任务；有效待审请求自动继续。文件、签名与实际权限仍校验。</span></div> : null}
+              <div className="approval-settings-group" data-setting="approval-profile">
+                <div className="approval-group-heading"><strong>本机操作策略</strong><span>范围授权与业务签批独立保存</span></div>
+                <ChoiceGroup className="approval-profile-grid" label="操作审批确认程度" value={approvalProfile} options={APPROVAL_PROFILE_OPTIONS} onChange={changeApprovalProfile} />
+                {approvalProfile === 'full_access' ? <div className="approval-trust-expired" role="status"><ShieldAlert size={14} />{fullyActive ? settings.risk_acknowledged_duration_seconds ? `完全放行生效中，剩余约 ${formatTrustRemaining(settings.risk_acknowledged_remaining_seconds)}` : '完全放行生效中（永久，直到撤销）' : '完全放行未生效或已过期，当前按标准执行'}</div> : null}
+                {approvalProfile === 'full_access' ? <button type="button" className="btn" onClick={() => onApprovalProfileChange('standard', false)}>恢复标准</button> : null}
               </div>
-            </section> : null}
+              <div className="approval-settings-group" data-setting="approval-effective">
+                <div className="approval-group-heading"><strong>当前实际行为</strong><span>{fullyActive ? '全部本机审核自动通过' : '新影响在现有授权未覆盖时确认一次'}</span></div>
+                <p>标准模式允许在选定可信工作区内读写、构建、测试、打包和保存候选。安装、激活、外发与发布按目标及候选摘要复用明确的范围授权；改动目标或撤销授权后重新判断。</p>
+                <p>业务系统要求本人办理的签批须在其指定入口完成；完全放行也不代表业务已批准。</p>
+              </div>
+              <div className="settings-scope-links"><span>提醒方式不改变审批策略。</span>{onNavigateSection ? <button type="button" className="btn btn-quiet" onClick={() => onNavigateSection('notifications')}>管理通知</button> : null}</div>
+              <SettingRow title="等待确认时间" anchor="approval-timeout" description="到期未处理时停止本次操作"><ChoiceGroup label="审批等待时间" value={String(settings.timeout_seconds)} options={[{value:'30',label:'30 秒'},{value:'60',label:'1 分钟'},{value:'120',label:'2 分钟'}]} onChange={value => onTimeoutChange(Number(value))} /></SettingRow>
+            </div>
+          </section> : null}
 
           {section === 'tooling' && activeTab === 'remote-clients' ? <section className="card settings-section remote-client-settings" data-setting="remote-clients">
               <div className="card-header"><span>远程控制</span><div className="card-header-actions"><button type="button" className="btn btn-icon" title="重新检测本机客户端" aria-label="重新检测本机客户端" disabled={remoteClientBusy !== null} onClick={() => void detectRemoteClients()}>{remoteClientBusy === 'detect' ? <BusyIndicator size={16} /> : <ScanSearch size={16} />}</button></div></div>
@@ -984,15 +924,6 @@ export function SettingsPage({
             </div>
           </section> : null}
 
-          {section === 'tooling' && activeTab === 'tools' ? <>            <section className="card settings-section">
-              <div className="card-header">扩展开发</div>
-              <div className="card-body setting-list">
-                <SettingRow title="构建后自动安装" anchor="development-install" description="关掉后只保留候选，装不装由你决定。">
-                  <label className="toggle"><input type="checkbox" checked={extensionAutoInstall} onChange={event => onToggleExtensionAutoInstall(event.target.checked)} /><span className="slider"></span></label>
-                </SettingRow>
-              </div>
-            </section></> : null}
-
           {section === 'diagnostics' && activeTab === 'logs' ? <div data-setting="runtime-logs"><LogsPage embedded logs={logs} onExport={onExportDiagnostics} /></div> : null}
 
           {section === 'diagnostics' && activeTab === 'status' ? <div data-setting="runtime-status">{runtimeStatus}</div> : null}
@@ -1127,7 +1058,6 @@ export function SettingsPage({
         </div>
       {loginModalOpen ? <LoginModal configured={configured} username={loginUsername} password={loginPassword} onClose={onCloseLoginModal} onUsernameChange={onUsernameChange} onPasswordChange={onPasswordChange} onSave={onSaveLogin} onLogout={onLogoutLogin} onOpenInnerAdmin={onOpenInnerAdmin} /> : null}
       {svnModalOpen ? <SvnConnectionModal draft={svnDraft} exists={svnConnections.length > 0} onClose={onCloseSvnModal} onChange={onSvnDraftChange} onSave={onSaveSvnConnection} /> : null}
-      {pendingApprovalProfile ? <ApprovalTrustConfirmation profile={pendingApprovalProfile} onClose={() => setPendingApprovalProfile(null)} onConfirm={(durationSeconds) => { onApprovalProfileChange(pendingApprovalProfile, true, durationSeconds); setPendingApprovalProfile(null); }} /> : null}
       {pendingRemoteRuntimeUnrestricted ? <RemoteRuntimeUnrestrictedConfirmation onClose={() => setPendingRemoteRuntimeUnrestricted(null)} onConfirm={() => { onRemoteExecutionChange(pendingRemoteRuntimeUnrestricted, true); setPendingRemoteRuntimeUnrestricted(null); }} /> : null}
       {pendingBackupRestore ? <BackupRestoreConfirmation onClose={() => setPendingBackupRestore(false)} onConfirm={() => void restoreBackup()} /> : null}
     </>
@@ -1254,13 +1184,6 @@ function RemoteRuntimeUnrestrictedConfirmation({ onClose, onConfirm }: { onClose
   );
 }
 
-const TRUST_DURATION_OPTIONS: { value: number; label: string }[] = [
-  { value: 3600, label: '1 小时' },
-  { value: 10800, label: '3 小时' },
-  { value: 86400, label: '1 天' },
-  { value: 0, label: '永久（直到撤销）' },
-];
-
 function formatTrustRemaining(seconds?: number): string {
   if (!seconds || seconds <= 0) {
     return '0 分钟';
@@ -1271,40 +1194,6 @@ function formatTrustRemaining(seconds?: number): string {
     return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
   }
   return `${minutes} 分钟`;
-}
-
-function ApprovalTrustConfirmation({ profile, onClose, onConfirm }: { profile: 'trusted' | 'full_access'; onClose: () => void; onConfirm: (durationSeconds: number) => void }) {
-  const [durationSeconds, setDurationSeconds] = useState(3600);
-  const durationLabel = TRUST_DURATION_OPTIONS.find(option => option.value === durationSeconds)?.label ?? '1 小时';
-  const fullAccess = profile === 'full_access';
-  const strategyLabel = fullAccess ? '完全放行' : '完全信任';
-  return (
-    <div className="modal-backdrop" onClick={onClose} role="presentation">
-      <div className="modal approval-trust-modal" role="dialog" aria-modal="true" aria-labelledby="approval-trust-title" onClick={event => event.stopPropagation()}>
-        <div className="modal-header approval-trust-header">
-          <div className="approval-trust-heading"><div className="approval-trust-icon"><ShieldAlert size={20} /></div><div><h3 id="approval-trust-title">启用{strategyLabel}</h3><p>未来 {durationLabel} 内，{fullAccess ? '所有可执行受控操作' : '查询、修改和高风险操作'}可以自动执行。</p></div></div>
-          <IconButton icon={X} label="关闭" onClick={onClose} />
-        </div>
-        <div className="modal-body approval-trust-body">
-          <div className="approval-trust-intro"><strong>{fullAccess ? '受控操作将不再弹出确认' : '常规及高风险操作将自动执行'}</strong><span>授权仅适用于当前应用，可随时在审批中心或设置中恢复。</span></div>
-          <div className="approval-trust-scope">
-            <div className="approval-trust-scope-item"><FolderOpen size={17} /><div><strong>本地文件</strong><span>删除、批量清理或覆盖工作区文件。</span></div></div>
-            <div className="approval-trust-scope-item"><Database size={17} /><div><strong>工作台数据</strong><span>删除项目或记录、解除关联、替换人员、发布变更。</span></div></div>
-            <div className="approval-trust-scope-item"><Globe2 size={17} /><div><strong>第三方工具</strong><span>{fullAccess ? '所有受控的第三方操作。' : '高风险的外部写入和集成操作。'}</span></div></div>
-          </div>
-          <div className="approval-trust-boundaries"><LockKeyhole size={16} /><div><strong>策略边界</strong><span>{fullAccess ? '所有本机审批及已有待审请求自动通过；单项规则在撤销或到期后恢复。文件校验、系统保护目录和工作台权限仍然有效。' : <>普通查询、修改和高风险操作将自动放行。<br />最高风险操作仍会请求确认。</>}</span></div></div>
-          <div className="field-group approval-trust-duration">
-            <label className="field-label" htmlFor="approval-trust-duration">授权有效期</label>
-            <select id="approval-trust-duration" value={durationSeconds} onChange={event => setDurationSeconds(Number(event.target.value))}>
-              {TRUST_DURATION_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
-            </select>
-          </div>
-          <div className="approval-trust-meta"><span><Clock3 size={14} />有效期 {durationLabel}</span><span><CheckCircle2 size={14} />可随时撤销</span></div>
-          <div className="modal-actions"><span /><div className="actions-row"><button className="btn" onClick={onClose}>暂不启用</button><button className="btn btn-danger" onClick={() => onConfirm(durationSeconds)}><KeyRound size={15} />确认{strategyLabel} {durationLabel}</button></div></div>
-        </div>
-      </div>
-    </div>
-  );
 }
 
 function SvnConnectionModal({ draft, exists, onClose, onChange, onSave }: { draft: SvnConnectionInput; exists: boolean; onClose: () => void; onChange: (draft: SvnConnectionInput) => void; onSave: () => void }) {
@@ -1368,61 +1257,6 @@ function ChoiceGroup({ className = '', label, value, options, onChange }: {
       })}
     </div>
   );
-}
-
-function ApprovalRuleChoice({ label, value, autoApproveDisabled = false, onChange }: {
-  label: string;
-  value: ApprovalRuleMode;
-  autoApproveDisabled?: boolean;
-  onChange: (mode: ApprovalRuleMode) => void;
-}) {
-  const options = APPROVAL_RULE_OPTIONS.map(option => option.value === 'auto_approve' && autoApproveDisabled ? { ...option, disabled: true } : option);
-  return <ChoiceGroup className="approval-rule-choice" label={`${label}处理方式`} value={value} options={options} onChange={mode => onChange(mode as ApprovalRuleMode)} />;
-}
-
-function ApprovalEffectiveItem({ icon: Icon, label, mode }: {
-  icon: typeof ShieldCheck;
-  label: string;
-  mode: 'manual' | 'auto_approve' | 'auto_deny' | 'blocked';
-}) {
-  const modeLabel = mode === 'auto_approve' ? '自动执行' : mode === 'manual' ? '需要确认' : mode === 'auto_deny' ? '自动拒绝' : '始终阻止';
-  return <div className={`approval-effective-item ${mode}`}><Icon size={16} /><span>{label}</span><strong>{modeLabel}</strong></div>;
-}
-
-function approvalRuleValue(settings: ApprovalSettings, key: string): ApprovalRuleMode {
-  return (settings.rules?.[key] || 'inherit') as ApprovalRuleMode;
-}
-
-function fallbackEffectiveModes(profile: ApprovalProfile, rules: Record<string, string>) {
-  const resolve = (risk: 'R1' | 'R2' | 'R3' | 'R4'): 'manual' | 'auto_approve' | 'auto_deny' => {
-    if (profile === 'full_access') return 'auto_approve';
-    const rank = Number(risk.slice(1));
-    for (const key of [`risk:${risk}`, 'controlled_operation', '*']) {
-      const mode = rules[key];
-      if (mode === 'auto_deny') return 'auto_deny';
-      if (mode === 'manual') return 'manual';
-      if (mode === 'auto_approve' && (rank < 3 || (rank === 3 && profile === 'trusted'))) return 'auto_approve';
-    }
-    if (profile === 'silent_deny') return 'auto_deny';
-    if (profile === 'trusted' && rank <= 3) return 'auto_approve';
-    if (profile === 'relaxed' && rank <= 2) return 'auto_approve';
-    if (profile === 'balanced' && rank <= 1) return 'auto_approve';
-    return 'manual';
-  };
-  return { read: resolve('R1'), write: resolve('R2'), high_risk: resolve('R3'), system: resolve('R4') };
-}
-
-function isHighRiskRuleKey(key: string) {
-  const normalized = key.trim().toLowerCase();
-  return normalized === 'risk:r3'
-    || normalized.endsWith('.delete')
-    || normalized.endsWith('.delete_all')
-    || normalized === 'workbench.business.project.managers.replace'
-    || normalized === 'workbench.business.project.owners.replace'
-    || normalized === 'workbench.business.exhibit.crew.replace'
-    || normalized === 'workbench.business.project.exhibit.detach'
-    || normalized === 'software.distribution.release.publish'
-    || normalized === 'extension.review.decide';
 }
 
 const REMOTE_CLIENT_OPTIONS = [

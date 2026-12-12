@@ -133,11 +133,14 @@ pub struct PendingApproval {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalSettings {
+    #[serde(default = "legacy_settings_schema")]
+    pub schema_version: u32,
+    /// Retained only while reading a pre-v2 file. Never participates in policy.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rules: HashMap<String, String>,
     pub timeout_seconds: u64,
     pub auto_start: bool,
-    /// Effective full_access approves every local review, suspending stored
-    /// rules until expiry/revocation. Other profiles supply the rule default.
+    /// Only standard and full_access are valid. Migration archives old rules.
     #[serde(default = "default_approval_profile")]
     pub profile: String,
     /// Controls whether pending requests open the always-on-top popup.
@@ -166,6 +169,10 @@ pub struct ApprovalSettings {
     pub risk_acknowledged_duration_seconds: u64,
 }
 
+fn legacy_settings_schema() -> u32 {
+    1
+}
+
 fn default_risk_acknowledged_duration_seconds() -> u64 {
     3600
 }
@@ -187,7 +194,7 @@ impl ApprovalSettings {
 }
 
 pub fn default_approval_profile() -> String {
-    "balanced".to_string()
+    "standard".to_string()
 }
 
 pub fn default_notification_mode() -> String {
@@ -209,12 +216,9 @@ mod tests {
 
 impl Default for ApprovalSettings {
     fn default() -> Self {
-        let mut rules = HashMap::new();
-        rules.insert("remote_connect".to_string(), "auto_approve".to_string());
-        rules.insert("upload_code".to_string(), "auto_approve".to_string());
-        rules.insert("upload_placeholder".to_string(), "auto_approve".to_string());
         Self {
-            rules,
+            schema_version: 2,
+            rules: HashMap::new(),
             timeout_seconds: 30,
             auto_start: false,
             profile: default_approval_profile(),

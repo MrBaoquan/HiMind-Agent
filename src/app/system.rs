@@ -320,8 +320,10 @@ fn request_extension_source_review(
     status: &str,
     activation: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let approval_manager = crate::approval::manager::ApprovalManager::global();
     if EXTENSION_REVIEW_BACKGROUND.get()
-        && !crate::approval::manager::ApprovalManager::global().is_full_access()
+        && !approval_manager.is_full_access()
+        && !(activation && approval_manager.nested_source_review_is_scoped())
     {
         return Err("此扩展来源需要用户确认，请在扩展管理中手动安装或启用".into());
     }
@@ -347,7 +349,7 @@ fn request_extension_source_review(
     let description = format!(
         "{label} v{version}\n来源：{source}\nSHA-256：{sha256}\n签名：{status}\n声明的权限或功能：{permissions}"
     );
-    if !crate::approval::manager::ApprovalManager::global().request_explicit_capability_approval(
+    if !approval_manager.request_explicit_capability_approval(
         if activation {
             "extension.source.enable"
         } else {

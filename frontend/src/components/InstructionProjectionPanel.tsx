@@ -150,7 +150,7 @@ export function InstructionProjectionPanel({ workspaceRoot, disabled = false, em
     setPackBusy(true);
     setPackMessage('');
     try {
-      const result: InstructionPackTestResult = await agentApi.testInstructionPackDraft(draft.manifest.id, draft.manifest.version);
+      const result: InstructionPackTestResult = await agentApi.testInstructionPackDraft(draft.manifest.id, draft.manifest.version, draft.candidate_sha256);
       setPackDrafts(current => current.map(item => item.manifest.id === draft.manifest.id && item.manifest.version === draft.manifest.version ? result.draft : item));
       setPackMessage(result.readiness === 'ready' ? '项目规则检查通过' : `项目规则检查未通过：${result.issues.join('；')}`);
     } catch (reason) {
@@ -165,7 +165,7 @@ export function InstructionProjectionPanel({ workspaceRoot, disabled = false, em
     if (!accepted) return;
     setPackBusy(true);
     try {
-      const next = await agentApi.confirmInstructionPackDraft(draft.manifest.id, draft.manifest.version);
+      const next = await agentApi.confirmInstructionPackDraft(draft.manifest.id, draft.manifest.version, draft.candidate_sha256);
       setPackDrafts(current => current.map(item => item.manifest.id === draft.manifest.id && item.manifest.version === draft.manifest.version ? next : item));
     } catch (reason) { setError(typeof reason === 'string' ? reason : '确认项目规则失败'); }
     finally { setPackBusy(false); }

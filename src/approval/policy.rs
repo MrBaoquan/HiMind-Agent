@@ -77,6 +77,9 @@ pub(crate) fn effective_risk_level(capability_id: &str, declared: &str) -> &'sta
             capability_id.as_str(),
             "distribution.release.publish"
                 | "extension.distribution.publish"
+                | "workspace.registry.project.upsert"
+                | "workspace.registry.path.bind"
+                | "workspace.registry.candidate.accept"
                 | "extension.review.decide"
                 | "mission.handoff.create"
                 | "mission.assignment.apply"

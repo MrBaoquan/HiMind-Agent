@@ -1,7 +1,7 @@
 //! Local CLI uses the same settings/identity/expiry policy as the settings UI.
 use super::manager::{unix_now, ApprovalManager};
 
-const USAGE: &str = "usage: himind-agent approval ownership | approval profile [<profile> [--confirmed] [--duration-seconds <0|3600|10800|86400>]]";
+const USAGE: &str = "usage: himind-agent approval ownership | approval profile [<standard|full_access> [--confirmed] [--duration-seconds <0|3600|10800|86400>]] | approval scope <request <contract.json>|status <id>|revoke <id>>";
 
 #[derive(Debug, PartialEq, Eq)]
 struct ProfileChange {
@@ -45,6 +45,23 @@ fn parse(arguments: &[String]) -> Result<Option<ProfileChange>, String> {
 }
 
 pub(crate) fn run(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if arguments.first().map(String::as_str) == Some("scope") {
+        let manager = ApprovalManager::global();
+        let value = match &arguments[1..] {
+            [action, path] if action == "request" => {
+                let contract = serde_json::from_slice(&std::fs::read(path)?)?;
+                manager.request_scope(contract)?
+            }
+            [action, id] if action == "status" => manager.scope_status(id)?,
+            [action, id] if action == "revoke" => {
+                manager.revoke_scope(id)?;
+                manager.scope_status(id)?
+            }
+            _ => return Err(USAGE.into()),
+        };
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
     let change = parse(arguments)?;
     let manager = ApprovalManager::global();
     if let Some(change) = change {

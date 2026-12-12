@@ -696,7 +696,10 @@ export type ApprovalSettings = {
   timeout_seconds: number;
   auto_start: boolean;
   rules?: Record<string, string>;
-  profile?: 'strict' | 'balanced' | 'relaxed' | 'trusted' | 'full_access' | 'silent_deny' | 'focus' | string;
+  profile?: 'standard' | 'full_access';
+  effective_full_access?: boolean;
+  instance_id?: string;
+  schema_version?: number;
   notification_mode?: 'popup' | 'tray' | 'inbox' | string;
   owner_user_id?: string;
   agent_id?: string;
@@ -3130,6 +3133,7 @@ export type AuthoringWorkflowDraft = {
         plugin_dependencies?: SkillPluginDependency[];
     };
     source_root: string;
+    workspace_root?: string;
     candidate_path: string;
     candidate_sha256: string;
     state: 'draft' | 'candidate' | 'tested' | 'confirmed' | 'submitted';
@@ -3465,7 +3469,9 @@ export type GithubCatalogPreflight = {
     same_version_tag: string;
 };
 
-export type DistributionPreview = {
+export type PublicationExpectation = { candidate_sha256: string; preview_revision: string };
+
+export type DistributionPreview = PublicationExpectation & {
     source_binding?: { registered: boolean; workspace_available: boolean };
     blockers?: { code: string; message: string; next_action: string }[];
     kind: string;
@@ -4384,9 +4390,8 @@ export const agentApi = {
     mcpTargets: () => invoke<McpTargetDescriptor[]>('get_mcp_targets'),
     experts: () => invoke<ExpertSummary[]>('list_experts'),
     expertDrafts: () => invoke<ExpertAuthoringDraft[]>('list_expert_drafts'),
-    testExpertDraft: (expertId: string, version: string) => invoke<ExpertAuthoringDraft>('test_expert_draft', { expertId, version }),
-    confirmExpertDraft: (expertId: string, version: string) => invoke<ExpertAuthoringDraft>('confirm_expert_draft', { expertId, version }),
-    activateExpertDraft: (expertId: string, version: string) => invoke<ExpertActivationResult>('activate_expert_draft', { expertId, version }),
+    testExpertDraft: (expertId: string, version: string, candidateSha256: string) => invoke<ExpertAuthoringDraft>('test_expert_draft', { expertId, version, candidateSha256 }),
+    confirmExpertDraft: (expertId: string, version: string, candidateSha256: string) => invoke<ExpertAuthoringDraft>('confirm_expert_draft', { expertId, version, candidateSha256 }),
     submitExpertDraft: (expertId: string, version: string) => invoke<ExpertAuthoringDraft>('submit_expert_draft', { expertId, version }),
     expertCatalog: () => invoke<ExpertCatalogItem[]>('get_expert_catalog'),
     pickExtensionIconFile: () => invoke<string | null>('pick_extension_icon_file'),
@@ -4412,9 +4417,8 @@ export const agentApi = {
     saveInstructionPackDraft: (input: InstructionPackDraftInput) => invoke<InstructionPackDraft>('save_instruction_pack_draft', { input }),
     importInstructionFile: (path: string) => invoke<InstructionPackDraft>('import_instruction_file', { path }),
     importInstructionPackage: (path: string) => invoke<InstructionPackDraft>('import_instruction_package', { path }),
-    testInstructionPackDraft: (id: string, version: string) => invoke<InstructionPackTestResult>('test_instruction_pack_draft', { id, version }),
-    confirmInstructionPackDraft: (id: string, version: string) => invoke<InstructionPackDraft>('confirm_instruction_pack_draft', { id, version }),
-    activateInstructionPackDraft: (id: string, version: string) => invoke<InstructionPackActivationResult>('activate_instruction_pack_draft', { id, version }),
+    testInstructionPackDraft: (id: string, version: string, candidateSha256: string) => invoke<InstructionPackTestResult>('test_instruction_pack_draft', { id, version, candidateSha256 }),
+    confirmInstructionPackDraft: (id: string, version: string, candidateSha256: string) => invoke<InstructionPackDraft>('confirm_instruction_pack_draft', { id, version, candidateSha256 }),
     publishInstructionPackLocally: (id: string, version: string) => invoke<InstructionPackDraft>('publish_instruction_pack_locally', { id, version }),
     planInstructionProjection: (workspaceRoot: string, target: InstructionProjectionTarget) =>
         invoke<InstructionProjectionPlan>('plan_instruction_projection', { workspaceRoot, target }),
@@ -4557,6 +4561,8 @@ export const agentApi = {
     pluginSubmissions: () => invoke<PluginSubmissionStatus[]>('list_plugin_submissions'),
     extensionProjects: () => invoke<ExtensionProject[]>('list_extension_projects'),
     extensionActivations: () => invoke<ExtensionActivationReceipt[]>('list_extension_activations'),
+    activateExtensionCandidate: (kind: ExtensionProjectKind, input: { id: string; version: string; workspace_root: string; candidate_sha256: string }) =>
+      invoke<unknown>('activate_extension_candidate', { kind, input }),
     rollbackExtensionActivation: (kind: ExtensionProjectKind, extensionId: string, workspaceRoot: string) => invoke<{ activation: ExtensionActivationReceipt }>('rollback_extension_activation', { kind, extensionId, workspaceRoot }),
     extensionWorkspace: () => invoke<ExtensionWorkspaceSettings>('get_extension_workspace'),
     setExtensionWorkspace: (root: string) => invoke<ExtensionWorkspaceSettings>('set_extension_workspace', { root }),
@@ -4617,9 +4623,6 @@ export const agentApi = {
         }>;
         warnings: string[];
     }>('plan_extension_build', { projectIds }),
-    installExtensionCandidate: (kind: string, id: string, version: string) => invoke<string>('install_extension_candidate', { kind, id, version }),
-    getExtensionDevSettings: () => invoke<{ auto_install_after_build: boolean }>('get_extension_dev_settings'),
-    setExtensionDevSettings: (autoInstallAfterBuild: boolean) => invoke<{ auto_install_after_build: boolean }>('set_extension_dev_settings', { autoInstallAfterBuild }),
     /** 设置项目级分发目标；`targets = null` 表示回到分发单元默认。 */
     setExtensionProjectDistributionTargets: (kind: ExtensionProjectKind, extensionId: string, targets: DistributionTarget[] | null) =>
       invoke<ExtensionProject>('set_extension_project_distribution_targets', { kind, extensionId, targets }),
@@ -4629,8 +4632,8 @@ export const agentApi = {
     /** 分发预览：无副作用，用于 UI 说明这次会发到哪里。 */
     previewExtensionDistribution: (kind: ExtensionProjectKind, extensionId: string, version: string) =>
       invoke<DistributionPreview>('preview_extension_distribution', { kind, extensionId, version }),
-    publishExtensionDistribution: (kind: ExtensionProjectKind, extensionId: string, version: string, scope?: WorkbenchSubmissionScope) =>
-      invoke<DistributionPublishReport>('publish_extension_distribution', { kind, extensionId, version, scope }),
+    publishExtensionDistribution: (kind: ExtensionProjectKind, extensionId: string, version: string, expected: PublicationExpectation, scope?: WorkbenchSubmissionScope) =>
+      invoke<DistributionPublishReport>('publish_extension_distribution', { kind, extensionId, version, expected, scope }),
     workbenchSubmissionRequest: <T,>(operation: 'context' | 'directory' | 'update' | 'change', params: [string, string][] = [], payload?: unknown, submissionId?: string) =>
       invoke<T>('workbench_submission_request', { operation, params, payload, submissionId }),
     extensionDistributionState: (kind?: ExtensionProjectKind, extensionId?: string) =>
@@ -4662,12 +4665,11 @@ export const agentApi = {
     respondExtensionCollaborationInvitation: (invitationId: string, action: 'accept' | 'decline') => invoke('respond_extension_collaboration_invitation', { invitationId, action }),
     importPluginCandidate: (revisionOfVersion?: string, parentSubmissionId?: string) => invoke<AuthoringPluginDraft>('import_plugin_candidate', { revisionOfVersion, parentSubmissionId }),
     createPluginRevision: (pluginId: string, version: string) => invoke<AuthoringPluginDraft>('create_plugin_revision', { pluginId, version }),
-    testPluginDraft: (pluginId: string, version: string) => invoke<AuthoringPluginDraft>('test_plugin_draft', { pluginId, version }),
-    confirmPluginDraft: (pluginId: string, version: string) => invoke<AuthoringPluginDraft>('confirm_plugin_draft', { pluginId, version }),
-    activatePluginDraft: (pluginId: string, version: string) => invoke<PluginActivationResult>('activate_plugin_draft', { pluginId, version }),
+    testPluginDraft: (pluginId: string, version: string, candidateSha256: string) => invoke<AuthoringPluginDraft>('test_plugin_draft', { pluginId, version, candidateSha256 }),
+    confirmPluginDraft: (pluginId: string, version: string, candidateSha256: string) => invoke<AuthoringPluginDraft>('confirm_plugin_draft', { pluginId, version, candidateSha256 }),
     workflowDrafts: () => invoke<AuthoringWorkflowDraft[]>('list_workflow_drafts'),
-    testWorkflowDraft: (workflowId: string, version: string) => invoke<AuthoringWorkflowDraft>('test_workflow_draft', { workflowId, version }),
-    confirmWorkflowDraft: (workflowId: string, version: string) => invoke<AuthoringWorkflowDraft>('confirm_workflow_draft', { workflowId, version }),
+    testWorkflowDraft: (workflowId: string, version: string, candidateSha256: string) => invoke<AuthoringWorkflowDraft>('test_workflow_draft', { workflowId, version, candidateSha256 }),
+    confirmWorkflowDraft: (workflowId: string, version: string, candidateSha256: string) => invoke<AuthoringWorkflowDraft>('confirm_workflow_draft', { workflowId, version, candidateSha256 }),
     submitWorkflowDraft: (workflowId: string, version: string, scope?: WorkbenchSubmissionScope) => invoke<AuthoringWorkflowDraft>('submit_workflow_draft', { workflowId, version, scope }),
     workflowSubmissions: () => invoke<{ items?: WorkflowSubmissionStatus[] }>('list_workflow_submissions'),
     submitPluginDraft: (pluginId: string, version: string, scope?: WorkbenchSubmissionScope) => invoke<AuthoringPluginDraft>('submit_plugin_draft', { pluginId, version, scope }),
@@ -4689,9 +4691,8 @@ export const agentApi = {
     importSkillCandidate: (revisionOfVersion?: string, parentSubmissionId?: string) => invoke<AuthoringSkillDraft>('import_skill_candidate', { revisionOfVersion, parentSubmissionId }),
     saveSkillDraft: (input: AuthoringSkillDraftInput) => invoke<AuthoringSkillDraft>('save_skill_draft', { input }),
     createSkillRevision: (skillId: string, version: string) => invoke<AuthoringSkillDraft>('create_skill_revision', { skillId, version }),
-    testSkillDraft: (skillId: string, version: string) => invoke<AuthoringSkillTestResult>('test_skill_draft', { skillId, version }),
-    confirmSkillDraft: (skillId: string, version: string) => invoke<AuthoringSkillDraft>('confirm_skill_draft', { skillId, version }),
-    activateSkillDraft: (skillId: string, version: string) => invoke<SkillActivationResult>('activate_skill_draft', { skillId, version }),
+    testSkillDraft: (skillId: string, version: string, candidateSha256: string) => invoke<AuthoringSkillTestResult>('test_skill_draft', { skillId, version, candidateSha256 }),
+    confirmSkillDraft: (skillId: string, version: string, candidateSha256: string) => invoke<AuthoringSkillDraft>('confirm_skill_draft', { skillId, version, candidateSha256 }),
     submitSkillDraft: (skillId: string, version: string, scope?: WorkbenchSubmissionScope) => invoke<AuthoringSkillDraft>('submit_skill_draft', { skillId, version, scope }),
     codexSkillStatus: () => invoke<CodexSkillStatusResponse>('get_codex_skill_status'),
     readSkillDocument: (skillId: string) => invoke<SkillDocument>('read_skill_document', { skillId }),
@@ -4785,7 +4786,6 @@ export const agentApi = {
     syncAIClients: () => invoke<AIProviderSyncAllResult>('sync_ai_clients'),
     respondApproval: (id: string, approved: boolean) => invoke('respond_approval', { id, approved }),
     getMissionFollowUpReview: (digest: string) => invoke<unknown>('get_mission_follow_up_review', { digest }),
-    setRule: (requestType: string, mode: string) => invoke('set_approval_rule', { requestType, mode }),
     setApprovalProfile: (profile: string, confirmed = false, durationSeconds?: number) => invoke<{ profile: string; notification_mode: string }>('set_approval_profile', { profile, confirmed, ...(durationSeconds !== undefined ? { durationSeconds } : {}) }),
     setApprovalNotificationMode: (mode: string) => invoke<{ profile: string; notification_mode: string }>('set_approval_notification_mode', { mode }),
     setTimeout: (seconds: number) => invoke('set_approval_timeout', { seconds }),

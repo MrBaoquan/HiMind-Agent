@@ -1,4 +1,5 @@
 use fs4::fs_std::FileExt;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -24,6 +25,10 @@ mod bound_tests;
 #[path = "full_access_tests.rs"]
 mod full_access_tests;
 
+#[path = "scope.rs"]
+mod scope;
+pub(crate) use scope::ScopeContract;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogEntry {
     pub time: String,
@@ -46,6 +51,9 @@ pub struct ApprovalManager {
 }
 
 impl ApprovalManager {
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
     /// Persist an exact, purpose-bound review without holding a worker thread.
     /// Only effective full access can approve a new grant automatically.
     pub(crate) fn begin_subject_approval(
@@ -54,7 +62,12 @@ impl ApprovalManager {
         title: String,
         description: String,
     ) -> Result<ApprovalFact, String> {
-        self.begin_bound_approval(SCHEDULE_APPROVAL_KEY, subject, title, description, false)
+        let request_type = match subject.kind.as_str() {
+            CHANNEL_ACTION_SUBJECT => CHANNEL_ACTION_SUBJECT,
+            "local.operation.scope" => "local.operation.scope",
+            _ => SCHEDULE_APPROVAL_KEY,
+        };
+        self.begin_bound_approval(request_type, subject, title, description, false)
     }
 
     /// Persist a user-reviewed host contract under its own operation key.
@@ -104,7 +117,7 @@ impl ApprovalManager {
         let id = format!("subject:{:x}", Sha256::digest(bytes));
         let (status, reason) = match self.bound_approval_mode(request_type) {
             ApprovalMode::AutoApprove => (ApprovalFactStatus::Approved, FULL_ACCESS_AUTO_APPROVED),
-            ApprovalMode::AutoDeny => (ApprovalFactStatus::Rejected, "local_rule_auto_denied"),
+            ApprovalMode::AutoDeny => (ApprovalFactStatus::Rejected, "standard_policy_auto_denied"),
             _ => (ApprovalFactStatus::Pending, ""),
         };
         let _lock = crate::store::atomic_file::lock(&self.facts_path)
@@ -211,10 +224,10 @@ impl ApprovalManager {
         let fact = self
             .subject_approval_fact(approval_id)?
             .ok_or("定时授权审批不存在")?;
-        let request_type = if subject.kind == CHANNEL_ACTION_SUBJECT {
-            CHANNEL_ACTION_SUBJECT
-        } else {
-            SCHEDULE_APPROVAL_KEY
+        let request_type = match subject.kind.as_str() {
+            CHANNEL_ACTION_SUBJECT => CHANNEL_ACTION_SUBJECT,
+            "local.operation.scope" => "local.operation.scope",
+            _ => SCHEDULE_APPROVAL_KEY,
         };
         if fact.schema_version < 2
             || fact.subject.as_ref() != Some(subject)
@@ -254,6 +267,31 @@ impl ApprovalManager {
             true,
         )
         .0
+    }
+
+    pub(crate) fn approve_standard_workspace_operation(
+        &self,
+        workspace: &str,
+        capability: &str,
+        risk: &str,
+        input: &serde_json::Value,
+        title: &str,
+        description: &str,
+    ) -> Result<bool, String> {
+        if !self.standard_workspace_operation(workspace, capability, risk, input) {
+            return Ok(false);
+        }
+        let input_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(input).map_err(|e| e.to_string())?));
+        self.record_immediate_fact(
+            &generate_id(),
+            capability,
+            title,
+            &format!("{description}\ninput_sha256={input_sha256}"),
+            ApprovalFactStatus::Approved,
+            "trusted_workspace_standard_auto_approved",
+        )?;
+        self.add_log("info", &format!("标准模式可信工作区自动批准: {capability}"));
+        Ok(true)
     }
 
     /// All invocation adapters share one local queue so the desktop popup can
@@ -317,6 +355,28 @@ impl ApprovalManager {
         )
     }
 
+    pub(crate) fn request_approval_for_invocation(
+        &self,
+        invocation_id: &str,
+        request_type: RequestType,
+        title: String,
+        description: String,
+    ) -> Result<bool, String> {
+        self.request_with_policy_cancel_using_id(
+            Some(invocation_id),
+            None,
+            request_type.key(),
+            request_type.default_mode(),
+            request_type.is_destructive(),
+            false,
+            Some(if request_type.is_destructive() { "R3" } else { "R2" }),
+            title,
+            description,
+            &mut || Ok(false),
+        )?
+        .ok_or_else(|| "审批已取消".to_string())
+    }
+
     pub fn request_capability_approval(
         &self,
         capability_id: &str,
@@ -340,6 +400,35 @@ impl ApprovalManager {
         )
     }
 
+    pub(crate) fn request_capability_approval_for_invocation(
+        &self,
+        invocation_id: &str,
+        capability_id: &str,
+        risk_level: &str,
+        title: String,
+        description: String,
+    ) -> Result<bool, String> {
+        let capability_id = capability_id.trim();
+        if capability_id.is_empty() || capability_id.len() > 240 {
+            return Err("Capability ID 不能为空且长度不能超过 240 个字符".to_string());
+        }
+        let risk_level = risk_level.trim().to_ascii_uppercase();
+        let manual_only = super::policy::risk_rank(&risk_level) >= super::policy::risk_rank("R3");
+        self.request_with_policy_cancel_using_id(
+            Some(invocation_id),
+            None,
+            capability_id,
+            ApprovalMode::Manual,
+            manual_only,
+            false,
+            Some(&risk_level),
+            title,
+            description,
+            &mut || Ok(false),
+        )?
+        .ok_or_else(|| "审批已取消".to_string())
+    }
+
     /// Source reviews stay manual under ordinary profiles/rules. Effective
     /// full access is the user's explicit choice to approve all local reviews.
     pub(crate) fn request_explicit_capability_approval(
@@ -352,8 +441,40 @@ impl ApprovalManager {
         if capability_id.is_empty() || capability_id.len() > 240 {
             return Err("Capability ID 不能为空且长度不能超过 240 个字符".to_string());
         }
+        if self.approve_nested_scope_review(capability_id, &title, &description)? {
+            return Ok(true);
+        }
         self.request_with_policy_cancel_using_id(
             None,
+            None,
+            capability_id,
+            ApprovalMode::Manual,
+            true,
+            true,
+            Some("R3"),
+            title,
+            description,
+            &mut || Ok(false),
+        )?
+        .ok_or_else(|| "审批已取消".to_string())
+    }
+
+    pub(crate) fn request_explicit_capability_approval_for_invocation(
+        &self,
+        invocation_id: &str,
+        capability_id: &str,
+        title: String,
+        description: String,
+    ) -> Result<bool, String> {
+        let capability_id = capability_id.trim();
+        if capability_id.is_empty() || capability_id.len() > 240 {
+            return Err("Capability ID 不能为空且长度不能超过 240 个字符".to_string());
+        }
+        if self.approve_nested_scope_review(capability_id, &title, &description)? {
+            return Ok(true);
+        }
+        self.request_with_policy_cancel_using_id(
+            Some(invocation_id),
             None,
             capability_id,
             ApprovalMode::Manual,
@@ -395,16 +516,59 @@ impl ApprovalManager {
         )
     }
 
+    pub(crate) fn request_capability_approval_with_cancel_for_invocation<F>(
+        &self,
+        invocation_id: &str,
+        capability_id: &str,
+        risk_level: &str,
+        title: String,
+        description: String,
+        mut is_canceled: F,
+    ) -> Result<Option<bool>, String>
+    where
+        F: FnMut() -> Result<bool, String>,
+    {
+        let capability_id = capability_id.trim();
+        if capability_id.is_empty() || capability_id.len() > 240 {
+            return Err("Capability ID 不能为空且长度不能超过 240 个字符".to_string());
+        }
+        let risk_level = risk_level.trim().to_ascii_uppercase();
+        let manual_only = super::policy::risk_rank(&risk_level) >= super::policy::risk_rank("R3");
+        self.request_with_policy_cancel_using_id(
+            Some(invocation_id),
+            None,
+            capability_id,
+            ApprovalMode::Manual,
+            manual_only,
+            false,
+            Some(&risk_level),
+            title,
+            description,
+            &mut is_canceled,
+        )
+    }
+
+    /// A full-access fact authorizes only while the same local posture remains
+    /// effective. Call at the last host-owned boundary before beginning side effects.
+    pub(crate) fn ensure_full_access_decision_current(&self, id: &str) -> Result<(), String> {
+        let Some(fact) = self.latest_fact(id)? else {
+            return Ok(());
+        };
+        if fact.status == ApprovalFactStatus::Approved
+            && fact.resolution_reason == FULL_ACCESS_AUTO_APPROVED
+            && !self.is_full_access()
+        {
+            return Err("APPROVAL_POLICY_CHANGED: 完全放行已撤销或到期，未执行的操作需按标准重新判断".into());
+        }
+        Ok(())
+    }
+
     /// Workflow approvals use a stable, run-scoped ID so every local surface
     /// observes and resolves the same durable request.
     ///
-    /// They go through the same rule/profile resolution as capability
-    /// approvals: R3+ steps stay manual under `balanced`/`relaxed`, and only
-    /// become automatic when the user has explicitly granted it (an
-    /// `auto_approve` rule under `trusted`/`full_access`, or the
-    /// `full_access` profile itself). Deciding this here — instead of forcing
-    /// a manual prompt — is what keeps "完全放行" from still popping a dialog
-    /// for every scheduled workflow run.
+    /// Standard keeps R3+ workflow steps in the local review queue. Effective
+    /// full access resolves them through the same durable policy facts as
+    /// capability approvals, including work that is already pending.
     pub fn request_workflow_approval_with_cancel<F>(
         &self,
         approval_id: &str,
@@ -429,7 +593,10 @@ impl ApprovalManager {
 
         if let Some(fact) = self.latest_fact(approval_id)? {
             match fact.status {
-                ApprovalFactStatus::Approved => return Ok(Some(true)),
+                ApprovalFactStatus::Approved => {
+                    self.ensure_full_access_decision_current(approval_id)?;
+                    return Ok(Some(true));
+                }
                 ApprovalFactStatus::Rejected => return Ok(Some(false)),
                 ApprovalFactStatus::Pending => {
                     let agent_home = self
@@ -545,8 +712,8 @@ impl ApprovalManager {
             risk_level,
             false,
         );
-        // Ordinary rules cannot skip this review. Effective full access is the
-        // explicit global approval; otherwise preserve a configured denial.
+        // Standard policy does not let legacy rules skip this review.
+        // Effective full access is the only profile-wide automatic decision.
         let (mode, full_access_profile_auto_approved) =
             if force_manual && !configured.1 && !matches!(&configured.0, ApprovalMode::AutoDeny) {
                 (ApprovalMode::Manual, false)
@@ -559,7 +726,7 @@ impl ApprovalManager {
                 let resolution_reason = if full_access_profile_auto_approved {
                     "full_access_profile_auto_approved"
                 } else {
-                    "local_rule_auto_approved"
+                    "standard_policy_auto_approved"
                 };
                 let id = request_id.map(str::to_string).unwrap_or_else(generate_id);
                 self.record_immediate_fact(
@@ -570,6 +737,7 @@ impl ApprovalManager {
                     ApprovalFactStatus::Approved,
                     resolution_reason,
                 )?;
+                self.ensure_full_access_decision_current(&id)?;
                 let log_message = if full_access_profile_auto_approved {
                     format!("完全放行自动批准: {title}")
                 } else {
@@ -586,7 +754,7 @@ impl ApprovalManager {
                     &title,
                     &description,
                     ApprovalFactStatus::Rejected,
-                    "local_rule_auto_denied",
+                    "standard_policy_auto_denied",
                 )?;
                 self.add_log("warn", &format!("自动拒绝: {title}"));
                 return Ok(Some(false));
@@ -658,7 +826,11 @@ impl ApprovalManager {
             risk_level.unwrap_or_default().to_string(),
         );
 
-        self.wait_for_decision_with_cancel(&id, &title, timeout, rx, is_canceled)
+        let decision = self.wait_for_decision_with_cancel(&id, &title, timeout, rx, is_canceled)?;
+        if decision == Some(true) {
+            self.ensure_full_access_decision_current(&id)?;
+        }
+        Ok(decision)
     }
 
     pub fn respond(&self, id: &str, approved: bool) -> Result<(), String> {
@@ -818,7 +990,7 @@ impl ApprovalManager {
     ) -> Result<(crate::store::atomic_file::AtomicFileLock, ApprovalSettings), String> {
         let lock = crate::store::atomic_file::lock(&self.settings_path)
             .map_err(|error| format!("锁定审批设置失败: {error}"))?;
-        let settings = match fs::read(&self.settings_path) {
+        let mut settings = match fs::read(&self.settings_path) {
             Ok(content) => serde_json::from_slice::<ApprovalSettings>(&content)
                 .map_err(|error| format!("读取审批设置失败: {error}"))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -826,6 +998,36 @@ impl ApprovalManager {
             }
             Err(error) => return Err(format!("读取审批设置失败: {error}")),
         };
+        if settings.schema_version > 2 {
+            return Err(format!(
+                "审批设置版本 {} 高于当前支持版本 2；已按标准策略拒绝读取且未改写原文件",
+                settings.schema_version
+            ));
+        }
+        if settings.schema_version != 2
+            || !settings.rules.is_empty()
+            || !matches!(settings.profile.as_str(), "standard" | "full_access")
+        {
+            let archive = self
+                .settings_path
+                .with_file_name("approval-settings.legacy-v1.json");
+            if self.settings_path.exists() && !archive.exists() {
+                crate::store::atomic_file::atomic_write(
+                    &archive,
+                    &fs::read(&self.settings_path).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if settings.profile != "full_access" || !settings.risk_acknowledgement_valid(unix_now())
+            {
+                settings.profile = "standard".into();
+                settings.risk_acknowledged_at = 0;
+                settings.risk_acknowledged_duration_seconds = 0;
+            }
+            settings.schema_version = 2;
+            settings.rules.clear();
+            persist_settings_locked(&self.settings_path, &settings)?;
+        }
         Ok((lock, settings))
     }
 
@@ -848,7 +1050,7 @@ impl ApprovalManager {
 
     /// Bind the local approval posture to the Dashboard user and Agent that
     /// confirmed it. A changed identity invalidates risk acknowledgement and
-    /// returns the local profile to balanced until the new user confirms it.
+    /// returns the local profile to standard until the new user chooses again.
     pub fn bind_identity(&self, user_id: &str, agent_id: &str) -> Result<bool, String> {
         let user_id = user_id.trim();
         let agent_id = agent_id.trim();
@@ -859,7 +1061,6 @@ impl ApprovalManager {
         if settings.owner_user_id == user_id && settings.agent_id == agent_id {
             return Ok(false);
         }
-        let previous_profile = settings.profile.clone();
         // An empty binding is the normal state after logout, independent-mode
         // startup, or a transient authorization recovery. It does not prove
         // that another user is taking over this Agent, so keep the locally
@@ -887,21 +1088,13 @@ impl ApprovalManager {
             settings.risk_acknowledged_at = 0;
             settings.risk_acknowledged_duration_seconds = 0;
             reset_identity_sensitive_rules(&mut settings);
-            if matches!(
-                previous_profile.as_str(),
-                "relaxed" | "trusted" | "full_access" | "focus"
-            ) {
-                settings.profile = "balanced".to_string();
-                if previous_profile == "focus" {
-                    settings.notification_mode = "popup".to_string();
-                }
-            }
+            settings.profile = "standard".to_string();
         }
         persist_settings_locked(&self.settings_path, &settings)?;
         drop(settings);
         let message = if identity_changed {
             format!(
-                "审批身份已切换为 Dashboard 用户 {user_id} / Agent {agent_id}；宽松档位已回到平衡，请重新确认风险"
+                "审批身份已切换为 Dashboard 用户 {user_id} / Agent {agent_id}；完全放行已撤销并回到标准"
             )
         } else {
             format!(
@@ -957,40 +1150,28 @@ impl ApprovalManager {
         duration_seconds: Option<u64>,
     ) -> Result<(), String> {
         let profile = profile.trim();
-        if !matches!(
-            profile,
-            "strict" | "balanced" | "relaxed" | "trusted" | "full_access" | "silent_deny" | "focus"
-        ) {
+        if !matches!(profile, "standard" | "full_access") {
             return Err(format!("不支持的审批档位: {profile}"));
         }
-        if matches!(profile, "trusted" | "full_access") && !confirmed {
-            return Err("启用宽松审批档位必须明确确认自担风险".to_string());
+        if profile == "full_access" && !confirmed {
+            return Err("启用完全放行必须记录明确授权".to_string());
         }
         let duration = duration_seconds.unwrap_or(3600);
-        if matches!(profile, "trusted" | "full_access")
-            && !matches!(duration, 0 | 3_600 | 10_800 | 86_400)
-        {
+        if profile == "full_access" && !matches!(duration, 0 | 3_600 | 10_800 | 86_400) {
             return Err("风险授权有效期仅支持 1 小时、3 小时、1 天或永久".to_string());
         }
         let (_file_lock, mut settings) = self.lock_settings()?;
         settings.profile = profile.to_string();
-        settings.risk_acknowledged_at = if matches!(profile, "trusted" | "full_access") && confirmed
-        {
+        settings.risk_acknowledged_at = if profile == "full_access" && confirmed {
             unix_now()
         } else {
             0
         };
-        settings.risk_acknowledged_duration_seconds =
-            if matches!(profile, "trusted" | "full_access") && confirmed {
-                duration
-            } else {
-                0
-            };
-        // Focus is specifically the no-popup workflow. Keep an explicit
-        // notification choice for other profiles so users can switch back.
-        if profile == "focus" {
-            settings.notification_mode = "inbox".to_string();
-        }
+        settings.risk_acknowledged_duration_seconds = if profile == "full_access" && confirmed {
+            duration
+        } else {
+            0
+        };
         persist_settings_locked(&self.settings_path, &settings)?;
         drop(_file_lock);
         self.reconcile_full_access_pending()?;
@@ -1003,51 +1184,34 @@ impl ApprovalManager {
             return Err(format!("不支持的审批提醒方式: {mode}"));
         }
         let (_file_lock, mut settings) = self.lock_settings()?;
-        if settings.profile == "focus" {
-            settings.profile = "balanced".to_string();
-        }
         settings.notification_mode = mode.to_string();
         persist_settings_locked(&self.settings_path, &settings)?;
         Ok(())
     }
 
-    pub fn update_rule(&self, request_type: &str, mode: &str) -> Result<(), String> {
-        let request_type = request_type.trim();
-        if request_type.is_empty() || request_type.len() > 240 {
-            return Err("审批请求类型不能为空且长度不能超过 240 个字符".to_string());
+    #[cfg(test)]
+    pub fn update_rule(&self, key: &str, mode: &str) -> Result<(), String> {
+        // Test-only legacy fixture writer. It writes the old shape directly so
+        // the next public read exercises migration and proves old rules do not
+        // participate in current decisions.
+        if key.is_empty() || key.len() > 240 || !matches!(mode, "inherit" | "manual" | "auto_approve" | "auto_deny") {
+            return Err("invalid legacy approval rule fixture".into());
         }
-        if !matches!(mode, "inherit" | "manual" | "auto_approve" | "auto_deny") {
-            return Err(format!("不支持的审批模式: {mode}"));
-        }
-        let (_file_lock, mut settings) = self.lock_settings()?;
-        let is_r4 = request_type == "risk:R4";
-        let is_r3 = request_type == "risk:R3"
-            || super::policy::is_destructive_capability(request_type)
-            || matches!(
-                request_type,
-                "distribution.release.publish"
-                    | "extension.distribution.publish"
-                    | "extension.review.decide"
-            );
-        if mode == "auto_approve"
-            && ((is_r4 && settings.profile != "full_access")
-                || (is_r3 && !matches!(settings.profile.as_str(), "trusted" | "full_access")))
-        {
-            return Err(if is_r4 {
-                "R4 仅可在完全放行档位下配置为自动批准".to_string()
-            } else {
-                "R3 仅可在完全信任或完全放行档位下自动批准；请先明确启用对应档位".to_string()
-            });
-        }
+        let mut settings = fs::read(&self.settings_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ApprovalSettings>(&bytes).ok())
+            .unwrap_or_default();
+        settings.schema_version = 1;
         if mode == "inherit" {
-            settings.rules.remove(request_type);
+            settings.rules.remove(key);
         } else {
-            settings
-                .rules
-                .insert(request_type.to_string(), mode.to_string());
+            settings.rules.insert(key.into(), mode.into());
         }
-        persist_settings_locked(&self.settings_path, &settings)?;
-        Ok(())
+        crate::store::atomic_file::atomic_write(
+            &self.settings_path,
+            &serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn update_timeout(&self, seconds: u64) -> Result<(), String> {
@@ -1118,66 +1282,22 @@ impl ApprovalManager {
             if !self.settings_identity_matches(&settings) {
                 return (ApprovalMode::Manual, false);
             }
-            let profile = settings.profile.as_str();
-            let elevated_approval = matches!(profile, "trusted" | "full_access")
-                && settings.risk_acknowledgement_valid(unix_now())
-                && risk_level
-                    .map(|risk| super::policy::risk_rank(risk) <= super::policy::risk_rank("R3"))
-                    .unwrap_or(false);
-            let full_access =
-                profile == "full_access" && settings.risk_acknowledgement_valid(unix_now());
-            // Full access overrides every local review and stored exception.
-            // Keep the rules intact so they resume when this grant ends.
-            if full_access {
+            if settings.profile == "full_access" && settings.risk_acknowledgement_valid(unix_now())
+            {
                 return (ApprovalMode::AutoApprove, true);
             }
-            let silent_deny = profile == "silent_deny";
-            let risk_key = risk_level.map(|risk| format!("risk:{risk}"));
-            // Resolve rules from most-specific to least-specific. A rule at a
-            // more specific level must win over broader rules in either
-            // direction for profiles other than effective full access.
-            for key in [
-                Some(request_key),
-                risk_key.as_deref(),
-                Some("controlled_operation"),
-                Some("*"),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                match settings.rules.get(key).map(String::as_str) {
-                    Some("auto_deny") => return (ApprovalMode::AutoDeny, false),
-                    Some("manual") => return (ApprovalMode::Manual, false),
-                    Some("auto_approve")
-                        if full_access
-                            || (!full_access_only && (!manual_only || elevated_approval)) =>
-                    {
-                        return (ApprovalMode::AutoApprove, false)
-                    }
-                    _ => {}
-                }
-            }
-            if silent_deny {
-                return (ApprovalMode::AutoDeny, false);
-            }
-            if full_access_only || profile == "strict" {
-                return (ApprovalMode::Manual, false);
-            }
-            if risk_level
-                .map(|risk| {
-                    let rank = super::policy::risk_rank(risk);
-                    (matches!(profile, "balanced" | "focus") && rank <= 1)
-                        || (profile == "relaxed" && rank <= 2)
-                        || (matches!(profile, "trusted" | "full_access")
-                            && settings.risk_acknowledgement_valid(unix_now())
-                            && rank <= if profile == "full_access" { 4 } else { 3 })
-                })
-                .unwrap_or(false)
-            {
+            // Creating an exact scope still creates its own durable pending
+            // subject review below; the capability envelope is not a second
+            // equivalent review. Revocation only removes authority and is
+            // always available to a trusted host.
+            if matches!(request_key, "approval.scope.request" | "approval.scope.revoke") {
                 return (ApprovalMode::AutoApprove, false);
             }
-            if manual_only && !elevated_approval && !full_access {
+            if full_access_only || manual_only {
                 return (ApprovalMode::Manual, false);
+            }
+            if risk_level.is_some_and(|risk| super::policy::risk_rank(risk) <= 1) {
+                return (ApprovalMode::AutoApprove, false);
             }
             (default_mode, false)
         } else {
@@ -1238,10 +1358,10 @@ impl ApprovalManager {
             if let Some(subject) = &fact.subject {
                 use sha2::{Digest, Sha256};
                 validate_approval_subject(subject)?;
-                let expected_key = if subject.kind == CHANNEL_ACTION_SUBJECT {
-                    CHANNEL_ACTION_SUBJECT
-                } else {
-                    SCHEDULE_APPROVAL_KEY
+                let expected_key = match subject.kind.as_str() {
+                    CHANNEL_ACTION_SUBJECT => CHANNEL_ACTION_SUBJECT,
+                    "local.operation.scope" => "local.operation.scope",
+                    _ => SCHEDULE_APPROVAL_KEY,
                 };
                 let expected_id = format!(
                     "subject:{:x}",
@@ -1607,6 +1727,7 @@ fn validate_approval_subject(subject: &ApprovalSubject) -> Result<(), String> {
             | "channel.receiver.scope"
             | "channel.workflow.rule"
             | CHANNEL_ACTION_SUBJECT
+            | "local.operation.scope"
     ) || subject.id.is_empty()
         || subject.id.len() > 160
         || !subject
@@ -2036,7 +2157,7 @@ mod destructive_tests {
             requester.list_recent_facts()[0].resolution_reason,
             "full_access_profile_auto_approved"
         );
-        desktop.update_profile("strict", false).unwrap();
+        desktop.update_profile("standard", false).unwrap();
         assert!(matches!(
             requester.effective_mode_for_risk("R2"),
             ApprovalMode::Manual
@@ -2067,10 +2188,10 @@ mod destructive_tests {
         assert_eq!(settings.owner_user_id, "user-a");
         assert_eq!(settings.timeout_seconds, 37);
         assert!(!desktop.should_show_popup());
-        assert_eq!(settings.rules["risk:R3"], "manual");
-        assert_eq!(settings.rules["exhibit.web.build"], "auto_deny");
+        assert!(settings.rules.is_empty());
+        assert!(home.join("approval-settings.legacy-v1.json").is_file());
         stale.bind_identity("user-b", "agent-b").unwrap();
-        assert_eq!(desktop.get_settings().profile, "balanced");
+        assert_eq!(desktop.get_settings().profile, "standard");
         assert!(matches!(
             desktop.effective_mode_for_risk("R4"),
             ApprovalMode::Manual
@@ -2080,28 +2201,17 @@ mod destructive_tests {
     }
 
     #[test]
-    fn cross_instance_settings_explicit_rules_remain_authoritative_under_trusted() {
+    fn legacy_risk_rules_are_archived_and_do_not_change_standard_policy() {
         let home = test_home("cross-instance-rules");
         let requester = ApprovalManager::new_in(home.clone());
         let desktop = ApprovalManager::new_in(home.clone());
-        desktop
-            .update_profile_with_duration("trusted", true, Some(0))
-            .unwrap();
         desktop.update_rule("risk:R2", "auto_deny").unwrap();
-        assert!(matches!(
-            requester.effective_mode_for_risk("R2"),
-            ApprovalMode::AutoDeny
-        ));
-        desktop.update_rule("risk:R2", "manual").unwrap();
         assert!(matches!(
             requester.effective_mode_for_risk("R2"),
             ApprovalMode::Manual
         ));
-        desktop.update_rule("risk:R2", "inherit").unwrap();
-        assert!(matches!(
-            requester.effective_mode_for_risk("R2"),
-            ApprovalMode::AutoApprove
-        ));
+        assert!(requester.get_settings().rules.is_empty());
+        assert!(home.join("approval-settings.legacy-v1.json").is_file());
         drop((requester, desktop));
         let _ = fs::remove_dir_all(home);
     }
@@ -2142,7 +2252,7 @@ mod destructive_tests {
         }
         let home = test_home("real-cross-process-settings");
         let requester = ApprovalManager::new_in(home.clone());
-        for (profile, automatic) in [("full_access", true), ("strict", false)] {
+        for (profile, automatic) in [("full_access", true), ("standard", false)] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST_NAME, "--test-threads=1"])
                 .env(CHILD_HOME, &home)
@@ -2169,34 +2279,21 @@ mod destructive_tests {
     }
 
     #[test]
-    fn cross_instance_settings_concurrent_writers_do_not_lose_rules() {
-        let home = test_home("concurrent-settings");
-        let desktop = ApprovalManager::new_in(home.clone());
-        desktop
-            .update_profile_with_duration("full_access", true, Some(0))
-            .unwrap();
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-        let workers: Vec<_> = (0..8)
-            .map(|index| {
-                let manager = ApprovalManager::new_in(home.clone());
-                let barrier = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    barrier.wait();
-                    manager
-                        .update_rule(&format!("test.rule.{index}"), "manual")
-                        .unwrap();
-                })
-            })
-            .collect();
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        let settings = desktop.get_settings();
-        for index in 0..8 {
-            assert_eq!(settings.rules[&format!("test.rule.{index}")], "manual");
-        }
-        assert_eq!(settings.profile, "full_access");
-        drop(desktop);
+    fn legacy_rules_are_removed_and_archived_on_first_read() {
+        let home = test_home("legacy-settings-migration");
+        let manager = ApprovalManager::new_in(home.clone());
+        manager.update_rule("risk:R2", "auto_deny").unwrap();
+        manager.update_rule("*", "manual").unwrap();
+        let settings = manager.get_settings();
+        assert_eq!(settings.profile, "standard");
+        assert!(settings.rules.is_empty());
+        let archive: serde_json::Value = serde_json::from_slice(
+            &fs::read(home.join("approval-settings.legacy-v1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(archive["rules"]["risk:R2"], "auto_deny");
+        assert_eq!(archive["rules"]["*"], "manual");
+        drop(manager);
         let _ = fs::remove_dir_all(home);
     }
 
@@ -2225,12 +2322,35 @@ mod destructive_tests {
     }
 
     #[test]
+    fn newer_settings_schema_fails_closed_without_rewriting_source_file() {
+        let home = test_home("future-settings-schema");
+        let manager = ApprovalManager::new_in(home.clone());
+        fs::create_dir_all(&home).unwrap();
+        let path = home.join("approval-settings.json");
+        let original = br#"{"schema_version":3,"profile":"full_access","risk_acknowledged_at":1797062369,"future_field":{"keep":true}}"#;
+        fs::write(&path, original).unwrap();
+
+        assert!(!manager.is_full_access());
+        assert!(matches!(
+            manager.effective_mode_for_risk("R3"),
+            ApprovalMode::Manual
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        drop(manager);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn destructive_requests_cannot_be_auto_approved() {
         let home = test_home("destructive");
         let manager = Arc::new(ApprovalManager::new_in(home.clone()));
-        assert!(manager
+        manager
             .update_rule("system.filesystem.delete", "auto_approve")
-            .is_err());
+            .unwrap();
+        assert!(matches!(
+            manager.effective_mode_for_risk("R3"),
+            ApprovalMode::Manual
+        ));
         assert!(matches!(
             RequestType::FilesystemDelete.default_mode(),
             ApprovalMode::Manual
@@ -2258,10 +2378,10 @@ mod destructive_tests {
     }
 
     #[test]
-    fn wildcard_auto_approve_covers_non_destructive_only() {
+    fn legacy_wildcard_auto_deny_does_not_change_current_standard_defaults() {
         let home = test_home("wildcard");
         let manager = ApprovalManager::new_in(home.clone());
-        manager.update_rule("*", "auto_approve").unwrap();
+        manager.update_rule("*", "auto_deny").unwrap();
         let approved = manager
             .request_approval(
                 RequestType::UploadCode,
@@ -2270,18 +2390,18 @@ mod destructive_tests {
             )
             .unwrap();
         assert!(approved);
-        assert!(manager
-            .update_rule("system.filesystem.delete", "auto_approve")
-            .is_err());
+        assert!(matches!(
+            manager.effective_mode_for_risk("R3"),
+            ApprovalMode::Manual
+        ));
         drop(manager);
         let _ = fs::remove_dir_all(home);
     }
 
     #[test]
-    fn trusted_profile_allows_r3_but_not_r4() {
+    fn standard_profile_requires_review_for_r3_and_r4() {
         let home = test_home("trusted-profile");
-        let manager = ApprovalManager::new_in(home.clone());
-        manager.update_profile("trusted", true).unwrap();
+        let manager = Arc::new(ApprovalManager::new_in(home.clone()));
         assert!(matches!(
             manager.get_mode_for_key(
                 "system.filesystem.delete",
@@ -2289,7 +2409,7 @@ mod destructive_tests {
                 true,
                 Some("R3")
             ),
-            ApprovalMode::AutoApprove
+            ApprovalMode::Manual
         ));
         assert!(matches!(
             manager.get_mode_for_key(
@@ -2300,20 +2420,19 @@ mod destructive_tests {
             ),
             ApprovalMode::Manual
         ));
-        assert!(manager
-            .request_capability_approval(
+        let worker_manager = Arc::clone(&manager);
+        let worker = thread::spawn(move || worker_manager.request_capability_approval(
                 "system.filesystem.delete",
                 "R3",
                 "删除测试文件".to_string(),
                 "target=test.txt".to_string(),
-            )
-            .unwrap());
-        assert!(manager.list_pending().is_empty());
-        assert_eq!(
-            manager.list_recent_facts()[0].resolution_reason,
-            "local_rule_auto_approved"
-        );
-        drop(std::fs::remove_dir_all(home));
+            ));
+        let request_id = wait_for_pending(&manager, |_| true).map(|item| item.id).unwrap();
+        manager.respond(&request_id, true).unwrap();
+        assert!(worker.join().unwrap().unwrap());
+        assert_eq!(manager.list_recent_facts()[0].resolution_reason, "user_approved");
+        drop(manager);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
@@ -2369,14 +2488,14 @@ mod destructive_tests {
     }
 
     #[test]
-    fn elevated_profiles_reject_unsupported_acknowledgement_duration() {
+    fn full_access_rejects_unsupported_acknowledgement_duration() {
         let home = test_home("invalid-risk-duration");
         let manager = ApprovalManager::new_in(home.clone());
         let error = manager
             .update_profile_with_duration("full_access", true, Some(86_401))
             .expect_err("unsupported duration must be rejected");
         assert!(error.contains("风险授权有效期"));
-        assert_eq!(manager.get_settings().profile, "balanced");
+        assert_eq!(manager.get_settings().profile, "standard");
         drop(manager);
         let _ = fs::remove_dir_all(home);
     }
@@ -2398,7 +2517,7 @@ mod destructive_tests {
             ),
             ApprovalMode::AutoApprove
         ));
-        manager.update_profile("balanced", false).unwrap();
+        manager.update_profile("standard", false).unwrap();
         assert!(matches!(
             manager.get_mode_for_key(
                 "unsafe.system.delete",
@@ -2413,15 +2532,11 @@ mod destructive_tests {
     }
 
     #[test]
-    fn profiles_have_distinct_default_risk_postures() {
+    fn only_standard_and_full_access_profiles_are_supported() {
         let home = test_home("profile-postures");
         let manager = ApprovalManager::new_in(home.clone());
-        manager.update_profile("strict", false).unwrap();
-        assert!(matches!(
-            manager.effective_mode_for_risk("R1"),
-            ApprovalMode::Manual
-        ));
-        manager.update_profile("balanced", false).unwrap();
+        assert!(manager.update_profile("strict", false).is_err());
+        manager.update_profile("standard", false).unwrap();
         assert!(matches!(
             manager.effective_mode_for_risk("R1"),
             ApprovalMode::AutoApprove
@@ -2430,44 +2545,34 @@ mod destructive_tests {
             manager.effective_mode_for_risk("R2"),
             ApprovalMode::Manual
         ));
-        manager.update_profile("relaxed", false).unwrap();
-        assert!(matches!(
-            manager.effective_mode_for_risk("R2"),
-            ApprovalMode::AutoApprove
-        ));
+        manager.update_profile("full_access", true).unwrap();
+        assert!(matches!(manager.effective_mode_for_risk("R4"), ApprovalMode::AutoApprove));
         drop(manager);
         let _ = fs::remove_dir_all(home);
     }
 
     #[test]
-    fn focus_profile_suppresses_popup_and_routes_to_inbox() {
+    fn notification_mode_is_independent_from_standard_profile() {
         let home = test_home("focus-profile");
         let manager = ApprovalManager::new_in(home.clone());
-        manager.update_profile("focus", true).unwrap();
+        manager.update_notification_mode("inbox").unwrap();
         assert!(!manager.should_show_popup());
-        assert_eq!(manager.get_settings().notification_mode, "inbox");
+        assert_eq!(manager.get_settings().profile, "standard");
         manager.update_notification_mode("popup").unwrap();
         assert!(manager.should_show_popup());
-        assert_eq!(manager.get_settings().profile, "balanced");
+        assert_eq!(manager.get_settings().profile, "standard");
         drop(std::fs::remove_dir_all(home));
     }
 
     #[test]
-    fn inherit_removes_an_explicit_rule() {
-        let home = test_home("inherit-rule");
+    fn legacy_rule_files_are_not_exposed_after_normalization() {
+        let home = test_home("legacy-rule-normalization");
         let manager = ApprovalManager::new_in(home.clone());
         manager
             .update_rule("ai.client.import", "auto_approve")
             .unwrap();
-        assert!(manager
-            .get_settings()
-            .rules
-            .contains_key("ai.client.import"));
-        manager.update_rule("ai.client.import", "inherit").unwrap();
-        assert!(!manager
-            .get_settings()
-            .rules
-            .contains_key("ai.client.import"));
+        assert!(manager.get_settings().rules.is_empty());
+        assert!(home.join("approval-settings.legacy-v1.json").is_file());
         drop(manager);
         let _ = fs::remove_dir_all(home);
     }
@@ -2476,14 +2581,10 @@ mod destructive_tests {
     fn automatic_approval_is_recorded_as_a_fact() {
         let home = test_home("automatic-fact");
         let manager = ApprovalManager::new_in(home.clone());
-        manager
-            .update_rule("ai.client.import", "auto_approve")
-            .unwrap();
-
         assert!(manager
             .request_capability_approval(
                 "ai.client.import",
-                "R2",
+                "R1",
                 "导入 AI 配置".to_string(),
                 "target=codex".to_string(),
             )
@@ -2492,7 +2593,7 @@ mod destructive_tests {
         let facts = manager.list_recent_facts();
         assert_eq!(facts[0].request_type, "ai.client.import");
         assert_eq!(facts[0].status, ApprovalFactStatus::Approved);
-        assert_eq!(facts[0].resolution_reason, "local_rule_auto_approved");
+        assert_eq!(facts[0].resolution_reason, "standard_policy_auto_approved");
         drop(manager);
         let _ = fs::remove_dir_all(home);
     }
@@ -2543,7 +2644,7 @@ mod destructive_tests {
         .unwrap();
         let manager = ApprovalManager::new_in(home.clone());
         manager.bind_identity("user-a", "agent-a").unwrap();
-        manager.update_profile("trusted", true).unwrap();
+        manager.update_profile("full_access", true).unwrap();
         manager
             .update_rule("ai.client.import", "auto_approve")
             .unwrap();
@@ -2581,7 +2682,7 @@ mod destructive_tests {
             ApprovalMode::Manual
         ));
         manager.bind_identity("user-b", "agent-a").unwrap();
-        assert_eq!(manager.get_settings().profile, "balanced");
+        assert_eq!(manager.get_settings().profile, "standard");
         assert!(!manager
             .get_settings()
             .rules
@@ -2660,7 +2761,7 @@ mod destructive_tests {
         )
         .unwrap();
         manager.bind_identity("user-b", "agent-a").unwrap();
-        assert_eq!(manager.get_settings().profile, "balanced");
+        assert_eq!(manager.get_settings().profile, "standard");
         assert!(!manager
             .get_settings()
             .risk_acknowledgement_valid(super::unix_now()));
@@ -2707,10 +2808,8 @@ mod destructive_tests {
     fn exact_manual_rule_overrides_controlled_operation_auto_approval() {
         let home = test_home("exact-rule-priority");
         let manager = Arc::new(ApprovalManager::new_in(home.clone()));
-        manager
-            .update_rule("controlled_operation", "auto_approve")
-            .unwrap();
-        manager.update_rule("ai.client.import", "manual").unwrap();
+        manager.update_rule("controlled_operation", "auto_approve").unwrap();
+        manager.update_rule("ai.client.import", "auto_approve").unwrap();
 
         let worker_manager = Arc::clone(&manager);
         let worker = thread::spawn(move || {
@@ -2722,7 +2821,7 @@ mod destructive_tests {
             )
         });
         let request_id = wait_for_pending(&manager, |_| true).map(|item| item.id);
-        let request_id = request_id.expect("exact manual rule must enter the approval queue");
+        let request_id = request_id.expect("legacy per-action rule must not auto-approve R2");
         manager.respond(&request_id, false).unwrap();
         assert!(!worker.join().expect("approval worker panicked").unwrap());
         drop(manager);
@@ -2730,7 +2829,7 @@ mod destructive_tests {
     }
 
     #[test]
-    fn exact_auto_approve_rule_overrides_broader_manual_rule() {
+    fn legacy_auto_approve_rule_does_not_override_standard_review() {
         let home = test_home("exact-auto-priority");
         let manager = ApprovalManager::new_in(home.clone());
         manager.update_rule("*", "manual").unwrap();
@@ -2740,7 +2839,7 @@ mod destructive_tests {
 
         assert!(matches!(
             manager.get_mode_for_key("ai.client.import", ApprovalMode::Manual, false, Some("R2")),
-            ApprovalMode::AutoApprove
+            ApprovalMode::Manual
         ));
         drop(manager);
         let _ = fs::remove_dir_all(home);
@@ -2809,7 +2908,7 @@ mod destructive_tests {
     fn workflow_approval_uses_stable_id_without_timeout() {
         let home = test_home("workflow-stable-id");
         let manager = Arc::new(ApprovalManager::new_in(home.clone()));
-        // 默认档位（balanced）下 R3 工作流步骤必须人工确认，用来验证工作流审批
+        // 默认标准模式下 R3 工作流步骤必须人工确认，用来验证工作流审批
         // 走的是稳定的 run 级 ID，并且不会被套上超时。完全放行档位下的自动批准
         // 由 workflow_approval_is_auto_approved_under_full_access 单独覆盖。
         let approval_id = "workflow:run-1:WX-UPLOAD".to_string();

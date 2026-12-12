@@ -52,15 +52,11 @@ fn full_access_covers_source_reviews_and_every_risk_despite_stored_denials() {
         .list_recent_facts()
         .iter()
         .all(|fact| fact.resolution_reason == FULL_ACCESS_AUTO_APPROVED));
-    manager.update_profile("balanced", false).unwrap();
-    assert!(!manager
-        .request_capability_approval(
-            "test.operation",
-            "R4",
-            "deny restored".into(),
-            String::new()
-        )
-        .unwrap());
+    manager.update_profile("standard", false).unwrap();
+    assert!(matches!(
+        manager.effective_mode_for_risk("R4"),
+        ApprovalMode::Manual
+    ));
     drop(manager);
     let _ = fs::remove_dir_all(root);
 }
@@ -99,7 +95,7 @@ fn full_access_covers_all_bound_contracts_with_exact_binding_and_revocation() {
         grants.push((fact, contract));
     }
     assert!(manager.list_pending().is_empty());
-    manager.update_profile("balanced", false).unwrap();
+    manager.update_profile("standard", false).unwrap();
     for (fact, contract) in grants {
         assert!(manager
             .verify_subject_approval(&fact.id, &contract)
@@ -149,10 +145,76 @@ fn enabling_full_access_resolves_live_pending_source_and_contract_across_instanc
 }
 
 #[test]
+fn revoked_full_access_fact_cannot_resume_a_waiting_capability() {
+    let root = home("revoke-before-resume");
+    let requester = Arc::new(ApprovalManager::new_in(root.clone()));
+    let settings = ApprovalManager::new_in(root.clone());
+    let worker_manager = Arc::clone(&requester);
+    let worker = std::thread::spawn(move || {
+        worker_manager.request_capability_approval_with_cancel_for_invocation(
+            "invocation-race-1",
+            "test.operation",
+            "R3",
+            "race fixture".into(),
+            "no side effect is attached".into(),
+            || Ok(false),
+        )
+    });
+    wait_for_pending(&settings);
+    settings.update_profile("full_access", true).unwrap();
+    let fact = settings
+        .list_recent_facts()
+        .into_iter()
+        .find(|fact| fact.id == "invocation-race-1")
+        .unwrap();
+    assert_eq!(fact.status, ApprovalFactStatus::Approved);
+    assert_eq!(fact.resolution_reason, FULL_ACCESS_AUTO_APPROVED);
+    settings.update_profile("standard", false).unwrap();
+
+    let result = worker.join().unwrap();
+    assert!(result.unwrap_err().contains("APPROVAL_POLICY_CHANGED"));
+    let retained = settings
+        .list_recent_facts()
+        .into_iter()
+        .find(|fact| fact.id == "invocation-race-1")
+        .unwrap();
+    assert_eq!(retained.status, ApprovalFactStatus::Approved);
+    assert_eq!(retained.resolution_reason, FULL_ACCESS_AUTO_APPROVED);
+    drop((requester, settings));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn enabling_full_access_resolves_live_scope_review_across_instances() {
+    let root = home("pending-scope");
+    let requester = ApprovalManager::new_in(root.clone());
+    let settings = ApprovalManager::new_in(root.clone());
+    let contract = subject("local.operation.scope", 1);
+    let pending = requester
+        .begin_subject_approval(contract.clone(), "scope".into(), "exact local scope".into())
+        .unwrap();
+    assert_eq!(pending.request_type, "local.operation.scope");
+    assert_eq!(pending.status, ApprovalFactStatus::Pending);
+    settings
+        .update_profile_with_duration("full_access", true, Some(0))
+        .unwrap();
+    assert_eq!(
+        requester
+            .verify_subject_approval(&pending.id, &contract)
+            .unwrap()
+            .resolution_reason,
+        FULL_ACCESS_AUTO_APPROVED
+    );
+    assert!(requester.list_pending().is_empty());
+    drop((requester, settings));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn ordinary_profiles_cannot_skip_explicit_source_review_with_auto_rule() {
     let root = home("ordinary");
     let manager = Arc::new(ApprovalManager::new_in(root.clone()));
-    manager.update_profile("trusted", true).unwrap();
+    manager.update_profile("standard", false).unwrap();
     manager
         .update_rule("extension.source.install", "auto_approve")
         .unwrap();
@@ -239,7 +301,7 @@ fn legacy_read_only_grant_remains_valid_only_during_full_access() {
     assert!(manager
         .verify_subject_approval(&fact.id, &contract)
         .is_err());
-    manager.update_profile("balanced", false).unwrap();
+    manager.update_profile("standard", false).unwrap();
     assert!(manager
         .verify_read_only_schedule_approval(&fact.id, &contract)
         .is_err());

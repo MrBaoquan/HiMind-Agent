@@ -59,6 +59,9 @@ pub(crate) struct WorkflowDraft {
     pub name: String,
     pub manifest: WorkflowDraftManifest,
     pub source_root: PathBuf,
+    /// 会话选择的聚合仓/可信工作区根。源码工程可以位于其子目录。
+    #[serde(default)]
+    pub workspace_root: PathBuf,
     pub candidate_path: PathBuf,
     pub candidate_sha256: String,
     pub state: ExtensionCandidateState,
@@ -85,6 +88,13 @@ pub(crate) struct WorkflowDraft {
 }
 
 impl WorkflowDraft {
+    pub(crate) fn authoring_workspace_root(&self) -> &Path {
+        if self.workspace_root.as_os_str().is_empty() {
+            &self.source_root
+        } else {
+            &self.workspace_root
+        }
+    }
     /// 该版本的候选是否已经离开本机（提交到工作台或发布到分发渠道）。
     ///
     /// 未离开本机的候选只是构建产物，允许随源码重建；一旦提交，内容必须冻结，
@@ -104,7 +114,7 @@ impl WorkflowDraft {
             id: self.package_id.clone(),
             version: self.version.clone(),
             candidate_sha256: self.candidate_sha256.clone(),
-            workspace_root: self.source_root.to_string_lossy().to_string(),
+            workspace_root: self.authoring_workspace_root().to_string_lossy().to_string(),
             source: ExtensionSourceRef {
                 kind: ExtensionSourceKind::Local,
                 id: "local:workflow-workspace".to_string(),
@@ -135,7 +145,14 @@ pub(crate) fn read(package_id: &str, version: &str) -> Result<WorkflowDraft, Box
 }
 
 pub(crate) fn save_from_source(source_root: &Path) -> Result<WorkflowDraft, Box<dyn Error>> {
-    save_from_source_to_root(source_root, &drafts_root())
+    save_from_source_with_workspace(source_root, source_root)
+}
+
+pub(crate) fn save_from_source_with_workspace(
+    source_root: &Path,
+    workspace_root: &Path,
+) -> Result<WorkflowDraft, Box<dyn Error>> {
+    save_from_source_to_root(source_root, workspace_root, &drafts_root())
 }
 
 pub(crate) fn test(package_id: &str, version: &str) -> Result<WorkflowDraft, Box<dyn Error>> {
@@ -167,6 +184,7 @@ fn confirm_in_root(
     version: &str,
     capabilities: Option<&[CapabilityDescriptor]>,
 ) -> Result<WorkflowDraft, Box<dyn Error>> {
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("workflow", package_id)?;
     let root = drafts_root();
     let mut draft = test_in_root(package_id, version, &root, capabilities)?;
     draft.confirmed_at = Some(now_stamp());
@@ -261,10 +279,16 @@ pub(crate) fn mark_submitted(
 
 fn save_from_source_to_root(
     source_root: &Path,
+    workspace_root: &Path,
     storage_root: &Path,
 ) -> Result<WorkflowDraft, Box<dyn Error>> {
     let source_root = source_root.canonicalize()?;
+    let workspace_root = workspace_root.canonicalize()?;
+    if !workspace_root.is_dir() || !source_root.starts_with(&workspace_root) {
+        return Err("Workflow 源码工程必须位于所选 workspace_root 内".into());
+    }
     let package = crate::workflow::load_from_directory(&source_root)?;
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("workflow", &package.id)?;
     let draft_root = draft_version_root(storage_root, &package.id, &package.version);
     fs::create_dir_all(&draft_root)?;
     let staging = draft_root.join("package");
@@ -336,6 +360,7 @@ fn save_from_source_to_root(
                 .collect(),
         },
         source_root,
+        workspace_root,
         candidate_path,
         candidate_sha256,
         state: ExtensionCandidateState::Candidate,
@@ -364,6 +389,7 @@ fn test_in_root(
     storage_root: &Path,
     capabilities: Option<&[CapabilityDescriptor]>,
 ) -> Result<WorkflowDraft, Box<dyn Error>> {
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("workflow", package_id)?;
     let mut draft = read_from_root(storage_root, package_id, version)?;
     if !sha256_file(&draft.candidate_path)?.eq_ignore_ascii_case(&draft.candidate_sha256) {
         return Err("Workflow 候选包已变化，请重新保存并测试".into());
@@ -970,7 +996,7 @@ mod tests {
         let root = workflow_root("save-test");
         let source = root.join("source");
         let storage = root.join("storage");
-        let draft = save_from_source_to_root(&source, &storage).unwrap();
+        let draft = save_from_source_to_root(&source, &source, &storage).unwrap();
         assert_eq!(draft.state, ExtensionCandidateState::Candidate);
         assert!(draft.candidate_path.is_file());
         let candidate = draft.candidate_record().unwrap();
@@ -991,11 +1017,28 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_workspace_identity_is_preserved_for_a_nested_workflow() {
+        let root = workflow_root("aggregate-workspace");
+        let source = root.join("source");
+        let storage = root.join("storage");
+        let draft = save_from_source_to_root(&source, &root, &storage).unwrap();
+        assert_eq!(draft.workspace_root, root.canonicalize().unwrap());
+        assert_eq!(
+            draft.candidate_record().unwrap().workspace_root,
+            root.canonicalize().unwrap().to_string_lossy().to_string()
+        );
+        let unrelated = root.join("unrelated");
+        fs::create_dir_all(&unrelated).unwrap();
+        assert!(save_from_source_to_root(&source, &unrelated, &storage).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn restaging_rebuilds_an_unsubmitted_candidate_when_the_source_changes() {
         let root = workflow_root("restage-unsubmitted");
         let source = root.join("source");
         let storage = root.join("storage");
-        let first = save_from_source_to_root(&source, &storage).unwrap();
+        let first = save_from_source_to_root(&source, &source, &storage).unwrap();
         assert_eq!(first.state, ExtensionCandidateState::Candidate);
 
         let manifest_path = source.join("workflow.json");
@@ -1008,7 +1051,7 @@ mod tests {
         )
         .unwrap();
 
-        let restaged = save_from_source_to_root(&source, &storage).unwrap();
+        let restaged = save_from_source_to_root(&source, &source, &storage).unwrap();
         assert_ne!(restaged.candidate_sha256, first.candidate_sha256);
         assert_eq!(restaged.state, ExtensionCandidateState::Candidate);
         assert_eq!(restaged.manifest.name, "Authoring Renamed");
@@ -1022,7 +1065,7 @@ mod tests {
         let root = workflow_root("restage-submitted");
         let source = root.join("source");
         let storage = root.join("storage");
-        save_from_source_to_root(&source, &storage).unwrap();
+        save_from_source_to_root(&source, &source, &storage).unwrap();
         let mut submitted = read_from_root(&storage, "com.example.authoring", "1.0.0").unwrap();
         submitted.state = ExtensionCandidateState::Submitted;
         submitted.submitted_at = Some(now_stamp());
@@ -1038,7 +1081,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = save_from_source_to_root(&source, &storage).unwrap_err();
+        let error = save_from_source_to_root(&source, &source, &storage).unwrap_err();
         assert!(error.to_string().contains("递增版本号"));
         let _ = fs::remove_dir_all(root);
     }
@@ -1060,7 +1103,7 @@ mod tests {
         );
         let source = root.join("source");
         let storage = root.join("storage");
-        save_from_source_to_root(&source, &storage).unwrap();
+        save_from_source_to_root(&source, &source, &storage).unwrap();
         let tested = test_in_root("com.example.authoring", "1.0.0", &storage, None).unwrap();
         assert_eq!(tested.state, ExtensionCandidateState::Tested);
         let lock = tested.lock.unwrap();
@@ -1125,7 +1168,7 @@ mod tests {
         );
         let source = root.join("source");
         let storage = root.join("storage");
-        save_from_source_to_root(&source, &storage).unwrap();
+        save_from_source_to_root(&source, &source, &storage).unwrap();
         let error = test_in_root("com.example.authoring", "1.0.0", &storage, None).unwrap_err();
         assert!(error
             .to_string()
@@ -1154,7 +1197,7 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        save_from_source_to_root(&source, &storage).unwrap();
+        save_from_source_to_root(&source, &source, &storage).unwrap();
         let error = test_in_root("com.example.authoring", "1.0.0", &storage, Some(&[]))
             .unwrap_err()
             .to_string();
@@ -1183,7 +1226,7 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        save_from_source_to_root(&source, &storage).unwrap();
+        save_from_source_to_root(&source, &source, &storage).unwrap();
         let tested = test_in_root("com.example.authoring", "1.0.0", &storage, Some(&[])).unwrap();
         assert!(tested
             .warnings
@@ -1251,7 +1294,7 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        save_from_source_to_root(&source, &storage).unwrap();
+        save_from_source_to_root(&source, &source, &storage).unwrap();
         let tested = test_in_root(
             "com.example.authoring",
             "1.0.0",
@@ -1274,7 +1317,7 @@ mod tests {
         let root = workflow_root("changed-source");
         let source = root.join("source");
         let storage = root.join("storage");
-        save_from_source_to_root(&source, &storage).unwrap();
+        save_from_source_to_root(&source, &source, &storage).unwrap();
         fs::write(source.join("steps.md"), "changed").unwrap();
         let error = test_in_root("com.example.authoring", "1.0.0", &storage, None).unwrap_err();
         assert!(error.to_string().contains("Candidate 生成后发生变化"));

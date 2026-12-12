@@ -25,6 +25,39 @@ fn validate_id(id: &str) -> Result<(), Box<dyn Error>> {
 
 pub(crate) const CONTRACT_VERSION: &str = "1.0.0";
 
+thread_local! {
+    static CANDIDATE_LOCKS: std::cell::RefCell<std::collections::BTreeSet<PathBuf>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// Serializes save, test, confirmation and use of one candidate across processes.
+/// Nested calls on this thread share the outer lease.
+pub(crate) struct CandidateGuard {
+    path: PathBuf,
+    lock: Option<crate::store::atomic_file::AtomicFileLock>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl Drop for CandidateGuard {
+    fn drop(&mut self) {
+        if self.lock.is_some() {
+            CANDIDATE_LOCKS.with(|locks| { locks.borrow_mut().remove(&self.path); });
+        }
+    }
+}
+pub(crate) fn candidate_lock(kind: &str, id: &str) -> Result<CandidateGuard, Box<dyn Error>> {
+    validate_id(id)?;
+    if !matches!(kind, "plugin" | "skill" | "workflow" | "expert" | "instruction") {
+        return Err("invalid candidate kind".into());
+    }
+    let path = crate::store::paths::agent_home().join("data/extension-candidate-locks").join(format!("{kind}-{id}"));
+    let nested = CANDIDATE_LOCKS.with(|locks| locks.borrow().contains(&path));
+    let lock = if nested { None } else {
+        let lock = crate::store::atomic_file::lock(&path)?;
+        CANDIDATE_LOCKS.with(|locks| { locks.borrow_mut().insert(path.clone()); });
+        Some(lock)
+    };
+    Ok(CandidateGuard { path, lock, _thread:std::marker::PhantomData })
+}
+
 /// Stop a pinned development activation, retaining its archive and audit receipt.
 /// A missing source directory must not make an orphaned activation undeletable.
 #[derive(Debug, Deserialize)]
@@ -188,6 +221,7 @@ pub(crate) fn operation_lock(
 
 pub(crate) fn activate_plugin(input: ActivationInput) -> Result<Value, Box<dyn Error>> {
     input.validate()?;
+    let _candidate = candidate_lock("plugin", &input.id)?;
     let draft = crate::plugin_authoring::read(&input.id, &input.version)?;
     let workspace = draft
         .workspace_path
@@ -207,14 +241,30 @@ pub(crate) fn activate_plugin(input: ActivationInput) -> Result<Value, Box<dyn E
     )?)
 }
 
+pub(crate) fn activate_skill(input: ActivationInput, facts: &[crate::skill::resolver::CapabilityFact]) -> Result<Value, Box<dyn Error>> {
+    input.validate()?;
+    let _candidate = candidate_lock("skill", &input.id)?;
+    let location = input.workspace_root.to_string_lossy().to_string();
+    crate::app::commands::with_skill_location(Some(&location), || {
+        let draft = crate::skill::authoring::read(&input.id, &input.version).map_err(|e| e.to_string())?;
+        let workspace = draft.workspace_path.as_deref().ok_or("skill candidate has no workspace identity")?;
+        input.check(&draft.manifest.id, &draft.manifest.version, &draft.candidate_sha256,
+            workspace, &draft.candidate_path, draft.tested_at.is_some(), draft.confirmed_at.is_some())
+            .map_err(|e| e.to_string())?;
+        let result = crate::skill::authoring::activate(&input.id, &input.version, facts).map_err(|e| e.to_string())?;
+        serde_json::to_value(result).map_err(|e| e.to_string())
+    }).map_err(Into::into)
+}
+
 pub(crate) fn activate_workflow(input: ActivationInput) -> Result<Value, Box<dyn Error>> {
     input.validate()?;
+    let _candidate = candidate_lock("workflow", &input.id)?;
     let draft = crate::workflow::read_authoring_draft(&input.id, &input.version)?;
     input.check(
         &draft.package_id,
         &draft.version,
         &draft.candidate_sha256,
-        &draft.source_root,
+        draft.authoring_workspace_root(),
         &draft.candidate_path,
         draft.tested_at.is_some(),
         draft.confirmed_at.is_some(),

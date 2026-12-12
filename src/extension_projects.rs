@@ -1074,8 +1074,22 @@ pub(crate) fn create_workflow_skeleton(
 }
 
 pub(crate) fn build(project_id: &str) -> Result<ExtensionCandidate, Box<dyn Error>> {
+    build_in_workspace(project_id, None)
+}
+
+pub(crate) fn build_in_workspace(
+    project_id: &str,
+    authoring_root: Option<&Path>,
+) -> Result<ExtensionCandidate, Box<dyn Error>> {
     let project = find_record(project_id)?;
     let workspace = project.workspace_path.canonicalize()?;
+    let candidate_root = authoring_root
+        .map(Path::canonicalize)
+        .transpose()?
+        .unwrap_or_else(|| workspace.clone());
+    if !workspace.starts_with(&candidate_root) {
+        return Err("扩展源码不在本次构建工作区内，请先在其所属工作区构建依赖".into());
+    }
     // The commit is provenance metadata for Dashboard submissions; developers do not need to manage it.
     if !project.source_repository.trim().is_empty() {
         if let Some(commit) = git_head(&workspace) {
@@ -1085,7 +1099,7 @@ pub(crate) fn build(project_id: &str) -> Result<ExtensionCandidate, Box<dyn Erro
     cleanup_temporary_candidates(&workspace);
     if project.kind == ExtensionProjectKind::Workflow {
         return Ok(ExtensionCandidate::Workflow(
-            crate::workflow::save_authoring_candidate(&workspace)?,
+            crate::workflow::save_from_source_with_workspace(&workspace, &candidate_root)?,
         ));
     }
     if project.kind == ExtensionProjectKind::Expert {
@@ -1126,26 +1140,23 @@ pub(crate) fn build(project_id: &str) -> Result<ExtensionCandidate, Box<dyn Erro
         match project.kind {
             ExtensionProjectKind::Plugin => {
                 let draft =
-                    crate::plugin_authoring::save(crate::plugin_authoring::PluginDraftInput {
+                    crate::plugin_authoring::save_in_workspace(crate::plugin_authoring::PluginDraftInput {
                         package_path: temporary.clone(),
                         revision_of_version: None,
                         parent_submission_id: None,
-                    })?;
-                Ok(ExtensionCandidate::Plugin(
-                    crate::plugin_authoring::associate_workspace(draft, &workspace)?,
-                ))
+                    }, Some(&candidate_root))?;
+                Ok(ExtensionCandidate::Plugin(draft))
             }
             ExtensionProjectKind::Skill => {
-                let draft = crate::skill::authoring::import_package(
+                let draft = crate::skill::authoring::import_package_in_workspace(
                     crate::skill::authoring::SkillPackageInput {
                         package_path: temporary.clone(),
                         revision_of_version: None,
                         parent_submission_id: None,
                     },
+                    Some(&candidate_root),
                 )?;
-                Ok(ExtensionCandidate::Skill(
-                    crate::skill::authoring::associate_workspace(draft, &workspace)?,
-                ))
+                Ok(ExtensionCandidate::Skill(draft))
             }
             ExtensionProjectKind::Workflow => {
                 unreachable!("workflow candidate returned above")

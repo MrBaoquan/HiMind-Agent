@@ -75,7 +75,7 @@ assert.ok(/searchRef/.test(rail) && /clearSearch/.test(rail), '设置搜索清�
 assert.ok(/\.settings-rail-search-clear\s*\{[^}]*width:\s*24px; height:\s*24px/.test(styles), '设置搜索清除按钮命中区必须 ≥24×24');
 assert.ok(/settingsFieldMatches\(filter\)/.test(rail), '搜索要同时命中具体设置字段');
 assert.ok(/data-setting=\{anchor\}/.test(settingsPage) && /data-setting="theme"|anchor="theme"/.test(settingsPage + appearance), '设置字段需要稳定的搜索目标');
-for (const settingId of ['theme', 'update-check', 'remote-accept', 'approval-exception', 'runtime-status', 'runtime-logs']) {
+for (const settingId of ['theme', 'update-check', 'remote-accept', 'approval-profile', 'runtime-status', 'runtime-logs']) {
   assert.ok(new RegExp(`id: '${settingId}'`).test(catalog), `设置字段搜索缺少 ${settingId}`);
 }
 assert.ok(/\.settings-rail-alias \{/.test(styles), 'styles.css 必须有 .settings-rail-alias 样式');
@@ -199,6 +199,7 @@ assert.ok(/\.credential-center-body\s*\{[^}]*padding:\s*12px 14px 14px/.test(sty
 // 审批策略的说明条必须与同卡片内的分组使用一致的横向内边距；只有完全放行且授权有效时，
 // 才能提示「所有本机审批自动通过」，否则文案会与实际策略矛盾。
 assert.match(styles, /\.approval-independent-note\s*\{[^}]*padding-inline:\s*14px/, '审批说明必须与审批分组共用 14px 横向内边距');
-assert.match(settingsPage, /approvalProfile === 'full_access' && settings\.risk_acknowledged[\s\S]{0,160}所有本机审批自动通过/, '完全放行说明必须受策略与授权状态约束');
+assert.match(settingsPage, /const fullyActive = approvalProfile === 'full_access' && settings\.effective_full_access === true/, '完全放行应读取宿主实际生效状态');
+assert.match(settingsPage, /\{fullyActive \? <div className="security-note compact approval-independent-note">[^\n]+所有本机审批自动通过/, '所有本机审批自动通过的说明只在完全放行生效时显示');
 
 console.log(`settings IA: ${groups.length} 组 / ${totalItems} 条，深链白名单、窄窗折叠、AI 连接约定校验通过`);

@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -315,6 +315,9 @@ fn authorize_broker_invocation(
 
 #[derive(Clone)]
 enum CapabilityHandler {
+    LocalApprovalScopeRequest,
+    LocalApprovalScopeStatus,
+    LocalApprovalScopeRevoke,
     SystemHealth,
     RuntimeWorkspaceCheck,
     MissionPermissionSet,
@@ -474,6 +477,7 @@ enum CapabilityHandler {
     SkillSubmissionSubmit,
     SkillSubmissionStatus,
     SkillCandidateConfirm,
+    SkillCandidateActivate,
     PluginCandidateSave,
     PluginCandidateTest,
     PluginCandidateConfirm,
@@ -1643,6 +1647,18 @@ impl CapabilityGateway {
                 CapabilityHandler::McpConnectionTest,
             ),
             registration(
+                "approval.scope.request", "申请明确影响范围", "提出绑定可信会话工作区、具体能力和完整目标参数的范围合同。标准下仅首次确认；返回等待状态不是已授权。不能通过参数代为批准。",
+                "local_write", json!({"type":"object","properties":{"workspace_root":{"type":"string"},"operations":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"object"}},"expires_at_unix":{"type":"integer","minimum":1}},"required":["workspace_root","operations","expires_at_unix"],"additionalProperties":false}), CapabilityHandler::LocalApprovalScopeRequest,
+            ),
+            registration(
+                "approval.scope.status", "查询影响范围授权", "只读核对范围的合同、审核来源、有效期和撤销状态。不批准或执行。", "read_only",
+                json!({"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}), CapabilityHandler::LocalApprovalScopeStatus,
+            ),
+            registration(
+                "approval.scope.revoke", "撤销影响范围授权", "立即撤销一项本机精确范围授权；未执行的后续操作将重新判定。", "local_action",
+                json!({"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}), CapabilityHandler::LocalApprovalScopeRevoke,
+            ),
+            registration(
                 "extension.authoring.identity",
                 "扩展创作身份",
                 "返回当前 Agent 的创作者身份，用于生成插件和 Skill Manifest。",
@@ -2074,19 +2090,22 @@ impl CapabilityGateway {
                 }),
                 CapabilityHandler::ExtensionDistributionPreview,
             ),
-            registration(
+            registration_versioned(
                 "extension.distribution.publish",
+                "1.1.0",
                 "按目标发布扩展",
-                "按项目生效的分发目标投递已确认候选制品：GitHub 目标要求签名，发布 Tag/制品/清单与 Workflow lock 后校验远端内容并幂等更新公开 Catalog；全部核验通过才记为 published，Catalog 失败保留 catalog_pending；工作台目标单独提审。",
+                "按只读预览返回的 Candidate SHA 和 preview_revision 重新核对来源、目标、仓库、分支及签名身份后再发布；Catalog 失败保留 catalog_pending，工作台目标单独提审。",
                 "network_write",
                 json!({
                     "type": "object",
                     "properties": {
                         "kind": { "type": "string", "enum": ["plugin", "skill", "workflow"] },
                         "id": { "type": "string" },
-                        "version": { "type": "string" }
+                        "version": { "type": "string" },
+                        "candidate_sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+                        "preview_revision": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
                     },
-                    "required": ["kind", "id", "version"],
+                    "required": ["kind", "id", "version", "candidate_sha256", "preview_revision"],
                     "additionalProperties": false
                 }),
                 CapabilityHandler::ExtensionDistributionPublish,
@@ -2473,14 +2492,13 @@ impl CapabilityGateway {
             registration(
                 "extension.workspace.build",
                 "构建扩展工作区",
-                "按工作区枚举扩展项目、计算依赖计划并按顺序构建，返回成功/失败/依赖阻断的逐项账。scope=full 构建全部，incremental 只补未构建项。",
+                "只在所选可信工作区内按计划构建、测试并冻结不可变候选，返回逐项Candidate SHA。不会安装或激活。scope=full 构建全部，incremental 只补未构建项；扩展投影、安装和激活使用单独的SHA绑定能力。",
                 "local_action",
                 json!({
                     "type": "object",
                     "properties": {
                         "workspace_root": { "type": "string", "minLength": 1, "maxLength": 1000 },
                         "scope": { "enum": ["full", "incremental"] },
-                        "update_workspace_versions": { "type": "boolean", "description": "等于界面上的「更新工作区版本」：显式允许把被锁在旧版本的 Skill 升到当前 Store 版本" },
                         "project_ids": { "type": "array", "maxItems": 200, "items": { "type": "string", "maxLength": 200 } }
                     },
                     "required": ["workspace_root"],
@@ -4046,44 +4064,55 @@ impl CapabilityGateway {
                 json!({
                     "type": "object",
                     "properties": {
+                        "workspace_root": { "type": "string", "minLength": 1 },
                         "package_path": { "type": "string" },
                         "revision_of_version": { "type": "string" },
                         "parent_submission_id": { "type": "string" }
                     },
-                    "required": ["package_path"],
+                    "required": ["workspace_root", "package_path"],
                     "additionalProperties": false
                 }),
                 CapabilityHandler::SkillCandidateSave,
             ),
-            registration(
+            registration_versioned(
                 "extension.skill.candidate.test",
+                "1.1.0",
                 "测试 Skill 候选",
                 "执行 Skill 依赖预检、包校验和客户端渲染测试。",
                 "local_write",
-                authoring_identity_schema(),
+                authoring_workspace_identity_schema(),
                 CapabilityHandler::SkillCandidateTest,
             ),
-            registration(
+            registration_versioned(
                 "extension.skill.candidate.confirm",
+                "1.1.0",
                 "确认 Skill 候选",
                 "复验候选包哈希后确认当前版本，后续提交审核只能引用该不可变候选。",
                 "local_write",
-                authoring_identity_schema(),
+                authoring_workspace_identity_schema(),
                 CapabilityHandler::SkillCandidateConfirm,
             ),
-            registration(
+            registration_versioned(
+                "extension.skill.candidate.activate", "1.0.0", "激活技能候选",
+                "按工作区和 SHA-256 激活已测试且已确认的 Skill，投影到当前作用域支持的客户端；不构建、不发布。",
+                "local_write", crate::app::extension_lifecycle::activation_schema(), CapabilityHandler::SkillCandidateActivate,
+            ),
+            registration_versioned(
                 "extension.test",
+                "1.1.0",
                 "测试扩展候选",
-                "按插件、Skill 或 Workflow 类型执行候选测试并返回结构化报告。",
+                "按插件、Skill 或 Workflow 类型和指定 Candidate SHA 执行测试并返回结构化报告。",
                 "local_write",
                 json!({
                     "type": "object",
                     "properties": {
                         "kind": { "type": "string", "enum": ["plugin", "skill", "workflow"] },
                         "id": { "type": "string" },
-                        "version": { "type": "string" }
+                        "version": { "type": "string" },
+                        "workspace_root": { "type": "string", "minLength": 1 },
+                        "candidate_sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
                     },
-                    "required": ["kind", "id", "version"],
+                    "required": ["kind", "id", "version", "workspace_root", "candidate_sha256"],
                     "additionalProperties": false
                 }),
                 CapabilityHandler::ExtensionTest,
@@ -4159,29 +4188,32 @@ impl CapabilityGateway {
                 json!({
                     "type": "object",
                     "properties": {
+                        "workspace_root": { "type": "string", "minLength": 1 },
                         "package_path": { "type": "string" },
                         "revision_of_version": { "type": "string" },
                         "parent_submission_id": { "type": "string" }
                     },
-                    "required": ["package_path"],
+                    "required": ["workspace_root", "package_path"],
                     "additionalProperties": false
                 }),
                 CapabilityHandler::PluginCandidateSave,
             ),
-            registration(
+            registration_versioned(
                 "extension.plugin.candidate.test",
+                "1.1.0",
                 "测试插件候选",
                 "重新解包并校验插件 Manifest、入口文件和完整性清单。",
                 "local_write",
-                authoring_identity_schema(),
+                authoring_workspace_identity_schema(),
                 CapabilityHandler::PluginCandidateTest,
             ),
-            registration(
+            registration_versioned(
                 "extension.plugin.candidate.confirm",
+                "1.1.0",
                 "确认插件候选",
                 "复验候选包哈希后确认当前版本，后续提交审核只能引用该不可变候选。",
                 "local_write",
-                authoring_identity_schema(),
+                authoring_workspace_identity_schema(),
                 CapabilityHandler::PluginCandidateConfirm,
             ),
             registration_versioned(
@@ -4220,20 +4252,22 @@ impl CapabilityGateway {
                 }),
                 CapabilityHandler::WorkflowCandidateSave,
             ),
-            registration(
+            registration_versioned(
                 "extension.workflow.candidate.test",
+                "1.1.0",
                 "测试 Workflow 候选",
                 "重新生成候选制品并比对 SHA-256，校验 Workflow Manifest、资产和 Step DAG。",
                 "local_write",
-                authoring_identity_schema(),
+                authoring_workspace_identity_schema(),
                 CapabilityHandler::WorkflowCandidateTest,
             ),
-            registration(
+            registration_versioned(
                 "extension.workflow.candidate.confirm",
+                "1.1.0",
                 "确认 Workflow 候选",
                 "复验 Candidate 哈希后确认当前版本，后续提交审核只能引用该不可变 Candidate。",
                 "local_write",
-                authoring_identity_schema(),
+                authoring_workspace_identity_schema(),
                 CapabilityHandler::WorkflowCandidateConfirm,
             ),
             registration(
@@ -5316,6 +5350,30 @@ impl CapabilityGateway {
             return Err(control_plane_provider::unavailable_error(&self.options).into());
         }
         validate_capability_input_schema(&registration.descriptor.input_schema, &input)?;
+        if matches!(
+            capability_id,
+            "approval.scope.request"
+                | "approval.scope.status"
+                | "approval.scope.revoke"
+                | "extension.workspace.build"
+                | "extension.plugin.candidate.save"
+                | "extension.plugin.candidate.test"
+                | "extension.plugin.candidate.confirm"
+                | "extension.plugin.candidate.activate"
+                | "extension.workflow.candidate.save"
+                | "extension.workflow.candidate.test"
+                | "extension.workflow.candidate.confirm"
+                | "extension.workflow.candidate.activate"
+                | "extension.skill.candidate.save"
+                | "extension.skill.candidate.test"
+                | "extension.skill.candidate.confirm"
+                | "extension.skill.candidate.activate"
+                | "extension.test"
+                | "extension.activation.list"
+                | "extension.activation.rollback"
+        ) {
+            require_extension_authoring_host(context)?;
+        }
         let delegated_write = authorize_broker_invocation(
             context,
             &catalog,
@@ -5354,11 +5412,48 @@ impl CapabilityGateway {
         // capabilities only. A local plugin is allowed to define its own
         // `exhibit_id` argument with unrelated semantics.
         validate_exhibit_route_id_input(&registration.descriptor, &input)?;
-        let externally_reviewed = delegated_write || parent_broker_write.is_some();
+        // Scope coverage is exact and local. It cannot substitute for a
+        // remote business system's actor/record/version authorization.
+        let scope_guard = if registration.descriptor.source == "builtin"
+            || registration.descriptor.source.starts_with("builtin:") {
+            self.approval_manager.begin_operation_scope(
+                &context.trusted_workspace_ref,
+                capability_id,
+                &input,
+            )?
+        } else {
+            None
+        };
+        let was_full_access = self.approval_manager.is_full_access();
+        let risk_level = policy::effective_risk_level(capability_id, &registration.descriptor.risk_level);
+        let target = follow_up_review_target.clone().unwrap_or_else(|| policy::target_description(capability_id, &input));
+        let standard_workspace_approved = if !is_business_integration_handler(&registration.handler)
+            && scope_guard.is_none()
+            && registration.descriptor.availability == CapabilityAvailability::Local
+        {
+            self.approval_manager.approve_standard_workspace_operation(
+                &context.trusted_workspace_ref, capability_id, risk_level,
+                &input,
+                &format!("可信工作区操作：{}", registration.descriptor.name),
+                &format!("能力：{capability_id}\n工作区：{}\n目标：{target}\n策略：标准模式可信工作区", context.trusted_workspace_ref),
+            )?
+        } else { false };
+        let externally_reviewed = delegated_write || parent_broker_write.is_some() || scope_guard.is_some() || standard_workspace_approved;
         let mut approval_proof = if externally_reviewed {
             None
         } else {
-            self.enforce_high_risk_approval(context, &registration.descriptor, &input)?
+            if was_full_access && context.source == crate::capability::types::InvocationSource::DashboardWorker {
+                let approved = self.approval_manager.request_capability_approval_for_invocation(
+                    &context.request_id,
+                    capability_id, risk_level,
+                    format!("后台任务本机策略：{}", registration.descriptor.name),
+                    format!("能力：{capability_id}\n目标：{target}"),
+                )?;
+                if !approved { return Err("后台任务本机操作未获批准".into()); }
+                None
+            } else {
+                self.enforce_high_risk_approval(context, &registration.descriptor, &input)?
+            }
         };
         if (registration.descriptor.approval_required
             || policy::risk_rank(policy::effective_risk_level(
@@ -5379,14 +5474,10 @@ impl CapabilityGateway {
                     | crate::capability::types::InvocationSource::Cli
             )
         {
-            let risk_level =
-                policy::effective_risk_level(capability_id, &registration.descriptor.risk_level);
-            let target = follow_up_review_target
-                .clone()
-                .unwrap_or_else(|| policy::target_description(capability_id, &input));
             let approved = self
                 .approval_manager
-                .request_capability_approval_with_cancel(
+                .request_capability_approval_with_cancel_for_invocation(
+                    &context.request_id,
                     capability_id,
                     risk_level,
                     format!("受控操作审批：{}", registration.descriptor.name),
@@ -5464,7 +5555,11 @@ impl CapabilityGateway {
             }
             approval_proof = remote_approval_id.map(ApprovalProof::Approval);
         }
-        if let Some(scope) = required_platform_scope(capability_id) {
+        // The extension publisher checks GitHub and Workbench authorities for
+        // their own selected targets. A GitHub-only release has no platform login prerequisite.
+        if let Some(scope) = required_platform_scope(capability_id)
+            .filter(|_| capability_id != "extension.distribution.publish")
+        {
             crate::api::oauth::platform_access_token(&self.options, scope)?;
         }
         let _invocation_metadata = (
@@ -5515,8 +5610,68 @@ impl CapabilityGateway {
             None
         };
         trace.mark("audit_begin");
+        self.approval_manager
+            .ensure_full_access_decision_current(&context.request_id)?;
+        if was_full_access && !self.approval_manager.is_full_access() {
+            return Err(
+                "APPROVAL_POLICY_CHANGED: 完全放行已撤销或到期，未执行的操作需按标准重新判断"
+                    .into(),
+            );
+        }
         // Keep handler errors and early returns inside the recorded invocation.
         let result = (|| match registration.handler {
+            CapabilityHandler::LocalApprovalScopeRequest => {
+                if !matches!(
+                    context.source,
+                    crate::capability::types::InvocationSource::Mcp
+                        | crate::capability::types::InvocationSource::Cli
+                        | crate::capability::types::InvocationSource::Tauri
+                ) || context.plugin_conversation
+                    || context.principal.starts_with("plugin:")
+                {
+                    return Err("APPROVAL_SCOPE_HOST_REQUIRED".into());
+                }
+                let contract: crate::approval::manager::ScopeContract =
+                    serde_json::from_value(input)?;
+                let trusted = std::path::Path::new(&context.trusted_workspace_ref)
+                    .canonicalize()
+                    .map_err(|_| "APPROVAL_SCOPE_TRUSTED_WORKSPACE_REQUIRED")?;
+                if contract.workspace_root.canonicalize()? != trusted {
+                    return Err("APPROVAL_SCOPE_WORKSPACE_MISMATCH".into());
+                }
+                self.approval_manager
+                    .request_scope(contract)
+                    .map_err(Into::into)
+            }
+            CapabilityHandler::LocalApprovalScopeStatus => {
+                if !matches!(
+                    context.source,
+                    crate::capability::types::InvocationSource::Mcp
+                        | crate::capability::types::InvocationSource::Cli
+                        | crate::capability::types::InvocationSource::Tauri
+                ) || context.plugin_conversation
+                    || context.principal.starts_with("plugin:")
+                {
+                    return Err("APPROVAL_SCOPE_HOST_REQUIRED".into());
+                }
+                let id = input["id"].as_str().ok_or("id required")?;
+                self.approval_manager.scope_status(id).map_err(Into::into)
+            }
+            CapabilityHandler::LocalApprovalScopeRevoke => {
+                if !matches!(
+                    context.source,
+                    crate::capability::types::InvocationSource::Mcp
+                        | crate::capability::types::InvocationSource::Cli
+                        | crate::capability::types::InvocationSource::Tauri
+                ) || context.plugin_conversation
+                    || context.principal.starts_with("plugin:")
+                {
+                    return Err("APPROVAL_SCOPE_HOST_REQUIRED".into());
+                }
+                let id = input["id"].as_str().ok_or("id required")?;
+                self.approval_manager.revoke_scope(id)?;
+                self.approval_manager.scope_status(id).map_err(Into::into)
+            }
             CapabilityHandler::SystemHealth => Ok(self.health(context)),
             CapabilityHandler::EngineeringProjectResolve => {
                 let workspace = input
@@ -6336,12 +6491,17 @@ impl CapabilityGateway {
                 crate::environment::migrate_location(&input)
             }
             CapabilityHandler::ExtensionWorkspaceBuild => {
+                require_extension_authoring_host(context)?;
+                let actual_root = std::path::Path::new(&context.trusted_workspace_ref).canonicalize()?;
+                let requested_root = std::path::Path::new(input["workspace_root"].as_str().ok_or("workspace_root required")?).canonicalize()?;
+                if actual_root != requested_root { return Err("EXTENSION_BUILD_WORKSPACE_MISMATCH".into()); }
                 let facts = crate::skill::capability_facts_from_gateway(
                     &self.options,
                     Arc::clone(&self.worker_status),
                     context,
                 )?;
-                crate::extension_build_workspace::build_workspace(&input, &facts)
+                let capabilities = self.list_capabilities(context)?;
+                crate::extension_build_workspace::build_workspace(&input, &facts, &capabilities)
             }
             CapabilityHandler::WorkspaceSession(operation) => {
                 if operation == "managed_create"
@@ -6800,10 +6960,18 @@ impl CapabilityGateway {
             }
             CapabilityHandler::ExtensionDistributionPublish => {
                 let (kind, id, version) = distribution_identity(&input, true)?;
+                let expected = crate::app::distribution_publish::PublicationExpectation {
+                    candidate_sha256: input["candidate_sha256"].as_str().ok_or("candidate_sha256 required")?.into(),
+                    preview_revision: input["preview_revision"].as_str().ok_or("preview_revision required")?.into(),
+                };
                 let needs_workbench =
                     crate::extension_projects::effective_distribution_targets(kind, &id)
                         .contains(&crate::extension_contracts::DistributionTarget::Workbench);
                 let agent_id = if needs_workbench {
+                    crate::api::oauth::platform_access_token(
+                        &self.options,
+                        crate::api::oauth::RELEASE_MANAGE_SCOPE,
+                    )?;
                     self.load_paired_agent()?
                 } else {
                     String::new()
@@ -6814,6 +6982,7 @@ impl CapabilityGateway {
                     kind,
                     &id,
                     &version,
+                    &expected,
                 )?;
                 Ok(report)
             }
@@ -7156,17 +7325,50 @@ impl CapabilityGateway {
             CapabilityHandler::PluginManifest => self.plugin_manifest(input),
             CapabilityHandler::PluginInvoke => self.plugin_invoke(context, input),
             CapabilityHandler::SkillCandidateSave => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
+                validate_mcp_capability_workspace(context, capability_id, &input)?;
                 validate_mcp_candidate_package(context, capability_id, &input)?;
                 self.save_skill_candidate(input)
             }
-            CapabilityHandler::SkillCandidateTest => self.test_skill_candidate(input),
-            CapabilityHandler::SkillCandidateConfirm => {
+            CapabilityHandler::SkillCandidateTest => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
                 let (id, version) = authoring_identity(&input)?;
-                Ok(serde_json::to_value(crate::skill::authoring::confirm(
-                    &id, &version,
-                )?)?)
+                let _candidate_lock = ensure_candidate_workspace("skill", &id, &version, &input)?;
+                ensure_candidate_sha("skill", &id, &version, &input)?;
+                self.test_skill_candidate(input)
             }
-            CapabilityHandler::ExtensionTest => self.test_extension_candidate(input),
+            CapabilityHandler::SkillCandidateConfirm => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
+                let (id, version) = authoring_identity(&input)?;
+                let _candidate_lock = ensure_candidate_workspace("skill", &id, &version, &input)?;
+                ensure_candidate_sha("skill", &id, &version, &input)?;
+                let workspace = input["workspace_root"].as_str().ok_or("workspace_root required")?;
+                let location = workspace.to_string();
+                let draft = crate::app::commands::with_skill_location(Some(&location), || {
+                    crate::skill::authoring::confirm(&id, &version)
+                        .map_err(|error| error.to_string())
+                })
+                .map_err(|error| -> Box<dyn Error> { error.into() })?;
+                Ok(serde_json::to_value(draft)?)
+            }
+            CapabilityHandler::SkillCandidateActivate => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
+                let facts = crate::skill::capability_facts_from_gateway(&self.options, Arc::clone(&self.worker_status), context)?;
+                crate::app::extension_lifecycle::activate_skill(serde_json::from_value(input)?, &facts)
+            }
+            CapabilityHandler::ExtensionTest => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
+                let kind = input["kind"].as_str().ok_or("kind required")?;
+                let (id, version) = authoring_identity(&input)?;
+                let _candidate_lock = ensure_candidate_workspace(kind, &id, &version, &input)?;
+                ensure_candidate_sha(kind, &id, &version, &input)?;
+                self.test_extension_candidate(input)
+            }
             CapabilityHandler::SkillClientRegister => {
                 let skill_id = input
                     .get("skill_id")
@@ -7209,19 +7411,34 @@ impl CapabilityGateway {
             CapabilityHandler::SkillSubmissionSubmit => self.submit_skill_candidate(input),
             CapabilityHandler::SkillSubmissionStatus => self.skill_submission_status(),
             CapabilityHandler::PluginCandidateSave => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
+                validate_mcp_capability_workspace(context, capability_id, &input)?;
                 validate_mcp_candidate_package(context, capability_id, &input)?;
-                Ok(serde_json::to_value(crate::plugin_authoring::save(
-                    serde_json::from_value(input)?,
-                )?)?)
+                let workspace = Path::new(input["workspace_root"].as_str().ok_or("workspace_root required")?).canonicalize()?;
+                let draft = crate::plugin_authoring::save_in_workspace(serde_json::from_value(input)?, Some(&workspace))?;
+                Ok(serde_json::to_value(crate::plugin_authoring::associate_workspace(draft, &workspace)?)?)
             }
-            CapabilityHandler::PluginCandidateTest => self.test_plugin_candidate(input),
-            CapabilityHandler::PluginCandidateConfirm => {
+            CapabilityHandler::PluginCandidateTest => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
                 let (id, version) = authoring_identity(&input)?;
+                let _candidate_lock = ensure_candidate_workspace("plugin", &id, &version, &input)?;
+                ensure_candidate_sha("plugin", &id, &version, &input)?;
+                self.test_plugin_candidate(input)
+            }
+            CapabilityHandler::PluginCandidateConfirm => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
+                let (id, version) = authoring_identity(&input)?;
+                let _candidate_lock = ensure_candidate_workspace("plugin", &id, &version, &input)?;
+                ensure_candidate_sha("plugin", &id, &version, &input)?;
                 Ok(serde_json::to_value(crate::plugin_authoring::confirm(
                     &id, &version,
                 )?)?)
             }
             CapabilityHandler::PluginCandidateActivate => {
+                require_extension_authoring_host(context)?;
                 let result = crate::app::extension_lifecycle::activate_plugin(
                     serde_json::from_value(input)?,
                 )
@@ -7230,17 +7447,24 @@ impl CapabilityGateway {
                 Ok(result)
             }
             CapabilityHandler::WorkflowCandidateActivate => {
+                require_extension_authoring_host(context)?;
                 crate::app::extension_lifecycle::activate_workflow(serde_json::from_value(input)?)
                     .map_err(|error| authoring_operation_error("workflow", "activate", error))
             }
-            CapabilityHandler::ExtensionActivationList => crate::app::extension_lifecycle::list(),
+            CapabilityHandler::ExtensionActivationList => {
+                require_extension_authoring_host(context)?;
+                crate::app::extension_lifecycle::list()
+            }
             CapabilityHandler::ExtensionActivationRollback => {
+                require_extension_authoring_host(context)?;
                 let result =
                     crate::app::extension_lifecycle::rollback(serde_json::from_value(input)?)?;
                 self.invalidate_registry_cache();
                 Ok(result)
             }
             CapabilityHandler::WorkflowCandidateSave => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
                 validate_mcp_capability_workspace(context, capability_id, &input)?;
                 let source_root = input
                     .get("source_root")
@@ -7255,12 +7479,25 @@ impl CapabilityGateway {
                             .filter(|value| !value.is_empty())
                     })
                     .ok_or("workflow source_root or workspace_root is required")?;
+                let workspace_root = input
+                    .get("workspace_root")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("workflow workspace_root is required")?;
                 Ok(serde_json::to_value(
-                    crate::workflow::save_authoring_candidate(Path::new(source_root))?,
+                    crate::workflow::save_from_source_with_workspace(
+                        Path::new(source_root),
+                        Path::new(workspace_root),
+                    )?,
                 )?)
             }
             CapabilityHandler::WorkflowCandidateTest => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
                 let (id, version) = authoring_identity(&input)?;
+                let _candidate_lock = ensure_candidate_workspace("workflow", &id, &version, &input)?;
+                ensure_candidate_sha("workflow", &id, &version, &input)?;
                 let capabilities = self.list_capabilities(&InvocationContext::local_http())?;
                 Ok(serde_json::to_value(
                     crate::workflow::test_authoring_candidate_with_capabilities(
@@ -7271,7 +7508,11 @@ impl CapabilityGateway {
                 )?)
             }
             CapabilityHandler::WorkflowCandidateConfirm => {
+                require_extension_authoring_host(context)?;
+                validate_operation_workspace(context, &input)?;
                 let (id, version) = authoring_identity(&input)?;
+                let _candidate_lock = ensure_candidate_workspace("workflow", &id, &version, &input)?;
+                ensure_candidate_sha("workflow", &id, &version, &input)?;
                 let capabilities = self.list_capabilities(&InvocationContext::local_http())?;
                 Ok(serde_json::to_value(
                     crate::workflow::confirm_authoring_candidate_with_capabilities(
@@ -8452,9 +8693,13 @@ impl CapabilityGateway {
     }
 
     fn save_skill_candidate(&self, input: Value) -> Result<Value, Box<dyn Error>> {
-        Ok(serde_json::to_value(
-            crate::skill::authoring::import_package(serde_json::from_value(input)?)?,
-        )?)
+        let workspace = Path::new(input["workspace_root"].as_str().ok_or("workspace_root required")?).canonicalize()?;
+        let location = workspace.to_string_lossy().to_string();
+        crate::app::commands::with_skill_location(Some(&location), || {
+            let draft = crate::skill::authoring::import_package_in_workspace(serde_json::from_value(input).map_err(|e| e.to_string())?, Some(&workspace)).map_err(|e| e.to_string())?;
+            let draft = crate::skill::authoring::associate_workspace(draft, &workspace).map_err(|e| e.to_string())?;
+            serde_json::to_value(draft).map_err(|e| e.to_string())
+        }).map_err(Into::into)
     }
 
     fn open_folder(&self, input: Value) -> Result<Value, Box<dyn Error>> {
@@ -8501,7 +8746,8 @@ impl CapabilityGateway {
             } else {
                 policy::mission_attempt_abandon_target(input)?
             };
-            let approved = self.approval_manager.request_explicit_capability_approval(
+            let approved = self.approval_manager.request_explicit_capability_approval_for_invocation(
+                &context.request_id,
                 &descriptor.id,
                 format!("高风险操作审批：{}", descriptor.name),
                 format!(
@@ -8622,7 +8868,12 @@ impl CapabilityGateway {
         );
         let approved = self
             .approval_manager
-            .request_approval(request_type, title, description.clone())
+            .request_approval_for_invocation(
+                &context.request_id,
+                request_type,
+                title,
+                description.clone(),
+            )
             .map_err(|error| format!("审批请求失败：{error}"))?;
         // Keep agent_local as the sole interactive approval surface. The
         // durable Dashboard request is created only after local approval and
@@ -8806,7 +9057,8 @@ impl CapabilityGateway {
             return Ok(Some(write));
         }
         let reviewed_input = serde_json::to_string_pretty(&write.input)?;
-        let approved = self.approval_manager.request_explicit_capability_approval(
+        let approved = self.approval_manager.request_explicit_capability_approval_for_invocation(
+            &context.request_id,
             &parent.descriptor.id,
             format!("审批外部写入：{}", parent.descriptor.name),
             format!(
@@ -8989,21 +9241,28 @@ impl CapabilityGateway {
 
     fn test_skill_candidate(&self, input: Value) -> Result<Value, Box<dyn Error>> {
         let (id, version) = authoring_identity(&input)?;
-        let capability_facts = crate::skill::capability_facts_from_gateway(
-            &self.options,
-            Arc::clone(&self.worker_status),
-            &InvocationContext::new(
-                crate::capability::types::InvocationSource::Mcp,
-                "authoring-test",
-            ),
-        )?;
-        match crate::skill::authoring::test(&id, &version, &capability_facts) {
-            Ok(result) => Ok(crate::extension_authoring::success(
-                "skill",
-                serde_json::to_value(result)?,
-            )),
-            Err(error) => Err(authoring_operation_error("skill", "test", error)),
-        }
+        let workspace = input["workspace_root"]
+            .as_str()
+            .ok_or("workspace_root required")?
+            .to_string();
+        let options = self.options.clone();
+        let worker_status = Arc::clone(&self.worker_status);
+        crate::app::commands::with_skill_location(Some(&workspace), || {
+            let capability_facts = crate::skill::capability_facts_from_gateway(
+                &options,
+                worker_status,
+                &InvocationContext::new(
+                    crate::capability::types::InvocationSource::Mcp,
+                    "authoring-test",
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            let result = crate::skill::authoring::test(&id, &version, &capability_facts)
+                .map_err(|error| authoring_operation_error("skill", "test", error).to_string())?;
+            let details = serde_json::to_value(result).map_err(|error| error.to_string())?;
+            Ok(crate::extension_authoring::success("skill", details))
+        })
+        .map_err(|error| -> Box<dyn Error> { error.into() })
     }
 
     fn test_extension_candidate(&self, input: Value) -> Result<Value, Box<dyn Error>> {
@@ -9015,42 +9274,10 @@ impl CapabilityGateway {
         let (id, version) = authoring_identity(&input)?;
         match kind {
             "skill" => {
-                let capability_facts = crate::skill::capability_facts_from_gateway(
-                    &self.options,
-                    Arc::clone(&self.worker_status),
-                    &InvocationContext::new(
-                        crate::capability::types::InvocationSource::Mcp,
-                        "authoring-test",
-                    ),
-                )?;
-                let result = crate::skill::authoring::test(&id, &version, &capability_facts)
-                    .map_err(|error| authoring_operation_error("skill", "test", error))?;
-                let cleanup_state = result
-                    .cleanup
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed");
-                if cleanup_state != "passed" {
-                    return Err(authoring_operation_error(
-                        "skill",
-                        "cleanup",
-                        format!("Skill 候选测试清理未通过: {cleanup_state}"),
-                    ));
-                }
-                Ok(json!({
-                    "kind": "skill",
-                    "id": id,
-                    "version": version,
-                    "state": "passed",
-                    "checks": {
-                        "manifest": "passed",
-                        "dependencies": "passed",
-                        "package": "passed",
-                        "client_registration": "passed",
-                        "cleanup": cleanup_state
-                    },
-                    "result": result
-                }))
+                let mut skill_input = input;
+                skill_input["id"] = json!(id);
+                skill_input["version"] = json!(version);
+                self.test_skill_candidate(skill_input)
             }
             "plugin" => {
                 let result = crate::plugin_authoring::test(&id, &version)
@@ -9693,6 +9920,132 @@ fn authoring_identity_schema() -> Value {
     })
 }
 
+fn require_extension_authoring_host(
+    context: &InvocationContext,
+) -> Result<(), Box<dyn Error>> {
+    if context.plugin_conversation
+        || context.principal.starts_with("plugin:")
+        || !matches!(
+            context.source,
+            crate::capability::types::InvocationSource::Mcp
+                | crate::capability::types::InvocationSource::Tauri
+                | crate::capability::types::InvocationSource::Cli
+                | crate::capability::types::InvocationSource::LocalHttp
+        )
+    {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
+    Ok(())
+}
+
+fn authoring_workspace_identity_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "version": { "type": "string", "minLength": 1 },
+            "workspace_root": { "type": "string", "minLength": 1 },
+            "candidate_sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+        },
+        "required": ["id", "version", "workspace_root", "candidate_sha256"],
+        "additionalProperties": false
+    })
+}
+
+fn validate_operation_workspace(
+    context: &InvocationContext,
+    input: &Value,
+) -> Result<PathBuf, Box<dyn Error>> {
+    validate_extension_tool_workspace(input)?;
+    let requested = input
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .ok_or("workspace_root is required")?
+        .trim();
+    let requested = Path::new(requested).canonicalize()?;
+    let session = Path::new(&context.trusted_workspace_ref).canonicalize()?;
+    if requested != session {
+        return Err("EXTENSION_WORKSPACE_CONTEXT_MISMATCH".into());
+    }
+    Ok(requested)
+}
+
+fn ensure_candidate_workspace(
+    kind: &str,
+    id: &str,
+    version: &str,
+    input: &Value,
+) -> Result<crate::app::extension_lifecycle::CandidateGuard, Box<dyn Error>> {
+    let candidate_lock = crate::app::extension_lifecycle::candidate_lock(kind, id)?;
+    let requested = input
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .ok_or("workspace_root is required")?;
+    let requested = Path::new(requested).canonicalize()?;
+    let actual = match kind {
+        "plugin" => crate::plugin_authoring::read(id, version)?
+            .workspace_path
+            .ok_or("plugin candidate has no workspace identity")?,
+        "skill" => {
+            let location = requested.to_string_lossy().to_string();
+            crate::app::commands::with_skill_location(Some(&location), || {
+                let draft = crate::skill::authoring::read(id, version)
+                    .map_err(|error| error.to_string())?;
+                draft
+                    .workspace_path
+                    .ok_or_else(|| "skill candidate has no workspace identity".to_string())
+            })
+            .map_err(|error| -> Box<dyn Error> { error.into() })?
+        }
+        "workflow" => crate::workflow::read_authoring_draft(id, version)?.authoring_workspace_root().to_path_buf(),
+        _ => return Err("unsupported authoring candidate kind".into()),
+    };
+    if actual.canonicalize()? != requested {
+        return Err("candidate workspace does not match the selected workspace_root".into());
+    }
+    Ok(candidate_lock)
+}
+
+fn ensure_candidate_sha(
+    kind: &str,
+    id: &str,
+    version: &str,
+    input: &Value,
+) -> Result<(), Box<dyn Error>> {
+    let expected = input
+        .get("candidate_sha256")
+        .and_then(Value::as_str)
+        .ok_or("candidate_sha256 is required")?
+        .trim()
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("candidate_sha256 must be a 64-character hexadecimal digest".into());
+    }
+    let actual = match kind {
+        "plugin" => crate::plugin_authoring::read(id, version)?.candidate_sha256,
+        "skill" => {
+            let workspace = input
+                .get("workspace_root")
+                .and_then(Value::as_str)
+                .ok_or("workspace_root is required")?
+                .to_string();
+            crate::app::commands::with_skill_location(Some(&workspace), || {
+                crate::skill::authoring::read(id, version)
+                    .map(|draft| draft.candidate_sha256)
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|error| -> Box<dyn Error> { error.into() })?
+        }
+        "workflow" => crate::workflow::read_authoring_draft(id, version)?.candidate_sha256,
+        _ => return Err("unsupported authoring candidate kind".into()),
+    };
+    if actual.eq_ignore_ascii_case(&expected) {
+        Ok(())
+    } else {
+        Err("candidate SHA changed; save a new immutable candidate and retry".into())
+    }
+}
+
 fn authoring_identity(input: &Value) -> Result<(String, String), Box<dyn Error>> {
     let id = input
         .get("id")
@@ -9936,6 +10289,7 @@ fn apply_registry_metadata(descriptor: &mut CapabilityDescriptor, handler: &Capa
                     | CapabilityHandler::MarketInstall
                     | CapabilityHandler::AssetPack("install" | "catalog.install")
                     | CapabilityHandler::PluginCandidateActivate
+                    | CapabilityHandler::SkillCandidateActivate
                     | CapabilityHandler::WorkflowCandidateActivate
                     | CapabilityHandler::ExtensionActivationRollback
                     | CapabilityHandler::ExtensionExpertInstall
@@ -10539,6 +10893,7 @@ fn distribution_identity(
     }
 }
 
+
 /// Release 安装相关能力的公共入参解析。
 fn release_install_identity(
     input: &Value,
@@ -10634,6 +10989,7 @@ fn availability_for_handler(handler: &CapabilityHandler) -> CapabilityAvailabili
         | CapabilityHandler::SkillCandidateSave
         | CapabilityHandler::SkillCandidateTest
         | CapabilityHandler::SkillCandidateConfirm
+        | CapabilityHandler::SkillCandidateActivate
         | CapabilityHandler::SkillClientRegister
         | CapabilityHandler::SkillClientUnregister
         | CapabilityHandler::SkillClientsUnregister
@@ -14154,6 +14510,46 @@ mod tests {
             validate_capability_input_schema(&schema, &json!({ "sha256": "not-a-sha256" }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn authoring_and_distribution_contracts_pin_candidate_identity() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
+        let extension_test = &registry["extension.test"].descriptor.input_schema;
+        assert_eq!(registry["extension.test"].descriptor.version, "1.1.0");
+        assert!(extension_test["required"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "candidate_sha256")));
+        let distribution_publish =
+            &registry["extension.distribution.publish"].descriptor.input_schema;
+        assert_eq!(registry["extension.distribution.publish"].descriptor.version, "1.1.0");
+        for id in [
+            "extension.plugin.candidate.test",
+            "extension.plugin.candidate.confirm",
+            "extension.skill.candidate.test",
+            "extension.skill.candidate.confirm",
+            "extension.workflow.candidate.test",
+            "extension.workflow.candidate.confirm",
+        ] {
+            assert_eq!(registry[id].descriptor.version, "1.1.0", "{id}");
+        }
+        assert!(registry.contains_key("extension.skill.candidate.activate"));
+        for required in ["candidate_sha256", "preview_revision"] {
+            assert!(distribution_publish["required"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item == required)));
+        }
+        let error = validate_capability_input_schema(
+            distribution_publish,
+            &json!({"kind":"plugin","id":"demo","version":"1.0.0"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("candidate_sha256"));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! 三条入口调用同一实现，避免各自拼装发布顺序。固定顺序是先 GitHub 后工作台，
 //! 工作台提审带入 GitHub 的 tag 与摘要作为溯源；任一步失败进入部分完成状态。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -165,6 +165,71 @@ pub(crate) struct TargetOutcome {
     pub detail: Option<Value>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+}
+
+/// The preview is an identity check, independent of the local approval posture.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublicationExpectation {
+    pub candidate_sha256: String,
+    pub preview_revision: String,
+}
+
+fn publication_identity(
+    source: &extension_projects::ExtensionSubmissionSource,
+    targets: &[DistributionTarget],
+    asset: &DistributionAsset,
+) -> Result<Value, Box<dyn Error>> {
+    let account = crate::store::github_credentials::status()?;
+    Ok(json!({
+        "kind":asset.kind,"id":asset.id,"version":asset.version,
+        "candidate_sha256":asset.sha256,"size_bytes":asset.size_bytes,
+        "targets":targets,"source":{
+            "registered":source.project_registered,"workspace_available":source.workspace_available,
+            "repository":source.source_repository,"branch":source.source_default_branch,
+            "commit":source.source_commit,"subdirectory":source.source_subdirectory,
+            "distribution_id":source.distribution_id,"channel":source.channel,"catalog_id":source.catalog_id
+        },
+        "signing":publication_signing_identity(targets),
+        "account":{"login":account.login,"auth_kind":account.auth_kind,
+            "installation_id":account.installation_id,"app_client_id":account.app_client_id,
+            "repositories":account.repositories},
+        "dependencies":asset.dependencies,
+        "workflow_lock":asset.workflow_lock.as_ref().map(|lock| &lock.sha256),
+        "icon":asset.icon.as_ref().map(|icon| &icon.sha256)
+    }))
+}
+
+fn publication_signing_identity(targets: &[DistributionTarget]) -> Value {
+    let mut status = extension_signing::status();
+    if targets.contains(&DistributionTarget::Github) && status["configured"] == true {
+        match extension_signing::configured_key().and_then(|key| {
+            key.ok_or_else(|| "签名配置已变化".into())
+                .and_then(|key| key.public_key_fingerprint())
+        }) {
+            Ok(fingerprint) => status["public_key_sha256"] = json!(fingerprint),
+            Err(_) => status["error"] = json!("无法加载签名公钥，请检查本机签名配置"),
+        }
+    }
+    status
+}
+
+fn publication_revision(identity: &Value) -> Result<String, Box<dyn Error>> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(identity)?)))
+}
+
+fn verify_publication_expectation(
+    expected: &PublicationExpectation,
+    identity: &Value,
+) -> Result<(), Box<dyn Error>> {
+    crate::extension_contracts::validate_sha256("candidate_sha256", &expected.candidate_sha256)?;
+    crate::extension_contracts::validate_sha256("preview_revision", &expected.preview_revision)?;
+    if identity["candidate_sha256"].as_str().is_none_or(|sha| !sha.eq_ignore_ascii_case(&expected.candidate_sha256))
+        || !publication_revision(identity)?.eq_ignore_ascii_case(&expected.preview_revision)
+    {
+        return Err("DISTRIBUTION_PREVIEW_CHANGED: 候选、目标或签名身份已变化，请重新预览；未产生远端副作用".into());
+    }
+    Ok(())
 }
 
 /// 解析已确认候选制品。未测试、未确认或产物被改动过都会在这里被拦下。
@@ -687,9 +752,11 @@ pub(crate) fn preview(
         } else {
             (None, None)
         };
-    let signature_status = extension_signing::status();
-    let signature_configured = signature_status["configured"].as_bool().unwrap_or(false);
     let signature_required = targets.contains(&DistributionTarget::Github);
+    let publication = publication_identity(&source, &targets, &asset)?;
+    let signature_status = &publication["signing"];
+    let signature_configured = signature_status["public_key_sha256"].is_string();
+    let preview_revision = publication_revision(&publication)?;
     let blockers = [
         (signature_required && slug.is_empty()).then_some("github_repository_required"),
         (signature_required && !account.authorized).then_some("github_account_required"),
@@ -711,6 +778,9 @@ pub(crate) fn preview(
     .flatten()
     .collect::<Vec<_>>();
     Ok(json!({
+        "publication": publication,
+        "preview_revision": preview_revision,
+        "candidate_sha256": asset.sha256,
         "kind": asset.kind,
         "id": asset.id,
         "version": asset.version,
@@ -768,8 +838,9 @@ pub(crate) fn publish(
     kind: ExtensionProjectKind,
     id: &str,
     version: &str,
+    expected: &PublicationExpectation,
 ) -> Result<Value, Box<dyn Error>> {
-    publish_with_scope(options, agent_id, kind, id, version, None)
+    publish_with_scope(options, agent_id, kind, id, version, expected, None)
 }
 
 pub(crate) fn publish_with_scope(
@@ -778,14 +849,18 @@ pub(crate) fn publish_with_scope(
     kind: ExtensionProjectKind,
     id: &str,
     version: &str,
+    expected: &PublicationExpectation,
     scope: Option<&crate::api::distribution::WorkbenchSubmissionScope>,
 ) -> Result<Value, Box<dyn Error>> {
     let source = extension_projects::submission_source(kind, id)?;
     // This shared entry point covers CLI, UI and MCP. Reject before resolving
     // candidates, credentials or making any target preflight/network request.
     ensure_source_binding(&source)?;
+    let _candidate = crate::app::extension_lifecycle::candidate_lock(kind.as_str(), id)?;
     let targets = extension_projects::effective_distribution_targets(kind, id);
     let asset = resolve_asset(kind, id, version)?;
+    let identity = publication_identity(&source, &targets, &asset)?;
+    verify_publication_expectation(expected, &identity)?;
     let outcomes = run_distribution_targets(
         &targets,
         || {
@@ -801,7 +876,7 @@ pub(crate) fn publish_with_scope(
             Ok(())
         },
         |target| match target {
-            DistributionTarget::Github => publish_github(&asset),
+            DistributionTarget::Github => publish_github(&asset, &source, &identity["signing"]),
             DistributionTarget::Workbench => {
                 publish_workbench(options, agent_id, &asset, kind, scope)
             }
@@ -867,7 +942,11 @@ fn distribution_batch_status(outcomes: &[TargetOutcome]) -> &'static str {
     }
 }
 
-fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Error>> {
+fn publish_github(
+    asset: &DistributionAsset,
+    source: &extension_projects::ExtensionSubmissionSource,
+    signing_identity: &Value,
+) -> Result<TargetOutcome, Box<dyn Error>> {
     let target = DistributionTarget::Github;
     let tag = github_publisher::tag_name(&asset.kind, &asset.id, &asset.version)?;
     if asset.catalog_entry.is_none() {
@@ -892,16 +971,6 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
             error: blocker.to_string(),
         });
     }
-    let source = extension_projects::submission_source(
-        match asset.kind.as_str() {
-            "skill" => ExtensionProjectKind::Skill,
-            "workflow" => ExtensionProjectKind::Workflow,
-            "expert" => ExtensionProjectKind::Expert,
-            "instruction" => ExtensionProjectKind::Instruction,
-            _ => ExtensionProjectKind::Plugin,
-        },
-        &asset.id,
-    )?;
     let manifest_name = github_publisher::manifest_name(&asset.id, &asset.version);
     let manifest_path = manifest_scratch_path(&asset.id, &asset.version);
     let asset_file = github_publisher::asset_name(&asset.kind, &asset.id, &asset.version)?;
@@ -910,7 +979,7 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
         .cloned();
     // GitHub extension releases must be signed locally before any remote write.
     // Missing signing material or a signing failure blocks this target.
-    let (signature, signing_key) = match sign_release_artifact(asset) {
+    let (signature, signing_key) = match sign_release_artifact(asset, signing_identity) {
         Ok(value) => value,
         Err(message) => {
             distribution_state::record(failed_entry(
@@ -1462,12 +1531,22 @@ fn manifest_scratch_path(id: &str, version: &str) -> PathBuf {
 /// failure blocks GitHub publication before creating or updating remote resources.
 fn sign_release_artifact(
     asset: &DistributionAsset,
+    signing_identity: &Value,
 ) -> Result<(Value, extension_signing::ExtensionSigningKey), String> {
     let key = require_extension_signing_key(
         extension_signing::configured_key().map_err(|error| error.to_string())?,
     )?;
+    let fingerprint = key.public_key_fingerprint().map_err(|error| error.to_string())?;
+    if signing_identity["key_id"] != key.key_id()
+        || signing_identity["public_key_sha256"] != fingerprint
+    {
+        return Err("发布签名身份已变化，请重新预览".into());
+    }
     let signature = extension_signing::sign_artifact(&asset.package_path, &key)
         .map_err(|error| error.to_string())?;
+    if signature["sha256"] != asset.sha256 || signature["file_size"] != asset.size_bytes {
+        return Err("签名时候选制品已变化，请重新验证和预览".into());
+    }
     Ok((signature, key))
 }
 
@@ -1539,6 +1618,22 @@ mod tests {
     }
 
     #[test]
+    fn publication_expectation_rejects_changed_candidate_or_destination() {
+        let identity = json!({"candidate_sha256":"a".repeat(64),"targets":["github"],
+            "source":{"repository":"owner/repo","branch":"main","commit":"c".repeat(40)},
+            "signing":{"key_id":"test-key"},"workflow_lock":"d".repeat(64)});
+        let expected = PublicationExpectation {
+            candidate_sha256:"a".repeat(64), preview_revision:publication_revision(&identity).unwrap()
+        };
+        verify_publication_expectation(&expected, &identity).unwrap();
+        for pointer in ["/candidate_sha256", "/targets/0", "/source/repository", "/source/branch", "/source/commit", "/signing/key_id", "/workflow_lock"] {
+            let mut changed = identity.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!("changed");
+            assert!(verify_publication_expectation(&expected, &changed).is_err(), "{pointer}");
+        }
+    }
+
+    #[test]
     fn distribution_source_binding_stops_publish_before_candidate_or_destination_access() {
         struct RegistryEnv(Option<std::ffi::OsString>);
         impl Drop for RegistryEnv {
@@ -1565,6 +1660,7 @@ mod tests {
             ExtensionProjectKind::Plugin,
             "com.example.unregistered-candidate",
             "1.0.0",
+            &PublicationExpectation { candidate_sha256:"a".repeat(64), preview_revision:"b".repeat(64) },
         )
         .unwrap_err()
         .to_string();

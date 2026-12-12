@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 pub(crate) const AUTHORING_SKILL_ID: &str = "com.himind.skill.extension-authoring";
-pub(crate) const AUTHORING_SKILL_MIN_VERSION: &str = "1.0.0";
+pub(crate) const AUTHORING_SKILL_MIN_VERSION: &str = "1.4.0";
 
 pub(crate) fn required_authoring_tools(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -14,12 +14,18 @@ pub(crate) fn required_authoring_tools(kind: &str) -> &'static [&'static str] {
             "extension.plugin.build",
             "extension.plugin.package",
             "extension.plugin.candidate.save",
+            "extension.plugin.candidate.test",
+            "extension.plugin.candidate.confirm",
+            "extension.plugin.candidate.activate",
         ],
         "skill" => &[
             "extension.skill.scaffold",
             "extension.skill.validate",
             "extension.skill.package",
             "extension.skill.candidate.save",
+            "extension.skill.candidate.test",
+            "extension.skill.candidate.confirm",
+            "extension.skill.candidate.activate",
         ],
         "workflow" => &[
             "extension.workflow.scaffold",
@@ -27,6 +33,9 @@ pub(crate) fn required_authoring_tools(kind: &str) -> &'static [&'static str] {
             "extension.workflow.build",
             "extension.workflow.package",
             "extension.workflow.candidate.save",
+            "extension.workflow.candidate.test",
+            "extension.workflow.candidate.confirm",
+            "extension.workflow.candidate.activate",
         ],
         _ => &[],
     }
@@ -40,9 +49,17 @@ pub(crate) fn resolve_authoring_readiness(
     kind: &str,
 ) -> crate::skill::resolver::SkillReadiness {
     let mut selected = manifest.clone();
-    for capability in &mut selected.capabilities {
-        if required_authoring_tools(kind).contains(&capability.id.as_str()) {
+    for id in required_authoring_tools(kind) {
+        if let Some(capability) = selected.capabilities.iter_mut().find(|capability| capability.id == *id) {
             capability.required = true;
+        } else {
+            selected.capabilities.push(crate::skill::types::SkillCapabilityDependency {
+                id: (*id).to_string(),
+                required: true,
+                min_version: Some("1.0.0".to_string()),
+                max_version: None,
+                provider: Some("agent".to_string()),
+            });
         }
     }
     crate::skill::resolver::SkillReadiness::resolve(&selected, facts, agent_version, "himind-ai")
@@ -60,8 +77,10 @@ mod tests {
             "scope": "organization", "supported_clients": ["agent-skills"],
             "capabilities": [
                 {"id":"extension.skill.package","required":false,"min_version":"1.4.3","provider":"agent"},
-                {"id":"extension.plugin.candidate.save","required":false,"min_version":"1.0.0","provider":"agent"},
-                {"id":"extension.workflow.candidate.save","required":false,"min_version":"1.0.0","provider":"agent"}
+                {"id":"extension.skill.candidate.save","required":false,"min_version":"1.0.0","provider":"agent"},
+                {"id":"extension.skill.candidate.test","required":false,"min_version":"1.1.0","provider":"agent"},
+                {"id":"extension.skill.candidate.confirm","required":false,"min_version":"1.1.0","provider":"agent"},
+                {"id":"extension.skill.candidate.activate","required":false,"min_version":"1.0.0","provider":"agent"}
             ]
         })).unwrap();
         let mut facts = vec![CapabilityFact {
@@ -69,10 +88,28 @@ mod tests {
             version: "1.4.3".to_string(),
             source: "builtin".to_string(),
         }];
+        facts.extend([
+            "extension.skill.candidate.save",
+            "extension.skill.candidate.test",
+            "extension.skill.candidate.confirm",
+            "extension.skill.candidate.activate",
+        ].into_iter().zip(["1.0.0", "1.1.0", "1.1.0", "1.0.0"]).map(|(id, version)| CapabilityFact {
+            id: id.to_string(), version: version.to_string(), source: "builtin".to_string(),
+        }));
         assert_eq!(
             resolve_authoring_readiness(&manifest, &facts, crate::VERSION, "skill").state,
             "ready"
         );
+        let activation = facts
+            .iter()
+            .position(|fact| fact.id == "extension.skill.candidate.activate")
+            .unwrap();
+        let missing_activation = facts.remove(activation);
+        assert_ne!(
+            resolve_authoring_readiness(&manifest, &facts, crate::VERSION, "skill").state,
+            "ready"
+        );
+        facts.insert(activation, missing_activation);
         assert_eq!(
             resolve_authoring_readiness(&manifest, &facts, crate::VERSION, "plugin").state,
             "blocked"

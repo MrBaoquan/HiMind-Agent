@@ -174,6 +174,7 @@ pub(crate) fn save(input: SkillDraftInput) -> Result<AuthoringDraft, Box<dyn Err
         contents,
     };
     validate_skill_manifest(&manifest)?;
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("skill", &manifest.id)?;
     let previous = read(&manifest.id, &manifest.version).ok();
     let root = draft_version_root(&manifest.id, &manifest.version);
     let package_root = root.join("package");
@@ -255,7 +256,12 @@ pub(crate) fn save(input: SkillDraftInput) -> Result<AuthoringDraft, Box<dyn Err
 }
 
 pub(crate) fn import_package(input: SkillPackageInput) -> Result<AuthoringDraft, Box<dyn Error>> {
+    import_package_in_workspace(input, None)
+}
+
+pub(crate) fn import_package_in_workspace(input: SkillPackageInput, workspace: Option<&Path>) -> Result<AuthoringDraft, Box<dyn Error>> {
     let source = input.package_path.canonicalize()?;
+    let workspace = workspace.unwrap_or_else(|| source.parent().unwrap_or(source.as_path())).canonicalize()?;
     if !source
         .extension()
         .and_then(|value| value.to_str())
@@ -279,6 +285,7 @@ pub(crate) fn import_package(input: SkillPackageInput) -> Result<AuthoringDraft,
         crate::app::skill_manager::verify_checksums(&staging)?;
         crate::app::skill_manager::verify_declared_contents(&staging)?;
         let manifest = crate::skill::manifest::validate_skill_package_root(&staging)?;
+        let _candidate = crate::app::extension_lifecycle::candidate_lock("skill", &manifest.id)?;
         let himind_package = source
             .extension()
             .and_then(|value| value.to_str())
@@ -305,7 +312,7 @@ pub(crate) fn import_package(input: SkillPackageInput) -> Result<AuthoringDraft,
                 previous
                     .as_ref()
                     .and_then(|draft| draft.workspace_path.as_deref()),
-                source.parent().unwrap_or(source.as_path()),
+                &workspace,
                 crate::app::extension_activation::ActivationKind::Skill,
             )?;
         }
@@ -350,7 +357,7 @@ pub(crate) fn import_package(input: SkillPackageInput) -> Result<AuthoringDraft,
             files,
             candidate_path,
             candidate_sha256,
-            workspace_path: source.parent().map(Path::to_path_buf),
+            workspace_path: Some(workspace.clone()),
             source: "local_package".to_string(),
             revision_of: normalize_optional(input.revision_of_version),
             parent_submission_id: normalize_optional(input.parent_submission_id),
@@ -481,6 +488,7 @@ pub(crate) fn test(
     version: &str,
     capability_facts: &[CapabilityFact],
 ) -> Result<AuthoringTestResult, Box<dyn Error>> {
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("skill", skill_id)?;
     let mut draft = read(skill_id, version)?;
     ensure_candidate_unchanged(&draft)?;
     let mut client_readiness = BTreeMap::new();
@@ -829,6 +837,7 @@ fn remove_candidate_rendered_copies(skill_id: &str) -> Result<(), Box<dyn Error>
 }
 
 pub(crate) fn confirm(skill_id: &str, version: &str) -> Result<AuthoringDraft, Box<dyn Error>> {
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("skill", skill_id)?;
     let mut draft = read(skill_id, version)?;
     ensure_candidate_unchanged(&draft)?;
     if draft.tested_at.is_none() {
@@ -848,6 +857,7 @@ pub(crate) fn activate(
     version: &str,
     capability_facts: &[CapabilityFact],
 ) -> Result<SkillActivationResult, Box<dyn Error>> {
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("skill", skill_id)?;
     let draft = read(skill_id, version)?;
     let result = activate_draft_with_paths(
         draft,

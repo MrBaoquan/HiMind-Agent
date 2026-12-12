@@ -80,6 +80,10 @@ pub(crate) fn list() -> Result<Vec<PluginDraft>, Box<dyn Error>> {
 }
 
 pub(crate) fn save(input: PluginDraftInput) -> Result<PluginDraft, Box<dyn Error>> {
+    save_in_workspace(input, None)
+}
+
+pub(crate) fn save_in_workspace(input: PluginDraftInput, workspace: Option<&Path>) -> Result<PluginDraft, Box<dyn Error>> {
     let source = input.package_path.canonicalize()?;
     if source.extension().and_then(|value| value.to_str()) != Some("hmpkg") {
         return Err("插件候选包必须使用 .hmpkg 扩展名".into());
@@ -89,6 +93,8 @@ pub(crate) fn save(input: PluginDraftInput) -> Result<PluginDraft, Box<dyn Error
     }
     let manifest = read_archive_manifest(&source)?;
     validate_identity(&manifest)?;
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("plugin", &manifest.id)?;
+    let workspace = workspace.unwrap_or_else(|| source.parent().unwrap_or(source.as_path())).canonicalize()?;
     let root = draft_version_root(&manifest.id, &manifest.version);
     let candidate_sha256 = sha256_file(&source)?;
     let previous = read(&manifest.id, &manifest.version).ok();
@@ -105,7 +111,7 @@ pub(crate) fn save(input: PluginDraftInput) -> Result<PluginDraft, Box<dyn Error
             previous
                 .as_ref()
                 .and_then(|draft| draft.workspace_path.as_deref()),
-            source.parent().unwrap_or(source.as_path()),
+            &workspace,
             crate::app::extension_activation::ActivationKind::Plugin,
         )?;
     }
@@ -149,7 +155,7 @@ pub(crate) fn save(input: PluginDraftInput) -> Result<PluginDraft, Box<dyn Error
         candidate_path,
         candidate_sha256,
         development_path: Some(package_root),
-        workspace_path: Some(source.parent().unwrap_or(source.as_path()).to_path_buf()),
+        workspace_path: Some(workspace),
         source: "local_package".to_string(),
         revision_of: input
             .revision_of_version
@@ -322,6 +328,7 @@ fn archive_directory(root: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn test(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dyn Error>> {
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("plugin", plugin_id)?;
     let mut draft = read(plugin_id, version)?;
     ensure_candidate_unchanged(&draft)?;
     let dependency_issues =
@@ -565,6 +572,7 @@ fn is_runtime_transport_failure(error: &str) -> bool {
 }
 
 pub(crate) fn confirm(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dyn Error>> {
+    let _candidate = crate::app::extension_lifecycle::candidate_lock("plugin", plugin_id)?;
     let mut draft = read(plugin_id, version)?;
     ensure_candidate_unchanged(&draft)?;
     if draft.tested_at.is_none() {

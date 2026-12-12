@@ -418,17 +418,6 @@ function AgentApp() {
   const [extensionRemoteProjects, setExtensionRemoteProjects] = useState<ExtensionRemoteProject[]>([]);
   const [extensionInvitations, setExtensionInvitations] = useState<ExtensionCollaborationInvitation[]>([]);
   const [developmentOperation, setDevelopmentOperation] = useState<string | null>(null);
-  /// 构建后是否自动装到本机。默认开：开发者的循环就是「改完立刻用」。
-  /// 关掉后构建只产出候选包，适合要先把候选留着手动验证的场景。
-  /// 取值来自 Agent 设置（按 profile 持久化），不再存在 localStorage。
-  const [developmentAutoInstall, setDevelopmentAutoInstall] = useState(true);
-  useEffect(() => {
-    let cancelled = false;
-    void agentApi.getExtensionDevSettings()
-      .then(settings => { if (!cancelled) setDevelopmentAutoInstall(settings.auto_install_after_build); })
-      .catch(() => { /* 读不到就按默认开 */ });
-    return () => { cancelled = true; };
-  }, []);
   /// 扩展开发页首次数据到位前显示加载态。整页扫盘 + 合并工作区在冷启动需要时间，
   /// 没有这个标记时页面会先画一次"0 个扩展"的空态，看起来像数据丢了。
   const [developmentLoaded, setDevelopmentLoaded] = useState(false);
@@ -1476,6 +1465,39 @@ function AgentApp() {
   }, [page]);
 
   const runtimeStatusVisible = page === 'settings' && settingsSection === 'diagnostics' && settingsTab === 'status';
+  const approvalSettingsVisible = page === 'settings' && settingsSection === 'approval';
+  useEffect(() => {
+    if (!approvalSettingsVisible) return;
+    let lastRefresh = 0;
+    let disposed = false;
+    const refresh = () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastRefresh < 1000) return;
+      lastRefresh = now;
+      void agentApi.settings().then(next => {
+        if (!disposed) {
+          setSettings(next);
+          setSettingsLoadError('');
+        }
+      }).catch(error => {
+        if (!disposed) {
+          setSettings(null);
+          setSettingsLoadError(formatError(error, '本机审批状态读取失败'));
+        }
+      });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [approvalSettingsVisible]);
   function loadRuntimeStatus(forceUsage = false) {
     return [
       refreshStatus(), refreshApprovals(), refreshDashboardIdentity(), refreshMcpTargets(),
@@ -1786,52 +1808,41 @@ function AgentApp() {
     }
   }
 
-  /// 单个扩展的构建流水线：构建 → 生成候选 → 本机试运行并确认 → 刷新本机能力。
-  /// 单个项目的「构建」与工作区的「一键构建」共用这一条，避免两处语义漂移。
+  /// 单个扩展的构建流水线：构建 → 测试并冻结候选 → 刷新状态。
+  /// 激活是单独的 SHA 绑定操作，不作为构建的隐式副作用。
   /// 批量场景把派生视图（插件/技能/内置 AI 工具上下文）的刷新压到整批结束做一次。
   async function buildOneProject(
     projectId: string,
-    onProgress?: (stage: 'building' | 'activating' | 'refreshing') => void,
+    onProgress?: (stage: 'building' | 'confirming' | 'refreshing') => void,
     deferDerivedRefresh = false,
   ) {
     onProgress?.('building');
     const candidate = await agentApi.buildExtensionProject(projectId);
-    onProgress?.('activating');
+    onProgress?.('confirming');
     if (candidate.kind === 'plugin') {
-      await agentApi.testPluginDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
-      await agentApi.confirmPluginDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
-      await agentApi.activatePluginDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
+      const { id, version } = candidate.draft.manifest;
+      const sha256 = candidate.draft.candidate_sha256;
+      await agentApi.testPluginDraft(id, version, sha256);
+      await agentApi.confirmPluginDraft(id, version, sha256);
     } else if (candidate.kind === 'skill') {
-      await agentApi.testSkillDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
-      await agentApi.confirmSkillDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
-      await agentApi.activateSkillDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
+      const { id, version } = candidate.draft.manifest;
+      const sha256 = candidate.draft.candidate_sha256;
+      await agentApi.testSkillDraft(id, version, sha256);
+      await agentApi.confirmSkillDraft(id, version, sha256);
     } else if (candidate.kind === 'workflow') {
-      await agentApi.testWorkflowDraft(candidate.draft.package_id, candidate.draft.version);
-      await agentApi.confirmWorkflowDraft(candidate.draft.package_id, candidate.draft.version);
+      const { package_id: id, version, candidate_sha256: sha256 } = candidate.draft;
+      await agentApi.testWorkflowDraft(id, version, sha256);
+      await agentApi.confirmWorkflowDraft(id, version, sha256);
     } else if (candidate.kind === 'expert') {
-      await agentApi.testExpertDraft(candidate.draft.definition.id, candidate.draft.definition.version);
-      await agentApi.confirmExpertDraft(candidate.draft.definition.id, candidate.draft.definition.version);
-      await agentApi.activateExpertDraft(candidate.draft.definition.id, candidate.draft.definition.version);
+      const { id, version } = candidate.draft.definition;
+      const sha256 = candidate.draft.candidate_sha256;
+      await agentApi.testExpertDraft(id, version, sha256);
+      await agentApi.confirmExpertDraft(id, version, sha256);
     } else {
-      await agentApi.testInstructionPackDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
-      await agentApi.confirmInstructionPackDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
-      await agentApi.activateInstructionPackDraft(candidate.draft.manifest.id, candidate.draft.manifest.version);
-    }
-    // 插件和技能的 activate 动作已经把当前构建放进开发直挂槽位；再装进正式
-    // 安装库只会制造同版本内容冲突。开发者的当前构建就是当前有效版本。
-    // expert 等仍需按开发偏好安装到本机；装失败要显式报出来。
-    let installId = '';
-    let installVersion = '';
-    if (candidate.kind === 'expert') {
-      installId = candidate.draft.definition.id;
-      installVersion = candidate.draft.definition.version;
-    }
-    if (installId && developmentAutoInstall) {
-      try {
-        await agentApi.installExtensionCandidate(candidate.kind, installId, installVersion);
-      } catch (error) {
-        throw new Error(`已构建但安装到本机失败：${formatError(error, '请检查扩展包或依赖')}`);
-      }
+      const { id, version } = candidate.draft.manifest;
+      const sha256 = candidate.draft.candidate_sha256;
+      await agentApi.testInstructionPackDraft(id, version, sha256);
+      await agentApi.confirmInstructionPackDraft(id, version, sha256);
     }
     onProgress?.('refreshing');
     if (!deferDerivedRefresh) {
@@ -1863,11 +1874,11 @@ function AgentApp() {
     }
   }
 
-  /// 单项目构建同样先解析依赖图：当前工作流依赖的 Plugin/Skill 不存在或版本旧时，
-  /// 自动构建并激活它们，再构建目标。不能要求用户先逐个点击依赖项目。
+  /// 单项目构建同样先解析依赖图：当前 Workflow 依赖缺失或版本旧时，
+  /// 自动生成并冻结依赖候选，再构建目标；激活由单独的 SHA 绑定能力处理。
   async function buildProjectWithDependencies(
     projectId: string,
-    onProgress?: (stage: 'building' | 'activating' | 'refreshing') => void,
+    onProgress?: (stage: 'building' | 'confirming' | 'refreshing') => void,
   ) {
     onProgress?.('building');
     const plan = await agentApi.planExtensionBuild([projectId]);
@@ -3096,7 +3107,7 @@ function AgentApp() {
       }}
       onOpenProject={() => runDevelopmentOperation('open', async () => { await agentApi.openExtensionProjects(); await refreshDevelopment(); }, '已添加到扩展开发', '打开扩展项目失败')}
       onAssociateProject={(project: ExtensionRemoteProject) => runDevelopmentOperation(`associate:${project.product_key}`, async () => { await agentApi.associateExtensionProject(project); await refreshDevelopment(); }, '本地项目已关联', '关联本地项目失败')}
-      onBuild={(projectId, onProgress) => runDevelopmentOperation(`build:${projectId}`, () => buildProjectWithDependencies(projectId, onProgress), '构建完成，已执行本地开发版激活', '构建或开发版激活失败')}
+      onBuild={(projectId, onProgress) => runDevelopmentOperation(`build:${projectId}`, () => buildProjectWithDependencies(projectId, onProgress), '已生成并测试候选', '扩展构建或候选验证失败')}
       // 工作区级「一键构建」：页面按依赖排好序后交过来，这里逐个执行。
       // 单个失败不打断后面的；被依赖的项没成功就跳过依赖者（跳过不是失败）。
       // 失败与跳过都以值的形式交回页面，由页面在同一条提示里说明是谁、为什么。
@@ -3146,7 +3157,7 @@ function AgentApp() {
           if (failures.length) {
             notify('error', `构建完成：${succeeded.size}/${projects.length} 成功，${failures.length} 项失败，${skipped.length} 项跳过`);
           } else {
-            notify('success', `已构建并激活 ${succeeded.size} 个本机开发版${skipped.length ? `，跳过 ${skipped.length} 项` : ''}`);
+            notify('success', `已生成并验证 ${succeeded.size} 个不可变候选${skipped.length ? `，跳过 ${skipped.length} 项` : ''}`);
           }
           return { succeeded: succeeded.size, failures, skipped };
         } finally {
@@ -3164,8 +3175,8 @@ function AgentApp() {
        onRemove={(projectId) => runDevelopmentOperation(`remove:${projectId}`, async () => { await agentApi.removeExtensionProject(projectId); await refreshDevelopment(); }, '项目已移除', '移除项目失败')}
       onUpdateSource={(projectId: string, input: ExtensionProjectSourceInput, syncRemote: boolean) => runDevelopmentOperation(`source:${projectId}`, async () => { await agentApi.updateExtensionProjectSource(projectId, input, syncRemote); await refreshDevelopment(); }, '代码仓库已保存', '保存代码仓库失败')}
       onSetDistributionTargets={(kind, extensionId, targets) => runDevelopmentOperation(`target:${kind}:${extensionId}`, async () => { await agentApi.setExtensionProjectDistributionTargets(kind, extensionId, targets); await refreshDevelopment(); }, targets ? '分发目标已更新' : '已恢复继承分发单元默认', '保存分发目标失败')}
-      onPublishDistribution={(kind, extensionId, version, scope) => runDevelopmentOperation(`publish:${kind}:${extensionId}`, async () => {
-        const report = await agentApi.publishExtensionDistribution(kind, extensionId, version, scope);
+      onPublishDistribution={(kind, extensionId, version, expected, scope) => runDevelopmentOperation(`publish:${kind}:${extensionId}`, async () => {
+        const report = await agentApi.publishExtensionDistribution(kind, extensionId, version, expected, scope);
         await refreshDevelopment();
         const failed = report.outcomes.filter(outcome => outcome.status === 'failed');
         if (failed.length) {
@@ -3194,7 +3205,7 @@ function AgentApp() {
     if (page === 'settings' && (!settings || !remoteExecutionSettings || !loginState)) {
       return <SettingsLoadState loading={settingsLoading} error={settingsLoadError} onRetry={refreshSettingsPageData} />;
     }
-      if (page === 'settings') return <SettingsPage section={settingsSection} tab={settingsTab} onNavigateSection={(section, tab) => { const next = settingsRoute({ section, tab }); setSettingsSection(next.section); setSettingsTab(next.tab); setPage('settings'); }} runtimeStatus={settingsTab === 'status' ? renderRuntimeStatus(true) : undefined} extensionAutoInstall={developmentAutoInstall} onToggleExtensionAutoInstall={async (next: boolean) => { await agentApi.setExtensionDevSettings(next); setDevelopmentAutoInstall(next); }} onTabChange={setSettingsTab} logs={logs} onExportDiagnostics={exportDiagnostics} identity={dashboardIdentity} onRevokeAuthorization={revokeDashboardAuthorization} workbenchConnections={workbenchConnections} workbenchConnectionsError={workbenchConnectionsError} workbenchBusyId={workbenchBusyId} workbenchAuthorization={dashboardAuthorization} onRefreshWorkbenchConnections={refreshWorkbenchConnections} onAddWorkbenchConnection={addWorkbenchConnection} onRenameWorkbenchConnection={renameWorkbenchConnection} onRemoveWorkbenchConnection={removeWorkbenchConnection} onSwitchWorkbenchConnection={switchWorkbenchConnection} onEnrollWorkbenchConnection={enrollWorkbenchConnection} onProbeWorkbenchConnection={probeWorkbenchConnection} onAuthorizeWorkbenchConnection={authorizeWorkbenchConnection} onOpenAiServices={() => { setPage('ai'); setAiConnectionsTab('services'); setSettingsSection('services'); setSettingsTab(null); }} independentMode={!dashboardEnabled()} settings={settings} remoteExecutionSettings={remoteExecutionSettings} remoteClients={remoteClients} loginState={loginState} loginModalOpen={loginModalOpen} loginUsername={loginUsername} loginPassword={loginPassword} onOpenLoginModal={openLoginModal} onCloseLoginModal={() => setLoginModalOpen(false)} onUsernameChange={setLoginUsername} onPasswordChange={setLoginPassword} onSaveLogin={() => run(async () => { await agentApi.saveLogin(loginUsername, loginPassword); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '内网账号已保存', '保存内网账号失败')} onLogoutLogin={() => run(async () => { await agentApi.logoutLogin(); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '已清除内网账号', '清除内网账号失败')} onOpenInnerAdmin={() => run(agentApi.openInnerAdmin)} onRemoteExecutionChange={(next, confirmed) => run(async () => { await agentApi.saveRemoteExecutionSettings(next, confirmed); await refreshRemoteExecutionSettings(); await refreshLogs(); }, next.enabled ? '远程任务设置已更新' : '已关闭远程任务', '远程任务设置更新失败')} onRemoteClientsChange={setRemoteClients} onRuleChange={(requestType, mode) => run(async () => { await agentApi.setRule(requestType, mode); await refreshSettings(); }, '审批规则已更新', '审批规则更新失败')} onApprovalProfileChange={(profile, confirmed, durationSeconds) => run(async () => { await agentApi.setApprovalProfile(profile, confirmed ?? false, durationSeconds); await refreshSettings(); await refreshLogs(); }, '审批档位已更新', '审批档位更新失败')} onApprovalNotificationModeChange={mode => run(async () => { await agentApi.setApprovalNotificationMode(mode); await refreshSettings(); }, '审批提醒方式已更新', '审批提醒方式更新失败')} onTimeoutChange={seconds => run(async () => { await agentApi.setTimeout(seconds); await refreshSettings(); }, '审批超时已更新', '审批超时更新失败')} onAutoStartChange={enabled => run(async () => { const result = await agentApi.setAutoStart(enabled); await refreshSettings(); await refreshLogs(); notify('success', result.auto_start ? '已启用开机自启' : '已关闭开机自启'); }, undefined, '开机自启更新失败')} onUnityEditorSettingsChange={editors => setSettings(current => current ? { ...current, editors } : current)} svnConnections={svnConnections} svnModalOpen={svnModalOpen} svnDraft={svnDraft} onOpenSvnModal={() => setSvnModalOpen(true)} onCloseSvnModal={() => setSvnModalOpen(false)} onSvnDraftChange={setSvnDraft} onSaveSvnConnection={() => run(async () => { await agentApi.saveSvnConnection(svnDraft); setSvnModalOpen(false); await refreshSvnConnections(); }, 'SVN 账号已保存', '保存 SVN 账号失败')} onTestSvnConnection={testSvnConnection} svnTesting={svnTesting} onRemoveSvnConnection={() => run(async () => { await agentApi.removeSvnConnection(); await refreshSvnConnections(); }, 'SVN 账号已删除', '删除 SVN 账号失败')} updateStatus={updateStatus} updateBusy={updateBusy} onCheckUpdate={() => runUpdateOperation(agentApi.checkUpdate, result => result.available_version ? `发现新版本 v${result.available_version}` : '当前已是最新版本')} onDownloadUpdate={() => runUpdateOperation(agentApi.downloadUpdate, result => `v${result.available_version} 更新已下载`)} onCancelUpdateDownload={cancelUpdateDownload} onInstallUpdate={() => runUpdateOperation(agentApi.installUpdate)} onUpdatePreferences={(autoCheck, autoDownload) => runUpdateOperation(() => agentApi.setUpdatePreferences(autoCheck, autoDownload))} />;
+      if (page === 'settings') return <SettingsPage section={settingsSection} tab={settingsTab} onNavigateSection={(section, tab) => { const next = settingsRoute({ section, tab }); setSettingsSection(next.section); setSettingsTab(next.tab); setPage('settings'); }} runtimeStatus={settingsTab === 'status' ? renderRuntimeStatus(true) : undefined} onTabChange={setSettingsTab} logs={logs} onExportDiagnostics={exportDiagnostics} identity={dashboardIdentity} onRevokeAuthorization={revokeDashboardAuthorization} workbenchConnections={workbenchConnections} workbenchConnectionsError={workbenchConnectionsError} workbenchBusyId={workbenchBusyId} workbenchAuthorization={dashboardAuthorization} onRefreshWorkbenchConnections={refreshWorkbenchConnections} onAddWorkbenchConnection={addWorkbenchConnection} onRenameWorkbenchConnection={renameWorkbenchConnection} onRemoveWorkbenchConnection={removeWorkbenchConnection} onSwitchWorkbenchConnection={switchWorkbenchConnection} onEnrollWorkbenchConnection={enrollWorkbenchConnection} onProbeWorkbenchConnection={probeWorkbenchConnection} onAuthorizeWorkbenchConnection={authorizeWorkbenchConnection} onOpenAiServices={() => { setPage('ai'); setAiConnectionsTab('services'); setSettingsSection('services'); setSettingsTab(null); }} independentMode={!dashboardEnabled()} settings={settings} remoteExecutionSettings={remoteExecutionSettings} remoteClients={remoteClients} loginState={loginState} loginModalOpen={loginModalOpen} loginUsername={loginUsername} loginPassword={loginPassword} onOpenLoginModal={openLoginModal} onCloseLoginModal={() => setLoginModalOpen(false)} onUsernameChange={setLoginUsername} onPasswordChange={setLoginPassword} onSaveLogin={() => run(async () => { await agentApi.saveLogin(loginUsername, loginPassword); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '内网账号已保存', '保存内网账号失败')} onLogoutLogin={() => run(async () => { await agentApi.logoutLogin(); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '已清除内网账号', '清除内网账号失败')} onOpenInnerAdmin={() => run(agentApi.openInnerAdmin)} onRemoteExecutionChange={(next, confirmed) => run(async () => { await agentApi.saveRemoteExecutionSettings(next, confirmed); await refreshRemoteExecutionSettings(); await refreshLogs(); }, next.enabled ? '远程任务设置已更新' : '已关闭远程任务', '远程任务设置更新失败')} onRemoteClientsChange={setRemoteClients} onApprovalProfileChange={(profile, confirmed, durationSeconds) => run(async () => { await agentApi.setApprovalProfile(profile, confirmed ?? false, durationSeconds); await refreshSettings(); await refreshLogs(); }, '审批档位已更新', '审批档位更新失败')} onApprovalNotificationModeChange={mode => run(async () => { await agentApi.setApprovalNotificationMode(mode); await refreshSettings(); }, '审批提醒方式已更新', '审批提醒方式更新失败')} onTimeoutChange={seconds => run(async () => { await agentApi.setTimeout(seconds); await refreshSettings(); }, '审批超时已更新', '审批超时更新失败')} onAutoStartChange={enabled => run(async () => { const result = await agentApi.setAutoStart(enabled); await refreshSettings(); await refreshLogs(); notify('success', result.auto_start ? '已启用开机自启' : '已关闭开机自启'); }, undefined, '开机自启更新失败')} onUnityEditorSettingsChange={editors => setSettings(current => current ? { ...current, editors } : current)} svnConnections={svnConnections} svnModalOpen={svnModalOpen} svnDraft={svnDraft} onOpenSvnModal={() => setSvnModalOpen(true)} onCloseSvnModal={() => setSvnModalOpen(false)} onSvnDraftChange={setSvnDraft} onSaveSvnConnection={() => run(async () => { await agentApi.saveSvnConnection(svnDraft); setSvnModalOpen(false); await refreshSvnConnections(); }, 'SVN 账号已保存', '保存 SVN 账号失败')} onTestSvnConnection={testSvnConnection} svnTesting={svnTesting} onRemoveSvnConnection={() => run(async () => { await agentApi.removeSvnConnection(); await refreshSvnConnections(); }, 'SVN 账号已删除', '删除 SVN 账号失败')} updateStatus={updateStatus} updateBusy={updateBusy} onCheckUpdate={() => runUpdateOperation(agentApi.checkUpdate, result => result.available_version ? `发现新版本 v${result.available_version}` : '当前已是最新版本')} onDownloadUpdate={() => runUpdateOperation(agentApi.downloadUpdate, result => `v${result.available_version} 更新已下载`)} onCancelUpdateDownload={cancelUpdateDownload} onInstallUpdate={() => runUpdateOperation(agentApi.installUpdate)} onUpdatePreferences={(autoCheck, autoDownload) => runUpdateOperation(() => agentApi.setUpdatePreferences(autoCheck, autoDownload))} />;
     // 到这里 page 只剩设置窗口的面板：设置、AI 连接。运行日志已经是页签，不再有独立页面。
     return null;
   })();

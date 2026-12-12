@@ -258,7 +258,14 @@ fn resolve_dependency(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let missing_from_facts = !capability_facts.iter().any(|item| item.id == dependency.id);
+    let candidate_activation = matches!(
+        dependency.id.as_str(),
+        "extension.plugin.candidate.activate"
+            | "extension.skill.candidate.activate"
+            | "extension.workflow.candidate.activate"
+    );
     let kernel_served = missing_from_facts
+        && !candidate_activation
         && crate::extension_toolchain::covers(&dependency.id)
         && pinned
             .map(|provider| provider_matches(provider, "builtin"))

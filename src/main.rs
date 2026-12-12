@@ -2773,22 +2773,28 @@ fn run_extension_cli(options: &Options, arguments: &[String]) -> Result<(), Box<
                 )?)?
             );
         }
-        [group, action, kind, id, version] | [group, action, kind, id, version, _]
+        [group, action, kind, id, version, candidate_sha, preview_revision, confirm]
             if group == "distribution" && action == "publish" =>
         {
-            if !arguments.iter().any(|value| value == "--yes")
-                && env::var("HIMIND_AGENT_SUBMIT_CONFIRM").as_deref() != Ok("1")
+            if confirm != "--yes" && !approval::manager::ApprovalManager::global().is_full_access()
             {
                 return Err(
                     "发布扩展需要显式确认：加 --yes 或设置 HIMIND_AGENT_SUBMIT_CONFIRM=1".into(),
                 );
             }
             let kind = crate::extension_projects::ExtensionProjectKind::parse(kind)?;
-            let state = api::client::load_agent_state(&options.state_path)
-                .map_err(|error| format!("读取 HiMind 账号授权状态失败：{error}"))?;
-            options.set_agent_credential(&state.credential);
-            let report =
-                app::distribution_publish::publish(options, &state.agent_id, kind, id, version)?;
+            let needs_workbench = extension_projects::effective_distribution_targets(kind, id)
+                .contains(&extension_contracts::DistributionTarget::Workbench);
+            let agent_id = if needs_workbench {
+                let state = api::client::load_agent_state(&options.state_path)
+                    .map_err(|error| format!("读取 HiMind 账号授权状态失败：{error}"))?;
+                options.set_agent_credential(&state.credential);
+                state.agent_id
+            } else { String::new() };
+            let expected = app::distribution_publish::PublicationExpectation {
+                candidate_sha256:candidate_sha.clone(), preview_revision:preview_revision.clone()
+            };
+            let report = app::distribution_publish::publish(options, &agent_id, kind, id, version, &expected)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             // 部分完成或失败要以非零退出码返回，脚本与 CI 才能据此停下来人工处理。
             if report.get("status").and_then(serde_json::Value::as_str) != Some("released") {
@@ -2914,7 +2920,7 @@ fn run_extension_cli(options: &Options, arguments: &[String]) -> Result<(), Box<
             );
         }
         _ => {
-            return Err("usage: himind-agent extension <source ...|draft list|draft submit plugin|skill|workflow id version --yes|project target list|project target set kind id workbench,github|inherit|project target unit <unit-key> workbench,github|inherit|github status|github set <token> [owner/repo,...]|github remove --yes|github verify owner/repo|github app-start|github app-poll <device-code>|github app-installations|github app-select <installation-id>|github app-key <pem-path>|distribution preview kind id version|distribution publish kind id version --yes|distribution state [kind id]|distribution plan repository tag id version|distribution install repository tag id version [--dry-run|--yes]>".into());
+            return Err("usage: himind-agent extension <source ...|draft list|draft submit plugin|skill|workflow id version --yes|project target list|project target set kind id workbench,github|inherit|project target unit <unit-key> workbench,github|inherit|github status|github set <token> [owner/repo,...]|github remove --yes|github verify owner/repo|github app-start|github app-poll <device-code>|github app-installations|github app-select <installation-id>|github app-key <pem-path>|distribution preview kind id version|distribution publish kind id version candidate_sha256 preview_revision --yes|distribution state [kind id]|distribution plan repository tag id version|distribution install repository tag id version [--dry-run|--yes]>".into());
         }
     }
     Ok(())

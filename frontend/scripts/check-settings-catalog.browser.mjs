@@ -25,11 +25,11 @@ try {
   assert.equal(await page.locator('.settings-rail-nav button').count(), 14);
   if (!craftOnly) {
   for (const [query, id] of [
-    ['开机自启', 'auto-start'], ['构建后自动安装', 'development-install'], ['Unreal', 'unreal-editor'],
+    ['开机自启', 'auto-start'], ['完全放行', 'approval-profile'], ['Unreal', 'unreal-editor'],
     ['存储占用', 'data-storage'], ['数据目录', 'data-storage'], ['等待确认时间', 'approval-timeout'],
     ['审批提醒', 'notification-mode'], ['备份', 'backup-export'], ['微信', 'personal-im'],
     ['远程控制', 'remote-clients'], ['技能', 'skill-sync'], ['GitHub', 'github-account'],
-    ['模型', 'model-services'], ['白名单', 'approval-exception'], ['纸感', 'visual-style'],
+    ['模型', 'model-services'], ['范围授权', 'approval-effective'], ['纸感', 'visual-style'],
     ['密度', 'density'], ['Webhook', 'outbound-channels'], ['运行环境', 'runtime-environment'],
   ]) {
     console.log('Settings search: ' + query);

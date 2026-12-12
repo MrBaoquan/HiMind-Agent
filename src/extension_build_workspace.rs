@@ -6,14 +6,16 @@
 //! 因此这里不做「假装成功」的补偿——失败就是失败，逐项带回原因。
 
 use crate::extension_build::{ExtensionBuildNode, ExtensionBuildPlan};
+use crate::capability::types::CapabilityDescriptor;
 use crate::skill::resolver::CapabilityFact;
 use serde_json::{json, Value};
 use std::error::Error;
+use std::path::Path;
 
 /// 一次批量构建的结果账。
 #[derive(Debug, Default)]
 struct BuildTally {
-    succeeded: Vec<String>,
+    succeeded: Vec<Value>,
     failed: Vec<Value>,
     blocked: Vec<String>,
 }
@@ -21,6 +23,7 @@ struct BuildTally {
 pub(crate) fn build_workspace(
     input: &Value,
     facts: &[CapabilityFact],
+    capabilities: &[CapabilityDescriptor],
 ) -> Result<Value, Box<dyn Error>> {
     let workspace_root = text(input, "workspace_root");
     if workspace_root.is_empty() {
@@ -64,14 +67,9 @@ pub(crate) fn build_workspace(
         .collect();
 
     let plan = crate::extension_build::plan(&targets)?;
-    // 显式开关：工作区里被锁在旧版本的 Skill，只有用户点「更新工作区版本」才会升。
-    // 批量构建不替用户做这个决定，除非调用方明确要求。
-    let update_workspace_versions = input
-        .get("update_workspace_versions")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let mut tally = BuildTally::default();
-    build_in_order(&plan, scope, facts, update_workspace_versions, &mut tally);
+    let authoring_root = Path::new(&workspace_root).canonicalize()?;
+    build_in_order(&plan, scope, &authoring_root, facts, capabilities, &mut tally);
 
     Ok(json!({
         "workspace_root": workspace_root,
@@ -90,8 +88,9 @@ pub(crate) fn build_workspace(
 fn build_in_order(
     plan: &ExtensionBuildPlan,
     scope: &str,
+    authoring_root: &Path,
     facts: &[CapabilityFact],
-    update_workspace_versions: bool,
+    capabilities: &[CapabilityDescriptor],
     tally: &mut BuildTally,
 ) {
     use crate::extension_projects::ExtensionProjectKind;
@@ -108,7 +107,17 @@ fn build_in_order(
         if scope == "incremental" && matches!(node.kind, ExtensionProjectKind::Plugin) {
             continue;
         }
-        if let Err(error) = crate::extension_projects::build(project_id) {
+        let candidate_lock = crate::app::extension_lifecycle::candidate_lock(
+            node.kind.as_str(), &node.extension_id,
+        );
+        let _guard = match candidate_lock {
+            Ok(guard) => guard,
+            Err(error) => {
+                tally.failed.push(failure(node, "candidate_lock", error.to_string()));
+                continue;
+            }
+        };
+        if let Err(error) = crate::extension_projects::build_in_workspace(project_id, Some(authoring_root)) {
             let message = error.to_string();
             if is_dependency_block(&message) {
                 tally.blocked.push(node.extension_id.clone());
@@ -116,17 +125,13 @@ fn build_in_order(
             tally.failed.push(failure(node, "build", message));
             continue;
         }
-        // 构建之后必须把候选真正生效：界面上的「全量构建」一直是「构建并激活」，
-        // 少了这一步，构建成功但投影/开发槽没换，等于什么都没发生。
-        match activate(node, facts, update_workspace_versions) {
-            Ok(state) => tally
-                .succeeded
-                .push(format!("{}@{} ({state})", node.extension_id, node.version)),
+        match verify_and_confirm_candidate(node, authoring_root, facts, capabilities) {
+            Ok(candidate) => tally.succeeded.push(candidate),
             Err(message) => {
                 if is_dependency_block(&message) {
                     tally.blocked.push(node.extension_id.clone());
                 }
-                tally.failed.push(failure(node, "activate", message));
+                tally.failed.push(failure(node, "candidate_test_or_confirm", message));
             }
         }
     }
@@ -143,14 +148,13 @@ fn failure(node: &ExtensionBuildNode, stage: &str, message: String) -> Value {
     })
 }
 
-/// 让候选生效：插件/技能/专家/指令包走「测试 → 确认 → 激活」，工作流只到确认。
-///
-/// 技能的激活会按客户端投影，因此它同时是「投影生效」的那一步。
-fn activate(
+/// 工作区构建只冻结经验证的候选，不安装、不激活、不投影到客户端。
+fn verify_and_confirm_candidate(
     node: &ExtensionBuildNode,
+    authoring_root: &Path,
     facts: &[CapabilityFact],
-    update_workspace_versions: bool,
-) -> Result<&'static str, String> {
+    capabilities: &[CapabilityDescriptor],
+) -> Result<Value, String> {
     use crate::extension_projects::ExtensionProjectKind;
 
     let id = node.extension_id.as_str();
@@ -159,9 +163,8 @@ fn activate(
     match node.kind {
         ExtensionProjectKind::Plugin => {
             crate::plugin_authoring::test(id, version).map_err(fail)?;
-            crate::plugin_authoring::confirm(id, version).map_err(fail)?;
-            crate::plugin_authoring::activate(id, version).map_err(fail)?;
-            Ok("activated")
+            let draft = crate::plugin_authoring::confirm(id, version).map_err(fail)?;
+            Ok(json!({"kind":"plugin","id":id,"version":version,"candidate_sha256":draft.candidate_sha256,"state":"confirmed_not_activated"}))
         }
         ExtensionProjectKind::Skill => {
             let draft = crate::skill::authoring::read(id, version).map_err(fail)?;
@@ -172,46 +175,32 @@ fn activate(
             let sync = || {
                 crate::app::commands::with_skill_location(location.as_deref(), || {
                     crate::skill::authoring::test(id, version, facts).map_err(fail)?;
-                    crate::skill::authoring::confirm(id, version).map_err(fail)?;
-                    crate::skill::authoring::activate(id, version, facts).map_err(fail)?;
-                    Ok(())
+                    let draft = crate::skill::authoring::confirm(id, version).map_err(fail)?;
+                    if draft.workspace_path.as_deref() != Some(authoring_root) {
+                        return Err("skill candidate workspace changed".into());
+                    }
+                    Ok(draft.candidate_sha256)
                 })
             };
             match sync() {
-                Ok(()) => Ok("activated"),
-                // 工作区锁还在旧版本：这是「更新工作区版本」这个显式动作才能跨过的门，
-                // 只有调用方明确要求时才代劳，并如实标注结果。
-                Err(error) if update_workspace_versions && error.contains("已锁定 v") => {
-                    crate::app::commands::with_skill_location(location.as_deref(), || {
-                        let workspace = crate::skill::target::resolve_workspace_root(None)
-                            .map_err(fail)?
-                            .ok_or("更新工作区版本需要先选择项目工作区")?;
-                        crate::skill::target::pin_workspace_skill_version(&workspace, id, version)
-                            .map_err(fail)?;
-                        Ok(())
-                    })?;
-                    sync()?;
-                    Ok("activated (workspace version updated)")
-                }
+                Ok(sha256) => Ok(json!({"kind":"skill","id":id,"version":version,"candidate_sha256":sha256,"state":"confirmed_not_activated"})),
                 Err(error) => Err(error),
             }
         }
         ExtensionProjectKind::Workflow => {
-            crate::workflow::test_authoring_candidate(id, version).map_err(fail)?;
-            crate::workflow::confirm_authoring_candidate(id, version).map_err(fail)?;
-            Ok("confirmed")
+            crate::workflow::test_authoring_candidate_with_capabilities(id, version, capabilities).map_err(fail)?;
+            let draft = crate::workflow::confirm_authoring_candidate_with_capabilities(id, version, capabilities).map_err(fail)?;
+            Ok(json!({"kind":"workflow","id":id,"version":version,"candidate_sha256":draft.candidate_sha256,"state":"confirmed_not_activated"}))
         }
         ExtensionProjectKind::Expert => {
             crate::expert::test_authoring_draft(id, version).map_err(fail)?;
-            crate::expert::confirm_authoring_draft(id, version).map_err(fail)?;
-            crate::expert::activate_authoring_draft(id, version).map_err(fail)?;
-            Ok("activated")
+            let draft = crate::expert::confirm_authoring_draft(id, version).map_err(fail)?;
+            Ok(json!({"kind":"expert","id":id,"version":version,"candidate_sha256":draft.candidate_sha256,"state":"confirmed_not_activated"}))
         }
         ExtensionProjectKind::Instruction => {
             crate::instruction_pack::test(id, version).map_err(fail)?;
-            crate::instruction_pack::confirm(id, version).map_err(fail)?;
-            crate::instruction_pack::activate(id, version).map_err(fail)?;
-            Ok("activated")
+            let draft = crate::instruction_pack::confirm(id, version).map_err(fail)?;
+            Ok(json!({"kind":"instruction","id":id,"version":version,"candidate_sha256":draft.candidate_sha256,"state":"confirmed_not_activated"}))
         }
     }
 }

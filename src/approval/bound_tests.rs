@@ -49,10 +49,10 @@ fn facts_reader_waits_for_the_durable_write() {
 }
 
 #[test]
-fn subject_review_stays_manual_under_trusted_and_exact_auto_rule() {
+fn subject_review_stays_manual_under_standard_and_legacy_auto_rule() {
     let root = home("manual");
     let manager = ApprovalManager::new_in(root.clone());
-    manager.update_profile("trusted", true).unwrap();
+    manager.update_profile("standard", false).unwrap();
     manager
         .update_rule("schedule.mission.authorize", "auto_approve")
         .unwrap();
@@ -168,7 +168,7 @@ fn read_only_schedule_uses_effective_full_access_without_queuing_a_review() {
     manager
         .verify_read_only_schedule_approval(&fact.id, &contract)
         .unwrap();
-    manager.update_profile("balanced", false).unwrap();
+    manager.update_profile("standard", false).unwrap();
     assert!(manager
         .verify_read_only_schedule_approval(&fact.id, &contract)
         .is_err());
@@ -181,15 +181,11 @@ fn read_only_schedule_uses_effective_full_access_without_queuing_a_review() {
     manager
         .update_rule(SCHEDULE_APPROVAL_KEY, "auto_deny")
         .unwrap();
-    let denied = request(subject(3));
-    assert_eq!(denied.status, ApprovalFactStatus::Rejected);
-    assert!(manager.list_pending().is_empty());
-
-    manager
-        .update_rule(SCHEDULE_APPROVAL_KEY, "inherit")
-        .unwrap();
+    let pending_legacy_rule = request(subject(3));
+    assert_eq!(pending_legacy_rule.status, ApprovalFactStatus::Pending);
+    assert_eq!(manager.list_pending().len(), 1);
+    manager.respond(&pending_legacy_rule.id, false).unwrap();
     assert_eq!(request(subject(3)).status, ApprovalFactStatus::Rejected);
-    manager.update_profile("trusted", true).unwrap();
     assert!(manager
         .verify_read_only_schedule_approval(&fact.id, &contract)
         .is_err());

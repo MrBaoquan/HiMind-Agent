@@ -42,7 +42,7 @@ fn request(id: &str) -> Value {
 fn gateway(home: &Home) -> CapabilityGateway {
     assert_eq!(crate::store::paths::agent_home(), home.root);
     let manager = Arc::new(ApprovalManager::new());
-    manager.update_profile("trusted", true).unwrap();
+    manager.update_profile("standard", false).unwrap();
     for key in ["*", "destructive_action", "mission.attempt.abandon"] {
         manager.update_rule(key, "auto_approve").unwrap();
     }
@@ -56,7 +56,7 @@ fn gateway(home: &Home) -> CapabilityGateway {
 }
 
 #[test]
-fn native_abandonment_gateway_requires_explicit_rejection_under_trusted() {
+fn native_abandonment_gateway_requires_explicit_rejection_under_standard() {
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);
@@ -114,7 +114,7 @@ fn native_abandonment_gateway_requires_explicit_rejection_under_trusted() {
 }
 
 #[test]
-fn native_abandonment_explicit_gate_respects_effective_deny_policy() {
+fn native_abandonment_standard_ignores_legacy_auto_deny_until_review() {
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);
@@ -122,20 +122,37 @@ fn native_abandonment_explicit_gate_respects_effective_deny_policy() {
         .approval_manager
         .update_rule("mission.attempt.abandon", "auto_deny")
         .unwrap();
-    let error = gateway
-        .invoke(
-            &InvocationContext::new(InvocationSource::Tauri, "denial-test"),
-            "mission.attempt.abandon",
-            request("denial-fixture"),
-        )
-        .unwrap_err()
-        .to_string();
+    let worker_gateway = gateway.clone();
+    let worker = std::thread::spawn(move || {
+        worker_gateway
+            .invoke(
+                &InvocationContext::new(InvocationSource::Tauri, "denial-test"),
+                "mission.attempt.abandon",
+                request("denial-fixture"),
+            )
+            .map_err(|error| error.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pending = loop {
+        if let Some(pending) = gateway.approval_manager.list_pending().first() {
+            break pending.clone();
+        }
+        if worker.is_finished() || Instant::now() > deadline {
+            panic!("legacy auto-deny rule bypassed standard review");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(pending.request_type, "mission.attempt.abandon");
+    gateway
+        .approval_manager
+        .respond(&pending.id, false)
+        .unwrap();
+    let error = worker.join().unwrap().unwrap_err();
     assert!(error.contains("未获批准"), "{error}");
-    assert!(gateway.approval_manager.list_pending().is_empty());
     let facts = gateway.approval_manager.list_recent_facts();
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].status, ApprovalFactStatus::Rejected);
-    assert_eq!(facts[0].resolution_reason, "local_rule_auto_denied");
+    assert_ne!(facts[0].resolution_reason, "local_rule_auto_denied");
     assert!(!home.root.join("mission-runs.sqlite3").exists());
 }
 
@@ -234,7 +251,7 @@ fn full_access_approves_exact_native_disposition_for_all_local_adapters() {
 }
 
 #[test]
-fn native_takeover_gateway_requires_exact_explicit_review_under_trusted() {
+fn native_takeover_gateway_requires_exact_explicit_review_under_standard() {
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);
@@ -297,7 +314,7 @@ fn native_takeover_gateway_requires_exact_explicit_review_under_trusted() {
 }
 
 #[test]
-fn native_takeover_gateway_refuses_background_and_effective_deny_without_storage() {
+fn native_takeover_gateway_refuses_background_and_ignores_legacy_auto_deny() {
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);
@@ -320,20 +337,36 @@ fn native_takeover_gateway_refuses_background_and_effective_deny_without_storage
         .approval_manager
         .update_rule("mission.attempt.takeover", "auto_deny")
         .unwrap();
-    let error = gateway
-        .invoke(
-            &InvocationContext::new(InvocationSource::Tauri, "fixture"),
-            "mission.attempt.takeover",
-            input,
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("未获批准"));
-    assert!(gateway.approval_manager.list_pending().is_empty());
-    assert_eq!(
-        gateway.approval_manager.list_recent_facts()[0].resolution_reason,
-        "local_rule_auto_denied"
-    );
+    let worker_gateway = gateway.clone();
+    let worker = std::thread::spawn(move || {
+        worker_gateway
+            .invoke(
+                &InvocationContext::new(InvocationSource::Tauri, "fixture"),
+                "mission.attempt.takeover",
+                input,
+            )
+            .map_err(|error| error.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pending = loop {
+        if let Some(pending) = gateway.approval_manager.list_pending().first() {
+            break pending.clone();
+        }
+        if worker.is_finished() || Instant::now() > deadline {
+            panic!("legacy auto-deny rule bypassed native takeover review");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(pending.request_type, "mission.attempt.takeover");
+    gateway
+        .approval_manager
+        .respond(&pending.id, false)
+        .unwrap();
+    assert!(worker.join().unwrap().unwrap_err().contains("未获批准"));
+    let facts = gateway.approval_manager.list_recent_facts();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].status, ApprovalFactStatus::Rejected);
+    assert_ne!(facts[0].resolution_reason, "local_rule_auto_denied");
     assert!(!home.root.join("mission-runs.sqlite3").exists());
 }
 

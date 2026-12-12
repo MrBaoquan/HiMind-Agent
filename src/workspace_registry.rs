@@ -687,6 +687,24 @@ pub(crate) fn paths_equal(left: &str, right: &str) -> bool {
     path_key(left) == path_key(right)
 }
 
+/// Only an explicitly confirmed root binding is a local standard-mode trust anchor.
+/// Session cwd/environment variables and inferred scanner candidates are not grants.
+pub(crate) fn is_explicitly_trusted_workspace(path: &Path) -> bool {
+    let Ok(actual) = normalize_path(&path.to_string_lossy()) else {
+        return false;
+    };
+    // Trust never falls back to an older backup after a damaged primary.
+    fs::read(registry_path()).ok().and_then(|bytes| decode(&bytes).ok()).is_some_and(|registry| {
+        registry.workspaces.iter().any(|binding| {
+            binding.role == ROLE_ROOT
+                && binding.confidence == CONFIDENCE_EXACT
+                && matches!(binding.source.as_str(), SOURCE_MANUAL | SOURCE_SESSION)
+                && normalize_path(&binding.path)
+                    .is_ok_and(|registered| paths_equal(&actual, &registered))
+        })
+    })
+}
+
 /// `child` 是否等于 `parent` 或位于其下，且落在路径边界上
 /// （`A/SUB` 不能匹配 `A/SUBWAY`）。
 pub(crate) fn is_under(child: &str, parent: &str) -> bool {

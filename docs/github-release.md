@@ -92,7 +92,7 @@ SHA-256 与 MIME，市场和安装侧只接受同源且摘要一致的图标。�
 
 ```powershell
 himind-agent extension distribution preview  <kind> <id> <version>   # 只读，看会发到哪里
-himind-agent extension distribution publish  <kind> <id> <version> --yes
+himind-agent extension distribution publish  <kind> <id> <version> <candidate_sha256> <preview_revision> --yes
 ```
 
 制品签名使用与扩展仓脚本同一套环境变量：

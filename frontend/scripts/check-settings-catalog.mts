@@ -5,11 +5,11 @@ import { settingsRoute } from '../src/settingsRoutes.ts';
 
 assert.equal(new Set(SETTINGS_CATALOG.map(field => field.id)).size, SETTINGS_CATALOG.length);
 const cases = [
-  ['开机自启', 'general', undefined], ['构建后自动安装', 'tooling', 'tools'], ['Unreal', 'tooling', 'tools'],
+  ['开机自启', 'general', undefined], ['完全放行', 'approval', undefined], ['Unreal', 'tooling', 'tools'],
   ['存储占用', 'data', 'storage'], ['数据目录', 'data', 'storage'], ['等待确认时间', 'approval', undefined],
   ['审批提醒', 'notifications', undefined], ['备份', 'data', 'backup'], ['微信', 'channels', 'personal-im'],
   ['远程控制', 'tooling', 'remote-clients'], ['技能', 'tooling', 'skills'], ['GitHub', 'accounts', undefined],
-  ['模型', 'model-services', undefined], ['白名单', 'approval', undefined], ['纸感', 'appearance', undefined],
+  ['模型', 'model-services', undefined], ['范围授权', 'approval', undefined], ['纸感', 'appearance', undefined],
   ['密度', 'appearance', undefined], ['Webhook', 'channels', 'outbound'],
   ['运行环境', 'diagnostics', 'environment'], ['环境存储', 'diagnostics', 'environment'],
 ] as const;

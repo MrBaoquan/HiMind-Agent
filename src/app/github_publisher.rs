@@ -708,6 +708,16 @@ fn create_release(
 /// API 超时会先于上传完成触发，表现为「error sending request」这类传输错误。
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 
+fn read_verified_upload(artifact: &GithubArtifact) -> Result<Vec<u8>, Box<dyn Error>> {
+    let bytes = std::fs::read(&artifact.path)?;
+    if bytes.len() as u64 != artifact.size_bytes
+        || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&artifact.sha256)
+    {
+        return Err(format!("发布资产已改变，请重新核对候选：{}", artifact.name).into());
+    }
+    Ok(bytes)
+}
+
 fn upload_asset(
     client: &GithubClient,
     release: &GithubReleaseRef,
@@ -724,7 +734,7 @@ fn upload_asset(
         // 复用已有 Release 时 GitHub 也会返回 upload_url；缺字段说明响应异常。
         return Err("GitHub Release 未返回资产上传地址".into());
     }
-    let bytes = std::fs::read(&artifact.path)?;
+    let bytes = read_verified_upload(artifact)?;
     let started = Instant::now();
     let response = client
         .client
@@ -796,6 +806,9 @@ pub(crate) fn publish(
 ) -> Result<GithubPublishOutcome, Box<dyn Error>> {
     if plan.artifacts.is_empty() {
         return Err("没有可发布的制品资产".into());
+    }
+    for artifact in &plan.artifacts {
+        read_verified_upload(artifact)?;
     }
     let tag = tag_name(&plan.kind, &plan.id, &plan.version)?;
     let previous_sha256 = previous.sha256.as_str();

@@ -67,7 +67,7 @@ pub(crate) const AUTHORING_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(30
 /// 内核独立提供的能力：新建骨架、校验、构建、打包、preflight。
 /// 更合适（`extension_projects::create` 对工作流已经有原生骨架兜底）；
 /// 而构建/校验/打包是每次开发都要走的动作，不能依赖可选制品。
-pub(crate) const BUILTIN_CAPABILITIES: [&str; 16] = [
+pub(crate) const BUILTIN_CAPABILITIES: [&str; 17] = [
     "extension.environment.preflight",
     "extension.plugin.scaffold",
     "extension.plugin.validate",
@@ -81,6 +81,7 @@ pub(crate) const BUILTIN_CAPABILITIES: [&str; 16] = [
     "extension.workflow.build",
     "extension.workflow.package",
     "extension.plugin.candidate.activate",
+    "extension.skill.candidate.activate",
     "extension.workflow.candidate.activate",
     "extension.activation.list",
     "extension.activation.rollback",

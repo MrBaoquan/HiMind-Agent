@@ -273,6 +273,13 @@ fn coordinate_workflow_approval(
 
     match decision {
         Ok(Some(true)) => {
+            if let Err(error) = approval_manager.ensure_full_access_decision_current(&context.approval_id) {
+                approval_manager.add_log(
+                    "warn",
+                    &format!("Workflow 审批策略已变化，未继续尚未执行的步骤: {error}"),
+                );
+                return;
+            }
             if let Err(error) =
                 approve_and_resume_workflow(gateway, &approval_manager, &run_id, &step_id)
             {

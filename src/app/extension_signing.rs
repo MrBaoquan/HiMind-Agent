@@ -8,7 +8,7 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs8::DecodePrivateKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
 use rsa::rand_core::OsRng;
 use rsa::{Pss, RsaPrivateKey};
 use serde_json::{json, Value};
@@ -30,6 +30,11 @@ pub(crate) struct ExtensionSigningKey {
 impl ExtensionSigningKey {
     pub(crate) fn key_id(&self) -> &str {
         &self.key_id
+    }
+
+    pub(crate) fn public_key_fingerprint(&self) -> Result<String, Box<dyn Error>> {
+        let public_key = self.private_key.to_public_key().to_public_key_der()?;
+        Ok(format!("{:x}", Sha256::digest(public_key.as_bytes())))
     }
 }
 

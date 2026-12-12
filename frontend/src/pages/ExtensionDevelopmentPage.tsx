@@ -21,7 +21,7 @@ import { extensionKindLabels, extensionKindOrder } from '../data/extensionKinds'
 import { agentApi } from '../services/agentApi';
 import { compareVersions } from './marketCatalog';
 import { formatCompactStamp, formatStamp } from '../timeFormat';
-import type { AuthoringPluginDraft, AuthoringSkillDraft, AuthoringWorkflowDraft, CreateExtensionProjectInput, DistributionPreview, DistributionStateEntry, DistributionTarget, ExpertAuthoringDraft, ExtensionActivationReceipt, ExtensionCollaboration, ExtensionCollaborationInvitation, ExtensionCollaboratorOption, ExtensionDevelopmentReadiness, ExtensionProject, ExtensionProjectKind, ExtensionProjectSourceInput, ExtensionRemoteProject, ExtensionSourceConfig, ExtensionWorkspaceEntry, ExtensionWorkspaceSettings, InstructionPackDraft, PluginCatalogItem, PluginSubmissionStatus, SkillSubmissionStatus } from '../services/agentApi';
+import type { AuthoringPluginDraft, AuthoringSkillDraft, AuthoringWorkflowDraft, CreateExtensionProjectInput, DistributionPreview, PublicationExpectation, DistributionStateEntry, DistributionTarget, ExpertAuthoringDraft, ExtensionActivationReceipt, ExtensionCollaboration, ExtensionCollaborationInvitation, ExtensionCollaboratorOption, ExtensionDevelopmentReadiness, ExtensionProject, ExtensionProjectKind, ExtensionProjectSourceInput, ExtensionRemoteProject, ExtensionSourceConfig, ExtensionWorkspaceEntry, ExtensionWorkspaceSettings, InstructionPackDraft, PluginCatalogItem, PluginSubmissionStatus, SkillSubmissionStatus } from '../services/agentApi';
 
 type DraftRef =
   | { kind: 'plugin'; value: AuthoringPluginDraft }
@@ -47,7 +47,7 @@ type ProjectModel = {
   submissions: SubmissionRef[];
 };
 
-export type ExtensionBuildStage = 'building' | 'activating' | 'refreshing';
+export type ExtensionBuildStage = 'building' | 'confirming' | 'refreshing';
 
 /// 左栏的一行：一个本机开发目录。`declared` 是登记表里的扩展数，只在项目列表
 /// 整体读不到时兜底，免得一个明明有内容的目录显示成 0 个扩展。
@@ -77,14 +77,14 @@ function workspaceBuildStatus(progress: WorkspaceBuildProgress) {
   const scope = progress.scope === 'full' ? '全量' : '增量';
   const item = progress.name ? ` · ${progress.name}` : '';
   if (progress.stage === 'planning') return `正在解析${scope}构建计划${item}`;
-  if (progress.stage === 'activating') return `正在启用 ${progress.done}/${progress.total}${item}`;
+  if (progress.stage === 'confirming') return `正在测试并冻结候选 ${progress.done}/${progress.total}${item}`;
   if (progress.stage === 'refreshing') return `正在刷新项目状态${item}`;
   return `正在${scope}构建 ${progress.done}/${progress.total}${item}`;
 }
 
 function workspaceBuildButtonLabel(progress: WorkspaceBuildProgress) {
   if (progress.stage === 'planning') return '分析依赖';
-  if (progress.stage === 'activating') return `启用 ${progress.done}/${progress.total}`;
+  if (progress.stage === 'confirming') return `确认候选 ${progress.done}/${progress.total}`;
   if (progress.stage === 'refreshing') return '刷新状态';
   return `构建 ${progress.done}/${progress.total}`;
 }
@@ -171,7 +171,7 @@ type DevelopmentPageProps = {
   onSetDistributionTargets: (kind: ExtensionProjectKind, extensionId: string, targets: DistributionTarget[] | null) => Promise<void>;
   /** 按生效目标发布（先 GitHub 后工作台）。 */
   onAudienceUpdated: () => Promise<void>;
-  onPublishDistribution: (kind: ExtensionProjectKind, extensionId: string, version: string, scope?: WorkbenchSubmissionScope) => Promise<void>;
+  onPublishDistribution: (kind: ExtensionProjectKind, extensionId: string, version: string, expected: PublicationExpectation, scope?: WorkbenchSubmissionScope) => Promise<void>;
   onLoadCollaboration: (productKey: string) => Promise<ExtensionCollaboration>;
   onSearchCollaborators: (productKey: string, query: string) => Promise<ExtensionCollaboratorOption[]>;
   onInviteCollaborator: (productKey: string, userId: string) => Promise<unknown>;
@@ -181,7 +181,7 @@ type DevelopmentPageProps = {
 
 const organizationDirectory = createOrganizationDirectoryAdapter(params => agentApi.workbenchSubmissionRequest<OrganizationPage & { protocol: string; namespace: string }>('directory', params), 'connected-organization');
 
-type AudienceRequest = { kind: ExtensionProjectKind; id: string; version: string; name: string; action: 'submit' | 'publish' | 'update' | 'change'; github?: boolean; submissionId?: string };
+type AudienceRequest = { kind: ExtensionProjectKind; id: string; version: string; name: string; action: 'submit' | 'publish' | 'update' | 'change'; github?: boolean; submissionId?: string; expected?: PublicationExpectation };
 
 export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
   const [audienceRequest, setAudienceRequest] = useState<AudienceRequest>();
@@ -356,21 +356,13 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     catch (reason) { setActionError(failureText(reason, '添加工作区失败')); }
   };
   /// 工作区批量构建：增量只补未构建，全量覆盖整个工作区。
-  /// 后端先把目标扩展连同插件/技能依赖解析成拓扑计划，再按计划自动构建并激活。
+  /// 后端先把目标扩展连同依赖解析成拓扑计划，再按序生成并冻结候选，不执行安装或激活。
   const buildWorkspace = async (scope: 'incremental' | 'full' = 'incremental', retryIds?: string[]) => {
     if (!activeItem || workspaceBuild) return;
     const pool = retryIds?.length
       ? buildableProjects.filter(project => retryIds.includes(project.local!.id))
       : (scope === 'incremental' ? unbuiltProjects : buildableProjects);
     if (!pool.length) return;
-    if (scope === 'full' && pool.length > 1) {
-      const accepted = await confirm({
-        title: `全量构建 ${pool.length} 个扩展？`,
-        description: '将重新构建并启用全部扩展，耗时较长。',
-        confirmText: '全量构建',
-      });
-      if (!accepted) return;
-    }
     const label = scope === 'incremental' ? '增量构建' : '全量构建';
     setActionError('');
     setActionWarning('');
@@ -587,10 +579,10 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
             {selected ? <ProjectDetail key={selected.key} project={selected} activation={activationForProject(selected, props.extensionActivations)} dashboardEnabled={props.dashboardEnabled} accountAuthorized={props.accountAuthorized} availablePlugins={props.availablePlugins} busyAction={props.busyAction} onOpenProject={props.onOpenProject} onAssociateProject={props.onAssociateProject} onBuild={props.onBuild} onDevelopWithAi={props.onDevelopWithAi} onSubmit={async (kind, id, version) => {
               if (kind === 'expert' || kind === 'instruction') return props.onSubmit(kind, id, version);
               setAudienceRequest({ kind, id, version, name: selected.name, action: 'submit' });
-            }} onEditAudience={(submissionId, version) => setAudienceRequest({ kind: selected.kind, id: selected.extensionId, version, name: selected.name, action: selected.submissions.some(item => item.value.id === submissionId && item.value.release_status === 'published') ? 'change' : 'update', submissionId })} onPublishInstruction={props.onPublishInstruction} onOpenFolder={props.onOpenFolder} onRequestRemove={setRemoveProject} onUpdateSource={props.onUpdateSource} onSetDistributionTargets={props.onSetDistributionTargets} onPublishDistribution={async (kind, id, version) => {
+            }} onEditAudience={(submissionId, version) => setAudienceRequest({ kind: selected.kind, id: selected.extensionId, version, name: selected.name, action: selected.submissions.some(item => item.value.id === submissionId && item.value.release_status === 'published') ? 'change' : 'update', submissionId })} onPublishInstruction={props.onPublishInstruction} onOpenFolder={props.onOpenFolder} onRequestRemove={setRemoveProject} onUpdateSource={props.onUpdateSource} onSetDistributionTargets={props.onSetDistributionTargets} onPublishDistribution={async (kind, id, version, expected) => {
               const targets = selected.local?.distribution_targets || [];
-              if (!targets.includes('workbench') || kind === 'expert' || kind === 'instruction') return props.onPublishDistribution(kind, id, version);
-              setAudienceRequest({ kind, id, version, name: selected.name, action: 'publish', github: targets.includes('github') });
+              if (!targets.includes('workbench') || kind === 'expert' || kind === 'instruction') return props.onPublishDistribution(kind, id, version, expected);
+              setAudienceRequest({ kind, id, version, name: selected.name, action: 'publish', github: targets.includes('github'), expected });
             }} onLoadCollaboration={props.onLoadCollaboration} onSearchCollaborators={props.onSearchCollaborators} onInviteCollaborator={props.onInviteCollaborator} onRemoveCollaborator={props.onRemoveCollaborator} /> : <EmptyState icon={Hammer} title="选择一个扩展" text={props.dashboardEnabled ? '查看本地项目、构建和发布进度。' : '查看本地项目、构建和版本。'} />}
           </main>
         </section>}
@@ -599,7 +591,7 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     </div>
     {audienceRequest ? <WorkbenchAudienceDialog name={audienceRequest.name} version={audienceRequest.version} github={audienceRequest.github} update={audienceRequest.action === 'update' || audienceRequest.action === 'change'} published={audienceRequest.action === 'change'} directory={organizationDirectory} load={loadSubmissionContext} onClose={() => setAudienceRequest(undefined)} onConfirm={async (scope, revision) => {
       const { kind, id, version, action, submissionId } = audienceRequest;
-      if (action === 'publish') return props.onPublishDistribution(kind, id, version, scope);
+      if (action === 'publish') { if (!audienceRequest.expected) throw new Error('发布预览已失效，请重新打开'); return props.onPublishDistribution(kind, id, version, audienceRequest.expected, scope); }
       if (action === 'submit') return props.onSubmit(kind, id, version, scope);
       await agentApi.workbenchSubmissionRequest(action === 'change' ? 'change' : 'update', [], { audience: scope.audience, revision, department_id: scope.review_department_id }, action === 'change' ? id : submissionId);
       await props.onAudienceUpdated();
@@ -703,6 +695,31 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
   const version = draft ? draftVersion(draft) : project.local?.version || active?.value.version || '--';
   const busy = Boolean(busyAction);
   const dependencies = draftDependencies(draft, availablePlugins);
+  const [activating, setActivating] = useState(false);
+  const [activationMessage, setActivationMessage] = useState('');
+  const [activatedSha, setActivatedSha] = useState('');
+  const candidateWorkspace = draft?.kind === 'workflow' ? draft.value.workspace_root || draft.value.source_root
+    : draft?.kind === 'plugin' || draft?.kind === 'skill' ? draft.value.workspace_path : undefined;
+  const canActivate = Boolean(candidateWorkspace && draftIsActivated(draft) && draft
+    && activatedSha !== draft.value.candidate_sha256
+    && (!activation || !activationMatchesDraft(activation, draft)));
+  const activateCandidate = async () => {
+    if (!draft || !candidateWorkspace || activating) return;
+    setActivating(true);
+    setActivationMessage('');
+    try {
+      await agentApi.activateExtensionCandidate(draft.kind, {
+        id: project.extensionId, version: draftVersion(draft), workspace_root: candidateWorkspace,
+        candidate_sha256: draft.value.candidate_sha256,
+      });
+      setActivatedSha(draft.value.candidate_sha256);
+      setActivationMessage('本机开发版已激活');
+    } catch (error) {
+      setActivationMessage(failureText(error, '本机开发版激活失败'));
+    } finally {
+      setActivating(false);
+    }
+  };
   const buildProject = async () => {
     if (!project.local) return;
     setBuildStage('building');
@@ -735,6 +752,8 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
         {/* 源码目录拿不到时，本机残留的构建记录与当前代码已经对不上，展示它只会
             让人以为这个项目还有一份可用的测试制品；等内容源恢复后再显示。 */}
         {project.local?.workspace_available ? <section className="development-section"><h4>最近构建</h4>{draft ? <BuildSummary project={project} activation={activation} dashboardEnabled={dashboardEnabled} draft={draft} active={active} busy={busy} onSubmit={onSubmit} onPublishInstruction={onPublishInstruction} /> : <div className="development-empty-line"><span>尚未构建</span></div>}</section> : null}
+        {canActivate ? <button type="button" className="btn" disabled={busy || activating} onClick={() => void activateCandidate()}>{activating ? '正在激活…' : '激活本机开发版'}</button> : null}
+        {activationMessage ? <p role="status">{activationMessage}</p> : null}
         <section className="development-section"><h4>依赖</h4>{dependencies.length ? <div className="development-dependency-list">{dependencies.map(item => <div key={item.id}><strong>{item.name}</strong><small>{item.required ? '必需' : '可选'}{item.version ? ` · ${item.version}` : ''}</small></div>)}</div> : <p className="muted">无依赖</p>}</section>
       </> : null}
       {tab === 'release' ? <ReleasePanel project={project} dashboardEnabled={dashboardEnabled} draft={draft} active={active} busy={busy} onSubmit={onSubmit} onEditAudience={onEditAudience} onPublish={onPublishDistribution} /> : null}
@@ -747,16 +766,14 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
 function BuildProgress({ kind, stage }: { kind: ExtensionProjectKind; stage: ExtensionBuildStage }) {
   const stages: Array<{ id: ExtensionBuildStage; label: string }> = [
     { id: 'building', label: '构建' },
-    { id: 'activating', label: '启用' },
+    { id: 'confirming', label: '测试候选' },
     { id: 'refreshing', label: '刷新' },
   ];
   const current = stages.findIndex(item => item.id === stage);
   const message = stage === 'building'
     ? '正在检查项目并生成版本'
-    : stage === 'activating'
-      ? kind === 'instruction'
-        ? '正在写入本机规则库'
-        : (kind === 'plugin' ? '正在启用插件' : kind === 'workflow' ? '正在检查工作流' : '正在同步技能')
+    : stage === 'confirming'
+      ? '正在测试并冻结不可变候选'
       : '正在更新可用状态';
   return <div className="development-build-progress" role="status" aria-live="polite">
     <div className="development-build-progress-copy"><BusyIndicator size={16} /><div><strong>{message}</strong><small>请不要关闭应用</small></div></div>
@@ -964,7 +981,7 @@ function DistributionReleasePanel({ project, draft, busy, onPublish }: { project
   const bothTargets = targets.includes('workbench');
   // 发布计划判定"能不能发"：后端认为有阻断时按钮就不可点，避免用户点了才知道被拒。
   const plan = preview?.plan;
-  const canPublish = Boolean(draft) && Boolean(version) && !busy && (plan?.ready ?? true);
+  const canPublish = Boolean(draft) && Boolean(version) && !busy && Boolean(preview?.preview_revision) && plan?.ready === true;
   return <section className="development-section">
     <h4>发布到 GitHub</h4>
     <dl className="development-settings-list">
@@ -991,7 +1008,7 @@ function DistributionReleasePanel({ project, draft, busy, onPublish }: { project
     {loading && !preview ? <small className="development-target-note">正在读取发布计划…</small> : null}
     {readError ? <small className="development-target-note danger">{readError}</small> : null}
     <div className="development-settings-actions">
-      <button className="btn btn-primary" disabled={!canPublish} onClick={() => void onPublish(project.kind, project.extensionId, version)}>
+      <button className="btn btn-primary" disabled={!canPublish} onClick={() => { if (preview) void onPublish(project.kind, project.extensionId, version, { candidate_sha256: preview.candidate_sha256, preview_revision: preview.preview_revision }); }}>
         {githubEntry?.status === 'catalog_pending' || (githubEntry?.release_status === 'release_present' && githubEntry.catalog_status === 'catalog_pending') ? '补齐公开 Catalog' : githubEntry?.status === 'published' ? '重新发布' : githubEntry?.status === 'failed' ? '重试发布' : bothTargets ? '发布到 GitHub 与工作台' : '发布到 GitHub'}
       </button>
     </div>

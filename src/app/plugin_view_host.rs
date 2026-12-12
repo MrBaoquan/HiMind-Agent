@@ -170,6 +170,18 @@ pub(crate) fn trusted_shell(view: &Webview) -> bool {
             .url()
             .is_ok_and(|url| trusted_main_identity("main", &url))
 }
+
+/// The approval popup may inspect and decide requests, but cannot change policy.
+pub(crate) fn trusted_approval_view(view: &Webview) -> bool {
+    trusted_shell(view)
+        || view.url().is_ok_and(|url| trusted_approval_identity(view.label(), &url))
+}
+
+fn trusted_approval_identity(label: &str, url: &url::Url) -> bool {
+    label == "approval-popup"
+        && url.path() == "/approval-popup.html"
+        && trusted_main_identity("main", url)
+}
 fn trusted_main_identity(label: &str, url: &url::Url) -> bool {
     label == "main" && {
         (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
@@ -920,6 +932,16 @@ mod tests {
             "main",
             &url::Url::parse("https://example.com/").unwrap()
         ));
+    }
+
+    #[test]
+    fn approval_popup_requires_the_host_document_and_label() {
+        let popup = url::Url::parse("http://tauri.localhost/approval-popup.html").unwrap();
+        assert!(trusted_approval_identity("approval-popup", &popup));
+        assert!(!trusted_approval_identity("plugin-view-com.test-main", &popup));
+        for url in ["http://plugin-ui.localhost/approval-popup.html", "https://evil.test/approval-popup.html", "http://tauri.localhost/index.html"] {
+            assert!(!trusted_approval_identity("approval-popup", &url::Url::parse(url).unwrap()));
+        }
     }
     #[test]
     fn plugin_view_presentation_is_optional_and_finite() {
