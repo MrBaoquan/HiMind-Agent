@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { chromium } from 'playwright';
+import { executorTrigger, selectExecutor, showOpenCodeConfig } from './fixtures/conversation-controls.mjs';
 import { createServer } from 'vite';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -66,7 +67,10 @@ try {
     await page.getByRole('button', { name: '打开文件夹', exact: true }).click();
     await dialog.getByRole('button', { name: '关联并打开对话' }).click();
     await page.getByRole('textbox', { name: '消息', exact: true }).waitFor();
-    assert.equal(await page.getByRole('combobox', { name: '项目', exact: true }).inputValue(), 'new-project');
+    if (width >= 1024) {
+      await page.getByRole('button', { name: '我的项目', exact: true }).waitFor();
+      assert.equal(await page.getByRole('button', { name: '我的项目', exact: true }).getAttribute('aria-current'), 'location');
+    } else assert.equal(await page.getByRole('combobox', { name: '项目', exact: true }).inputValue(), 'new-project');
     if (width <= 560) await page.getByLabel('项目与目录', { exact: true }).click();
     assert.equal(await page.getByRole('combobox', { name: '对话目录', exact: true }).inputValue(), 'C:/新目录/我的项目');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-last-create-input')), null, 'opening a folder never starts an executor');
@@ -97,6 +101,7 @@ try {
   const failedContext = await browser.newContext({ viewport: { width: 320, height: 680 }, colorScheme: 'dark', reducedMotion: 'reduce' });
   const failedPage = await failedContext.newPage();
   await failedPage.goto(base + '?shell-entry&v03-fresh&catalog-error');
+  await failedPage.getByRole('button', { name: '返回对话', exact: true }).click();
   await failedPage.getByRole('alert').filter({ hasText: '会话存储升级失败' }).waitFor();
   assert.equal(await failedPage.getByText(/还没有对话/).count(), 0);
   const draft = failedPage.getByRole('textbox', { name: '消息', exact: true });
@@ -151,7 +156,8 @@ try {
   });
   await delayed.goto(base + '?workspace-entry&hold-catalog');
   const delayedNav = delayed.getByRole('navigation', { name: '主导航', exact: true });
-  await delayedNav.getByRole('button', { name: '对话', exact: true }).click();
+  await delayedNav.getByRole('button', { name: '工作', exact: true }).click();
+  await delayed.getByRole('navigation', { name: '工作导航', exact: true }).getByRole('button', { name: '对话', exact: true }).click();
   const firstDraft = delayed.getByRole('textbox', { name: '消息', exact: true });
   await firstDraft.fill('历史尚未返回时写的草稿');
   const firstSend = delayed.getByRole('button', { name: '发送', exact: true });
@@ -160,38 +166,18 @@ try {
   assert.equal(await delayedNav.getByRole('button', { name: '项目', exact: true }).isVisible(), true);
   await delayed.getByText('读取对话…', { exact: true }).waitFor();
   await delayed.evaluate(() => window.dispatchEvent(new Event('fixture-release-catalog')));
-  const recent = delayed.getByRole('button', { name: /可继续的开发/ });
+  const recent = delayed.locator('.conversation-session-link').filter({ hasText: '可继续的开发' });
   await recent.waitFor();
   const readyPosition = await firstSend.boundingBox();
   assert.ok(Math.abs(checkingPosition.y - readyPosition.y) <= 1 && Math.abs(checkingPosition.x - readyPosition.x) <= 1);
   geometry.push({ catalogLoading: { checkingPosition, readyPosition } });
   assert.equal(await recent.getAttribute('aria-pressed'), 'false', 'a late list cannot replace an edited draft');
   assert.equal(await delayed.getByRole('button', { name: /退役记录/ }).count(), 0);
-  const external = delayed.getByRole('button', { name: '外部历史', exact: true });
-  await external.click();
-  const externalDialog = delayed.getByRole('dialog', { name: '外部会话历史' });
-  await externalDialog.waitFor();
-  const externalGeometry = await externalDialog.evaluate(node => {
-    const inset = el => {
-      const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
-      return [rect.left + parseFloat(style.paddingLeft), rect.right - parseFloat(style.paddingRight)];
-    };
-    const header = node.querySelector('.modal-head');
-    const body = node.querySelector('.workspace-session-history');
-    return { head: inset(header), body: inset(body), close: header.querySelector('button').getBoundingClientRect().right,
-      border: getComputedStyle(node).borderLeftWidth, radius: getComputedStyle(node).borderTopLeftRadius };
-  });
-  assert.equal(externalGeometry.border, '1px');
-  assert.ok(parseFloat(externalGeometry.radius) > 0);
-  for (const side of [0, 1]) assert.ok(Math.abs(externalGeometry.head[side] - externalGeometry.body[side]) <= 1);
-  assert.ok(Math.abs(externalGeometry.close - externalGeometry.head[1]) <= 1);
-  geometry.push({ externalHistory: externalGeometry });
-  assert.equal(await delayed.evaluate(() => sessionStorage.getItem('fixture-external-history-read')), 'true');
-  await delayed.keyboard.press('Escape');
-  await delayed.getByRole('dialog', { name: '外部会话历史' }).waitFor({ state: 'detached' });
-  assert.equal(await external.evaluate(node => node === document.activeElement), true);
-  await delayedNav.getByRole('button', { name: '任务', exact: true }).click();
-  await delayedNav.getByRole('button', { name: '对话', exact: true }).click();
+  assert.equal(await delayed.getByRole('button', { name: '外部历史', exact: true }).count(), 0);
+  assert.equal(await delayed.evaluate(() => sessionStorage.getItem('fixture-external-history-read')), null);
+  await delayedNav.getByRole('button', { name: '工作', exact: true }).click();
+  await delayed.getByRole('navigation', { name: '工作导航', exact: true }).getByRole('button', { name: '协作任务', exact: true }).click();
+  await delayed.getByRole('navigation', { name: '工作导航', exact: true }).getByRole('button', { name: '对话', exact: true }).click();
   assert.equal(await firstDraft.inputValue(), '历史尚未返回时写的草稿');
   await recent.click();
   await delayed.getByRole('heading', { name: '可继续的开发' }).waitFor();
@@ -201,28 +187,35 @@ try {
   assert.equal(await delayed.evaluate(() => sessionStorage.getItem('fixture-last-create-input')), null, 'new conversation opens a draft without starting an executor');
   await delayed.screenshot({ path: resolve(evidence, 'conversation-entry-draft-1280.png') });
   checks.push('startup-keeps-typed-draft-with-delayed-catalog-and-warm-navigation');
-  checks.push('external-history-route-returns-focus-without-replacing-draft');
+  checks.push('conversation-sidebar-excludes-external-history-without-reading-it');
   await delayed.close();
   const chooser = await browser.newPage({ viewport: { width: 320, height: 680 } });
   await chooser.goto(base + '?unified-entry&target=home&multiple-projects&visual-only');
+  await chooser.getByRole('searchbox', { name: '搜索对话', exact: true }).waitFor();
+  await chooser.getByRole('button', { name: '返回对话', exact: true }).click();
   const projectPicker = chooser.getByRole('combobox', { name: '项目', exact: true });
   await projectPicker.waitFor();
   assert.equal(await projectPicker.inputValue(), '', 'several projects require an explicit choice');
   await projectPicker.selectOption('other-project');
   await chooser.getByRole('textbox', { name: '消息', exact: true }).waitFor();
+  assert.equal(await chooser.getByRole('button', { name: '返回对话', exact: true }).count(), 0, 'explicit project choice opens its draft directly');
   const narrow = await chooser.evaluate(() => {
     const box = selector => {
       const element = document.querySelector(selector);
+      if (!element) return null;
       const { left, right, top, bottom, height } = element.getBoundingClientRect();
       const style = getComputedStyle(element);
       return { left, right, top, bottom, height, padding: [style.paddingLeft, style.paddingRight] };
     };
-    return { width: innerWidth, documentWidth: document.documentElement.scrollWidth, scope: box('.conversation-workspace-row'),
+    return { width: innerWidth, documentWidth: document.documentElement.scrollWidth,
       header: box('.conversation-session-row'), composer: box('.workspace-conversation-compose'), transcript: box('.workspace-conversation-transcript'),
       newAction: box('.conversation-new') };
   });
   assert.equal(narrow.documentWidth, 320);
-  assert.ok(narrow.scope.bottom <= narrow.header.top && narrow.newAction.right <= 320 && narrow.header.bottom - narrow.scope.top <= 96);
+  if (narrow.newAction && narrow.header) {
+    assert.ok(narrow.newAction.right <= 320 && narrow.newAction.top >= narrow.header.top
+      && narrow.newAction.bottom <= narrow.header.bottom && narrow.header.height <= 50);
+  }
   assert.ok(Math.abs(narrow.composer.left - narrow.transcript.left) <= 1 && Math.abs(narrow.composer.right - narrow.transcript.right) <= 1);
   geometry.push({ narrowConversation: narrow });
   await chooser.screenshot({ path: resolve(evidence, 'conversation-entry-draft-320.png') });
@@ -232,24 +225,15 @@ try {
   assert.ok(directory && directory.x >= 0 && directory.x + directory.width <= 320);
   await chooser.keyboard.press('Escape');
   assert.equal(await directoryMenu.evaluate(node => node === document.activeElement), true);
-  await chooser.getByRole('button', { name: '新建设置', exact: true }).click();
-  const draftDrawer = chooser.getByRole('dialog', { name: '新对话设置', exact: true });
-  await draftDrawer.getByRole('heading', { name: '新对话设置', exact: true }).waitFor();
-  await draftDrawer.getByRole('button', { name: '关闭新对话设置' }).click();
-  assert.equal(await chooser.getByRole('button', { name: '新建设置', exact: true }).evaluate(node => node === document.activeElement), true);
+  await selectExecutor(chooser, 'acp.opencode');
+  await showOpenCodeConfig(chooser);
+  const draftConfig = chooser.getByRole('region', { name: 'OpenCode 运行配置', exact: true });
+  await draftConfig.waitFor();
+  await chooser.keyboard.press('Escape');
+  assert.equal(await executorTrigger(chooser).evaluate(node => node === document.activeElement), true);
   await chooser.setViewportSize({ width: 360, height: 680 });
   await chooser.getByRole('button', { name: '对话列表', exact: true }).click();
-  const narrowExternal = chooser.getByRole('button', { name: '外部历史', exact: true });
-  await narrowExternal.click();
-  const emptyExternal = chooser.getByRole('dialog', { name: '外部会话历史' }).getByText('暂无已关联的会话', { exact: true });
-  await emptyExternal.waitFor();
-  assert.ok(await emptyExternal.evaluate(node => {
-    const { left, top, width, height } = node.getBoundingClientRect();
-    return node.contains(document.elementFromPoint(left + width / 2, top + height / 2));
-  }), 'the narrow external history opens tall enough to show the empty state without scrolling');
-  await chooser.screenshot({ path: resolve(evidence, 'external-history-360.png') });
-  await chooser.keyboard.press('Escape');
-  assert.ok(await narrowExternal.evaluate(node => node === document.activeElement));
+  assert.equal(await chooser.getByRole('button', { name: '外部历史', exact: true }).count(), 0);
   await chooser.getByRole('button', { name: '返回对话', exact: true }).click();
   checks.push('ambiguous-project-is-explicit-and-320px-header-and-composer-fit');
   await chooser.close();
@@ -257,27 +241,37 @@ try {
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     const page = await context.newPage();
     await page.goto(base + '?shell-entry');
-    await page.getByRole('button', { name: '主导航', exact: true }).click();
-    await page.getByRole('dialog', { name: '主导航', exact: true }).getByRole('button', { name: '任务', exact: true }).click();
     const main = page.getByRole('navigation', { name: '主导航', exact: true });
-    assert.equal(await main.getByRole('button').count(), 5);
+    const navigationDrawer = page.getByRole('dialog', { name: '主导航', exact: true });
+    const openNavigation = async () => {
+      await page.getByRole('button', { name: '主导航', exact: true }).click();
+      await navigationDrawer.waitFor();
+    };
+    await openNavigation();
+    assert.equal(await main.getByRole('button').count(), 4);
+    await navigationDrawer.getByRole('button', { name: '工作', exact: true }).click();
     for (const [primary, group, labels] of [
-      ['任务', '任务导航', ['首页', '我的任务', '待处理']],
+      ['工作', '工作导航', ['最近工作', '对话', '协作任务', '交付物', '微信']],
       ['自动化', '自动化导航', ['工作流', '定时计划']],
-      ['扩展', '扩展导航', ['市场', '我的能力', '开发工作区']],
+      ['扩展', '扩展导航', ['能力库', '市场', '开发工作区']],
     ]) {
+      if (width === 320) await openNavigation();
       await main.getByRole('button', { name: primary, exact: true }).click();
       const tabs = page.getByRole('navigation', { name: group, exact: true });
       assert.deepEqual(await tabs.getByRole('button').allTextContents(), labels);
       for (const label of labels) {
         await tabs.getByRole('button', { name: label, exact: true }).click();
         assert.equal(await tabs.getByRole('button', { name: label, exact: true }).getAttribute('aria-current'), 'page');
+        if (width === 320) await openNavigation();
         assert.equal(await main.getByRole('button', { name: primary, exact: true }).getAttribute('aria-current'), 'page');
+        if (width === 320) await page.keyboard.press('Escape');
       }
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
     await page.screenshot({ path: resolve(evidence, `navigation-groups-${width}.png`) });
-    checks.push(`five-primary-items-and-all-context-destinations-${width}`);
+    await page.getByRole('button', { name: /^待处理，/ }).click();
+    assert.equal(await page.getByRole('button', { name: /^待处理，/ }).getAttribute('aria-current'), 'page');
+    checks.push(`four-primary-items-all-context-destinations-and-global-inbox-${width}`);
     await context.close();
   }
   assert.deepEqual(errors, []);

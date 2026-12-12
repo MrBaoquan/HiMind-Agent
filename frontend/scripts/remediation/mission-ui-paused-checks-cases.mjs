@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 // Invoked only by the original real-component browser entry. Native DTO fixtures
 // do not duplicate projection/evidence code and never represent real reviewers.
 export async function pausedChecksRegression(h) {
-  const {page,url,snapshot,task,event,plan,stamp,workspace,nativeWorkspaceRoots,setCurrent,getCurrent,requests,save,capture,checked,until}=h;
+  const {page,url,snapshot,task,event,plan,stamp,workspace,nativeWorkspaceRoots,setCurrent,getCurrent,requests,save,capture,checked,until,openDetailTab}=h;
   const observations=[];
   const candidate = digit => ({schema_version:'mission_candidate.v1',identity_kind:'scoped_files_sha256',workspace_root:workspace,candidate_id:digit.repeat(64),tree_digest:digit.repeat(64),status_digest:'e'.repeat(64),commit_sha:'not-applicable'});
   function prepared() {
@@ -33,6 +33,7 @@ export async function pausedChecksRegression(h) {
   }
   const row=()=>page.locator('[data-task-id="mission:clock-fixture"]');
   const action=()=>page.locator('.mission-current-action');
+  const liveCard=()=>page.locator('.mission-work-card[data-task-id="paused-checks"][data-runtime-live="true"] .mission-live-dot');
   async function openDetail() {
     await row().getByRole('button',{name:getCurrent().mission.title,exact:true}).click();
     await page.locator('.mission-detail[data-mission-id]').waitFor();
@@ -40,22 +41,23 @@ export async function pausedChecksRegression(h) {
   async function record(name,locator) {const text=await locator.innerText(); observations.push({name,text});await capture(name);return text;}
   const s=prepared();await enter(s,'inflight-active');
   await until(async()=>/核验进行中/.test(await row().innerText()),'Active live verification missing from list');
-  assert.match(await record('inflight-active-list',row()),/另一位专家核验中/);
+  assert.match(await record('inflight-active-list',row()),/核验进行中/);
   // Same live verification crosses active -> waiting, without a component reload.
   s.mission.status='waiting';s.mission.effective_wait={...s.mission.effective_wait,reason:'manual_pause',actor:'user',can_resume:true};
   s.events.push(event('pause-dispatch',18,'mission_pause','',{},'用户暂停后续派发，当前步骤可收尾'));s.cursor=18;s.mission.effective_wait.cursor=18;
   await poll();
-  await until(async()=>/后续派发已暂停/.test(await row().innerText()),'Waiting list lost live verification');
+  await until(async()=>/核验进行中/.test(await row().innerText()) && await row().getAttribute('data-wait-actor') === 'system','Waiting list lost live verification');
   const list=await record('inflight-waiting-list',row());
-  assert.match(list,/核验进行中/);assert.match(list,/当前步骤可收尾/);assert.match(list,/另一位专家核验中/);
+  assert.match(list,/核验进行中/);
   assert.doesNotMatch(list,/待手动续跑|核验未继续/);assert.equal(await row().getAttribute('data-todo-id'),null);
   assert.equal(await row().getAttribute('data-wait-actor'),'system');
   await page.getByRole('button',{name:'待处理入口',exact:true}).click();
   assert.equal(await page.locator('.inbox-item[data-todo-id]').count(),0);await record('inflight-waiting-inbox',page.locator('body'));
   await page.getByRole('button',{name:'任务入口',exact:true}).click();await openDetail();
-  await until(async()=>await action().locator('.busy-indicator').count()===1,'Waiting detail has no live indicator');
+  await until(async()=>await liveCard().count()===1,'Waiting work card has no confirmed live verification indicator');
   const detail=await record('inflight-waiting-detail',action());
-  assert.match(detail,/当前步骤可收尾/);assert.match(detail,/后续派发已暂停/);assert.match(detail,/另一位专家核验中/);
+  assert.match(detail,/当前步骤可收尾/);assert.match(detail,/后续派发已暂停/);assert.match(detail,/独立核验仍在运行/);
+  assert.match(await page.locator('.mission-detail-responsibility').innerText(),/另一位专家核验中/);
   assert.doesNotMatch(detail,/待手动续跑|核验未继续/);
   await page.getByRole('button',{name:'查看验收详情',exact:true}).click();
   const taskRow=page.locator('[data-mission-task-id="paused-checks"]');
@@ -68,7 +70,7 @@ export async function pausedChecksRegression(h) {
   // Ended or failed activity cannot retain a fabricated running indicator.
   for(const status of ['succeeded','failed']) {
     s.activities[0].status=status;await poll();
-    await until(async()=>await action().locator('.busy-indicator').count()===0,'Ended verification still busy');
+    await until(async()=>await liveCard().count()===0,'Ended verification still shows a live work card');
     assert.equal(await page.getByRole('button',{name:'续跑待核验',exact:true}).count(),1);
     assert.doesNotMatch(await record('inflight-ended-'+status,action()),/关联的独立核验仍在运行/);
   }
@@ -96,7 +98,7 @@ export async function pausedChecksRegression(h) {
       if(s.activities?.length && s.mission.tasks[0].verification_run_id) await until(async()=>/核验进行中/.test(await row().innerText()),'Native fixture live verification missing from catalog');
       await openDetail();
     } else {setCurrent(s);save(name+'-input.json',s);await page.goto(url);await page.locator('.mission-detail[data-mission-id]').waitFor();}
-    await page.getByRole('tab',{name:'执行计划',exact:true}).click();
+    await openDetailTab('执行计划');
     const attempt=page.locator('[data-mission-task-id="paused-checks"] .mission-attempt-evidence').first();
     for(const entry of await attempt.locator('.mission-task-evidence-entry').all()) await entry.locator('summary').click();
     return attempt;
@@ -160,6 +162,8 @@ export async function pausedChecksRegression(h) {
   // Literal transport spellings of one native root, never a test comparator or
   // an extracted projection. The original entry mounts production components.
   const roots=nativeWorkspaceRoots;
+  const changedDirectoryCase = roots.extended.slice(0, 7) + roots.extended.slice(7).replace(/[A-Za-z]/, letter => letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase());
+  assert.notEqual(changedDirectoryCase, roots.extended, 'negative fixture must actually change a directory component');
   assert.match(roots.slash,/^[A-Za-z]:\//,'Native Windows regression requires a drive-absolute fixture');
   for(const [missionForm,candidateForm] of [
     ['slash','backslash'],['backslash','slash'],['slash','extended'],
@@ -214,7 +218,7 @@ export async function pausedChecksRegression(h) {
     ['foreign-drive',roots.slash,'Z:'+roots.slash.slice(2)],
     ['foreign-root',roots.slash,'C:/unrelated-workspace'],
     ['different-directory',roots.slash,roots.slash+'-other'],
-    ['windows-directory-case',roots.slash,roots.extended.replace('Administrator','administrator')],
+    ['windows-directory-case',roots.slash,changedDirectoryCase],
     ['posix-case','/Users/Operator/Project','/users/Operator/Project'],
     ['drive-relative',roots.slash,roots.slash.replace(':/',':')],
     ['dot-segment',roots.slash,roots.extended+'\\.'],

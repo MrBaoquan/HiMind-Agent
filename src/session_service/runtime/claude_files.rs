@@ -90,6 +90,18 @@ pub(crate) struct PinnedWorkspaceRead {
 }
 
 #[cfg(windows)]
+pub(crate) fn workspace_file_identity(
+    workspace: &Path,
+    selected: &Path,
+) -> Result<(String, String), &'static str> {
+    let unavailable = "SESSION_FILE_REFERENCE_STALE";
+    let root = workspace.canonicalize().map_err(|_| unavailable)?;
+    let entry = open_entry_with_limit(workspace, &root, selected, false, usize::MAX, unavailable)
+        .map_err(|_| unavailable)?;
+    Ok((entry.name, entry.identity))
+}
+
+#[cfg(windows)]
 impl PinnedWorkspaceRead {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -102,6 +114,25 @@ pub(crate) fn read_selected_pinned_bytes(
     selected: &Path,
     max_bytes: usize,
 ) -> Result<PinnedWorkspaceRead, &'static str> {
+    read_pinned_bytes(workspace, selected, max_bytes, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_workspace_preview(
+    workspace: &Path,
+    selected: &Path,
+    max_bytes: usize,
+) -> Result<PinnedWorkspaceRead, &'static str> {
+    read_pinned_bytes(workspace, selected, max_bytes, true)
+}
+
+#[cfg(windows)]
+fn read_pinned_bytes(
+    workspace: &Path,
+    selected: &Path,
+    max_bytes: usize,
+    allow_empty: bool,
+) -> Result<PinnedWorkspaceRead, &'static str> {
     let error = "PERSONAL_INDEX_SCOPED_READ_FAILED";
     let canonical = workspace.canonicalize().map_err(|_| error)?;
     let mut entry = open_entry_with_limit(workspace, &canonical, selected, false, max_bytes, error)
@@ -111,7 +142,7 @@ pub(crate) fn read_selected_pinned_bytes(
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| error)?;
-    if bytes.is_empty() || bytes.len() > max_bytes {
+    if (!allow_empty && bytes.is_empty()) || bytes.len() > max_bytes {
         return Err(error);
     }
     Ok(PinnedWorkspaceRead {
@@ -166,6 +197,8 @@ pub(super) fn read_selected_bytes(
 struct Entry {
     name: String,
     file: File,
+    #[cfg(windows)]
+    identity: String,
     read_hash: Option<String>,
     _directories: Vec<File>,
 }
@@ -422,6 +455,17 @@ fn open_entry_with_limit(
     Ok(Entry {
         name,
         file,
+        identity: format!(
+            "{:x}",
+            Sha256::digest(format!(
+                "{}:{}:{}:{}:{}",
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+                info.ftCreationTime.dwHighDateTime,
+                info.ftCreationTime.dwLowDateTime
+            ))
+        ),
         read_hash: None,
         _directories: directories,
     })

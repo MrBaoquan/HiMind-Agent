@@ -6,6 +6,7 @@ import { DashboardIdentityPanel } from '../components/DashboardIdentityPanel';
 import type { AgentStatus, AgentUpdateStatus, AiUsageRange, ApprovalItem, ControlPlaneProviderStatus, DashboardAuthorizationProgress, DashboardIdentityStatus, InferenceGatewayStatus, LocalUsageOverview, McpTargetDescriptor, ProjectionSyncStatus, RemoteExecutionSettings } from '../services/agentApi';
 
 type DashboardPageProps = {
+  embedded?: boolean;
   status: AgentStatus | null;
   projectionSyncStatus: ProjectionSyncStatus | null;
   approvals: ApprovalItem[];
@@ -41,6 +42,7 @@ type DashboardPageProps = {
 };
 
 export function DashboardPage({
+  embedded = false,
   status,
   projectionSyncStatus,
   approvals,
@@ -88,13 +90,12 @@ export function DashboardPage({
   const aiInstalledCount = mcpTargets.filter(target => target.id !== 'himind-ai' && target.detected).length;
   return (
     <div className="dashboard-page">
-      <PageHeader
-        title="首页"
-        description="从这里开始使用 AI 对话、自动化工作流和能力拓展。"
+      {!embedded ? <PageHeader
+        title="运行状态"
         actions={providerAvailable
           ? <button className="btn btn-primary" onClick={onOpenDashboard}><ArrowUpRight size={16} />打开工作台</button>
           : <button className="btn btn-primary" onClick={onOpenWorkbenchSettings}><ArrowUpRight size={16} />连接工作台</button>}
-      />
+      /> : null}
       {updateStatus && updateStatus.status !== 'idle' ? <AgentUpdateBanner status={updateStatus} busy={updateBusy} onCheck={onCheckUpdate} onDownload={onDownloadUpdate} onInstall={onInstallUpdate} /> : null}
       <ProjectionStatusPanel status={projectionSyncStatus} requeueBusy={projectionRequeueBusy} onRequeue={onRequeueProjectionDeadLetters} />
       {providerEnabled ? <DashboardIdentityPanel

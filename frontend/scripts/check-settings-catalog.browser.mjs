@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { writeFileSync } from 'node:fs';
+import { createServer } from 'vite';
+import react from '@vitejs/plugin-react';
+import { createRuntime } from './remediation/service-ui-runtime.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const runtime = createRuntime('settings-catalog', { shortTemporary: true });
+const require = createRequire(import.meta.url);
+const { chromium } = process.env.PLAYWRIGHT_MODULE ? await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href) : require('playwright');
+const server = await createServer({ root, cacheDir: runtime.cache, configFile: false, plugins: [react()], server: { host: '127.0.0.1', port: 0 } });
+await server.listen();
+const browser = await chromium.launch({ headless: true, channel: 'msedge' });
+const page = await browser.newPage({ viewport: { width: 980, height: 720 } });
+const errors = [], checks = [];
+const craftOnly = process.argv.includes('--craft-only');
+page.on('pageerror', error => errors.push(error.message));
+const find = page.getByRole('searchbox', { name: '搜索设置', exact: true });
+try {
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/desktop-ui.html?product-preview&page=settings`, { timeout: 120000 });
+  assert.equal(await page.locator('.settings-rail-group').count(), 4);
+  assert.equal(await page.locator('.settings-rail-nav button').count(), 12);
+  if (!craftOnly) {
+  for (const [query, id] of [
+    ['开机自启', 'auto-start'], ['构建后自动安装', 'development-install'], ['Unreal', 'unreal-editor'],
+    ['存储占用', 'data-storage'], ['数据目录', 'data-storage'], ['等待确认时间', 'approval-timeout'],
+    ['审批提醒', 'notification-mode'], ['备份', 'backup-export'], ['微信', 'personal-im'],
+    ['远程控制', 'remote-clients'], ['技能', 'skill-sync'], ['GitHub', 'github-account'],
+    ['模型', 'model-services'], ['白名单', 'approval-exception'], ['纸感', 'visual-style'],
+    ['密度', 'density'], ['Webhook', 'outbound-channels'], ['运行环境', 'runtime-environment'],
+  ]) {
+    await find.fill(query); await find.press('Enter');
+    await page.waitForFunction(setting => document.activeElement?.getAttribute('data-setting') === setting, id);
+    const target = page.locator(`[data-setting="${id}"]`);
+    assert.equal(await target.isVisible(), true, query);
+    assert.ok(await target.evaluate(node => { const b = node.getBoundingClientRect(); return b.top >= 0 && b.top < innerHeight; }), query);
+    if (id === 'runtime-environment') {
+      assert.equal(await page.getByText('C:/fixture/environments', { exact: true }).isVisible(), true);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      await page.screenshot({ path: resolve(runtime.directory, 'environment-integration.png') });
+      writeFileSync(resolve(runtime.directory, 'environment-geometry.json'), JSON.stringify(await target.evaluate(node => {
+        const box = node.getBoundingClientRect(); return { viewport: { width: innerWidth, height: innerHeight }, target: { x: box.x, y: box.y, width: box.width, height: box.height }, horizontalOverflow: document.documentElement.scrollWidth > innerWidth };
+      }), null, 2));
+    }
+    checks.push(`search:${query}`);
+  }
+  await find.fill('模型'); await find.press('Enter');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('data-setting') === 'model-services');
+  await page.getByRole('tab', { name: '能力路由', exact: true }).click();
+  await find.fill('模型'); await find.press('Enter');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('data-setting') === 'model-services');
+  assert.equal(await page.getByRole('tab', { name: 'AI 服务', exact: true }).getAttribute('aria-selected'), 'true');
+  checks.push('repeat-search-restores-controlled-ai-tab');
+  await find.fill(''); await find.press('Escape');
+  await page.getByRole('button', { name: '操作审批', exact: true }).click();
+  assert.equal(await page.locator('.notification-channels-card').count(), 0);
+  await page.getByRole('button', { name: '管理通知', exact: true }).click();
+  await page.getByRole('button', { name: '管理通道连接', exact: true }).click();
+  assert.equal(await page.getByRole('tab', { name: '外部通知连接', exact: true }).getAttribute('aria-selected'), 'true');
+  await page.getByRole('button', { name: '添加通道', exact: true }).click();
+  assert.equal(await page.getByRole('region', { name: '编辑通知通道', exact: true }).isVisible(), true);
+  assert.equal(await page.getByText('推送哪些事件', { exact: true }).count(), 0, 'connection editor does not duplicate subscription settings');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '通知订阅', exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: '添加通道', exact: true }).count(), 0);
+  checks.push('approval-notification-connections-responsibilities-and-return');
+  await page.setViewportSize({ width: 760, height: 520 });
+  await page.getByRole('button', { name: '运行诊断', exact: true }).click();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await find.fill('等待确认时间'); await find.press('Enter');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('data-setting') === 'approval-timeout');
+  await page.screenshot({ path: resolve(runtime.directory, 'minimum-field-location.png') });
+  checks.push('minimum-window-advanced-field-reachable');
+  }
+  await find.fill(''); await find.press('Escape');
+  await page.waitForFunction(() => document.querySelectorAll('.settings-rail-nav button').length === 12);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const button = page.getByRole('button', { name: '运行诊断', exact: true });
+  await button.focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await button.evaluate(node => node === document.activeElement), true);
+  assert.ok(await button.evaluate(node => parseFloat(getComputedStyle(node).outlineWidth) >= 2));
+  assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--motion-control').trim()), '0ms');
+  checks.push('keyboard-focus-and-reduced-motion');
+  assert.deepEqual(errors, []);
+  await page.setViewportSize({ width: 980, height: 720 });
+  await find.fill(''); await find.press('Escape');
+  await page.getByRole('button', { name: '外观', exact: true }).click();
+  await page.screenshot({ path: resolve(runtime.directory, 'twelve-categories.png') });
+  const coverage = craftOnly ? 'keyboard-and-reduced-motion' : 'full-settings-catalog';
+  writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage, checks, errors }, null, 2));
+  console.log(JSON.stringify({ passed: true, coverage, checks, evidence: runtime.directory }));
+} catch (error) {
+  await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
+  const focus = await page.evaluate(() => { const node = document.activeElement; return node ? { tag: node.tagName, text: node.textContent?.slice(0, 100), outline: getComputedStyle(node).outline, shadow: getComputedStyle(node).boxShadow } : null; }).catch(() => null);
+  writeFileSync(resolve(runtime.directory, 'failure.txt'), JSON.stringify({ error: String(error), checks, errors, focus }, null, 2));
+  throw error;
+} finally { await browser.close(); await server.close(); }

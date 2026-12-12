@@ -20,8 +20,16 @@ use crate::approval::manager::ApprovalManager;
 use crate::store::types::LocalWorkerStatus;
 use crate::Options;
 
+#[path = "git_workspaces.rs"]
+mod git_workspaces;
 #[path = "managed_sessions.rs"]
 mod managed_sessions;
+#[path = "work_catalog.rs"]
+mod work_catalog;
+#[cfg(windows)]
+pub(crate) mod workspace_browser_native;
+#[cfg(windows)]
+mod workspace_terminal;
 
 /// WebView2 页面加载阶段。静态配置窗口由 Tauri 在 setup 之前创建，创建失败时
 /// 旧版本只有一个永远存在的 `WebviewWindow` 句柄，既没有错误也没有页面事件。
@@ -158,6 +166,9 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
     }
 
     let builder = tauri::Builder::default()
+        .plugin(super::conversation_worker::plugin(
+            state.capability_gateway.clone(),
+        ))
         .plugin(super::personal_im::plugin(state.capability_gateway.clone()));
     // 单实例键 = identifier + profile（见 app::single_instance）：生产 profile 与
     // 历史键逐字一致，其它 profile 各占一个键，开发实例与已安装产品互不顶替。
@@ -237,6 +248,11 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             ("main", WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
                 let _ = window.hide();
+            }
+            #[cfg(windows)]
+            ("main", WindowEvent::Destroyed) => {
+                workspace_browser_native::close_all();
+                workspace_terminal::stop_all();
             }
             ("approval-popup", WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
@@ -382,6 +398,11 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::open_agent_directory,
             super::commands::show_main_window,
             super::commands::open_settings_window,
+            super::commands::get_appearance_preferences,
+            super::commands::patch_appearance_preferences,
+            work_catalog::get_work_actions_snapshot,
+            work_catalog::get_work_conversations_page,
+            work_catalog::get_work_result_links_snapshot,
             super::commands::window_start_dragging,
             super::commands::window_minimize,
             super::commands::window_toggle_maximize,
@@ -812,6 +833,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
         });
 
     let run_result = builder.run(tauri::generate_context!());
+    #[cfg(windows)]
+    workspace_terminal::stop_all();
     match &run_result {
         Ok(()) => crate::app::crash::record_event("info", "界面已退出"),
         Err(error) => {
@@ -844,7 +867,9 @@ fn create_main_window(
     };
     let window_builder =
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .initialization_script(crate::store::appearance::initialization_script())
             .title("HiMind Agent")
+            .disable_drag_drop_handler()
             .inner_size(1280.0, 820.0)
             .min_inner_size(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT)
             .visible(false)
@@ -1471,6 +1496,56 @@ pub(crate) fn open_settings_window(
     tab: Option<&str>,
     ai_tab: Option<&str>,
 ) -> Result<(), String> {
+    open_settings_window_at_field(app, panel, section, tab, ai_tab, None)
+}
+
+fn settings_field_id(value: Option<&str>) -> Result<Option<&str>, String> {
+    match value {
+        None | Some("") => Ok(None),
+        Some(value)
+            if value.len() <= 80
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                }) =>
+        {
+            Ok(Some(value))
+        }
+        _ => Err("SETTINGS_FIELD_INVALID".into()),
+    }
+}
+
+#[cfg(test)]
+mod settings_field_tests {
+    use super::settings_field_id;
+    #[test]
+    fn field_target_is_bounded_data_for_both_bootstrap_and_existing_window() {
+        assert_eq!(
+            settings_field_id(Some("visual-style")).unwrap(),
+            Some("visual-style")
+        );
+        assert_eq!(settings_field_id(None).unwrap(), None);
+        assert_eq!(settings_field_id(Some("")).unwrap(), None);
+        for invalid in [
+            "../secret",
+            "a\nfield",
+            "<script>",
+            "UpperCase",
+            &"a".repeat(81),
+        ] {
+            assert!(settings_field_id(Some(invalid)).is_err());
+        }
+    }
+}
+
+pub(crate) fn open_settings_window_at_field(
+    app: &tauri::AppHandle,
+    panel: Option<&str>,
+    section: Option<&str>,
+    tab: Option<&str>,
+    ai_tab: Option<&str>,
+    field: Option<&str>,
+) -> Result<(), String> {
+    let field = settings_field_id(field)?;
     let panel = match panel.unwrap_or("settings") {
         "settings" | "ai" | "logs" => panel.unwrap_or("settings"),
         _ => "settings",
@@ -1483,6 +1558,7 @@ pub(crate) fn open_settings_window(
             matches!(
                 *value,
                 "accounts"
+                    | "appearance"
                     | "ai"
                     | "services"
                     | "automation"
@@ -1490,6 +1566,10 @@ pub(crate) fn open_settings_window(
                     | "general"
                     | "tooling"
                     | "diagnostics"
+                    | "environment"
+                    | "notifications"
+                    | "channels"
+                    | "data"
                     | "remote"
                     | "remote-tools"
                     | "connectors"
@@ -1505,6 +1585,7 @@ pub(crate) fn open_settings_window(
             matches!(
                 *value,
                 "connectors"
+                    | "outbound"
                     | "remote-clients"
                     | "personal-im"
                     | "tools"
@@ -1512,14 +1593,15 @@ pub(crate) fn open_settings_window(
                     | "backup"
                     | "logs"
                     | "storage"
+                    | "status"
+                    | "environment"
             )
         })
         .unwrap_or("");
     let ai_tab = ai_tab
-        .filter(|value| matches!(*value, "mcp" | "services" | "routes" | "acp"))
+        .filter(|value| matches!(*value, "mcp" | "services" | "gateway" | "routes" | "acp"))
         .unwrap_or("mcp");
-    let payload =
-        serde_json::json!({ "panel": panel, "section": section, "tab": tab, "aiTab": ai_tab });
+    let payload = serde_json::json!({ "panel": panel, "section": section, "tab": tab, "aiTab": ai_tab, "field":field });
 
     if let Some(window) = app.get_webview_window("settings") {
         window
@@ -1537,6 +1619,7 @@ pub(crate) fn open_settings_window(
     // single signal.
     let bootstrap = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
     WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
+        .initialization_script(crate::store::appearance::initialization_script())
         .on_navigation(super::personal_im::is_settings_document)
         .initialization_script(format!("window.__HIMIND_SETTINGS_WINDOW__ = {bootstrap};"))
         .title("HiMind Agent 设置")

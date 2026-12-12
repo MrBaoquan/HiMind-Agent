@@ -40,6 +40,8 @@ export function useModalFocus(
       // A native confirmation dialog owns the top layer above this legacy modal.
       const nativeModal = document.activeElement?.closest('dialog:modal');
       if (nativeModal && nativeModal !== dialog && !dialog.contains(nativeModal)) return;
+      const contextMenu = document.activeElement?.closest('.row-context-menu[role="menu"]');
+      if (contextMenu && !dialog.contains(contextMenu)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();

@@ -121,34 +121,29 @@ assert.ok(
   '状态图形不能被降级成呼吸或静止：运行态必须始终在转',
 );
 
-// 快捷工具必须能承载大量插件入口：顶部只保留有限槽位，完整入口进入可搜索、
-// 可收藏、可学习常用项的对话框，而不是无限横向堆叠或跳回插件管理页。
-assert.match(shell, /QUICK_ACCESS_VISIBLE_LIMIT = 4/, '顶部快捷工具必须明确限制可见槽位');
-assert.match(shell, /himind\.quick-access\.favorites/, '快捷工具收藏必须持久化');
-assert.match(shell, /himind\.quick-access\.hidden/, '快捷栏隐藏状态必须持久化');
-assert.match(shell, /onToggleHidden/, '全部工具面板必须提供隐藏/恢复快捷入口的操作');
-assert.match(shell, /隐藏只影响快捷栏，不会卸载插件/, '隐藏操作必须明确说明不会卸载插件');
-assert.match(shell, /himind\.quick-access\.usage/, '快捷工具常用频次必须持久化');
-assert.match(shell, /useModalFocus\(dialogRef, true, onClose, searchRef, returnFocusRef\)/, '工具面板必须支持焦点接管与关闭回焦');
-assert.match(shell, /aria-labelledby="quick-access-dialog-title"/, '工具面板必须有可访问名称');
-assert.match(shell, /搜索工具、插件或视图/, '工具面板必须提供搜索入口');
-assert.ok(!/打开更多插件工具/.test(shell), '超出槽位不能只跳回插件管理页，必须进入完整工具面板');
-const quickDialogListRule = styles.match(/\.quick-access-dialog-list \{[^}]*\}/);
-assert.ok(quickDialogListRule && /overflow-y: auto/.test(quickDialogListRule[0]), '大量工具必须由面板内部滚动，不能撑破窗口');
-const quickFavoriteRule = styles.match(/\.quick-access-favorite-button, \.quick-access-hide-button \{[^}]*\}/);
-assert.ok(quickFavoriteRule && /width: 36px; height: 36px/.test(quickFavoriteRule[0]), '收藏与隐藏按钮命中区必须至少 36×36');
-
+// 插件界面入口迁到统一区域：旧收藏只用于一次迁移，取消固定不卸载应用。
+const pluginPage = readFileSync(join(here, '..', 'src', 'pages', 'PluginApplicationsPage.tsx'), 'utf8');
+const pluginPreferences = readFileSync(join(here, '..', 'src', 'pluginApplicationPreferences.ts'), 'utf8');
+assert.ok(!shell.includes('quick-access-bar') && !shell.includes('QuickAccessDialog'), '顶部横栏与旧工具弹窗退出');
+assert.ok(shell.includes('himind.quick-access.favorites') && shell.includes('migratePluginPins'), '旧收藏必须迁移');
+assert.ok(pluginPreferences.includes('himind.quick-access.usage'), '沿用既有使用记录');
+assert.ok(pluginPage.includes('搜索插件应用') && pluginPage.includes('SecondarySidebarPortal'), '应用目录可搜索并使用区域侧栏');
+assert.ok(pluginPage.includes('固定到导航栏') && pluginPage.includes('从导航栏移除'), '只有一套固定操作');
+assert.ok(pluginPage.includes('ContextMenuSurface'), '应用行保留右键及键盘路径');
 // 桌面导航栏保持可操作。只有抽屉展开时，主导航才作为模态对话框接管焦点。
-assert.match(shell, /conversationSidebarOpen/, '对话模式必须有独立的主导航抽屉状态');
+assert.match(shell, /const \[navigationOpen, setNavigationOpen\]/, '产品页面共享主导航抽屉状态');
 assert.match(shell, /useModalFocus\(sidebarDrawer, drawerOpen/, '主导航抽屉必须接管并恢复键盘焦点');
 assert.match(shell, /id="shell-sidebar"[^>]*role=\{drawerOpen \? 'dialog' : undefined\} aria-modal=\{drawerOpen \|\| undefined\}/, '仅展开的主导航抽屉具有模态对话框语义');
-assert.match(shell, /hidden=\{conversationMode && !drawerOpen && !conversationRail\}/, '宽屏导航栏在抽屉关闭后仍可用');
+assert.match(shell, /hidden=\{!sidebarVisible\}/, '主侧栏统一处理桌面折叠与窄窗抽屉');
+assert.match(shell, /ConversationSidebarContext.Provider/, '项目与会话历史由持久主侧栏承载');
+assert.match(shell, /GlobalNavigationRail/, '用户确认常驻全局窄栏，与可独立收起的会话侧栏并存');
+assert.match(shell, /global-rail-footer/, '设置与账号只有一个底部入口');
 assert.match(shell, /<main[^>]*inert=\{drawerOpen\}/, '主导航抽屉打开时对话正文必须 inert');
-assert.match(stylesheetForConversation(), /conversation-nav-drawer/, '对话模式必须有可见的主导航抽屉样式');
-assert.match(stylesheetForConversation(), /conversation-nav-scrim/, '主导航抽屉必须有遮罩关闭入口');
+assert.match(workspaceStylesheet(), /product-nav-drawer/, '各页必须有可见的主导航抽屉样式');
+assert.match(workspaceStylesheet(), /product-nav-scrim/, '主导航抽屉必须有遮罩关闭入口');
 
-function stylesheetForConversation(): string {
-  const cssPath = join(here, '..', 'src', 'pages', 'BuiltinAiProjectConversations.css');
+function workspaceStylesheet(): string {
+  const cssPath = join(here, '..', 'src', 'components', 'ProductWorkspace.css');
   return readFileSync(cssPath, 'utf8');
 }
 console.log('shell structure checks passed');

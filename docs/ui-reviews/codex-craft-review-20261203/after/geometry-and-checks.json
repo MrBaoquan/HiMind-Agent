@@ -1,0 +1,894 @@
+{
+  "kind": "real-components-fixture-backend",
+  "checks": [
+    "projects-24-recent-five-current-and-show-all",
+    "typing-does-not-reset-manual-navigation-scroll",
+    "projects-50-recent-five-current-and-show-all",
+    "long-title-contained-without-growing-or-overflowing-header",
+    "persistent-global-rail-four-destinations-named-more-single-settings-account-and-shortcuts",
+    "contained-48px-header-and-real-32-40-density-in-twelve-themes",
+    "global-search-only-when-sidebar-hidden-and-explicit-session-filter",
+    "tools-remain-one-click-away-and-explicit-pins-control-strip",
+    "tools-1024-split-900-modal-theme-and-merged-toolbar",
+    "right-pane-six-palettes-file-switch-and-escape-return-focus",
+    "new-conversation-prompt-stays-near-composer-at-desktop-and-320-360",
+    "settings-minimum-window-mode-density-and-default-twelve-categories",
+    "six-equal-approval-policies-keep-full-access-confirmation-and-cancel",
+    "empty-tooling-feedback-footer-collapses",
+    "neutral-empty-tools-clear-next-action-and-optional-model-source",
+    "native-ready-without-agent-service-and-real-configuration-error-stay-distinct"
+  ],
+  "matrix": [
+    {
+      "styleId": "himind",
+      "colorMode": "light",
+      "density": "compact",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 32,
+        "bottom": 92,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 524,
+        "width": 183,
+        "height": 32,
+        "bottom": 556,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 270,
+        "width": 213,
+        "height": 32,
+        "bottom": 302,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "himind",
+      "colorMode": "light",
+      "density": "comfortable",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 40,
+        "bottom": 100,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 596,
+        "width": 183,
+        "height": 40,
+        "bottom": 636,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 294,
+        "width": 213,
+        "height": 40,
+        "bottom": 334,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "himind",
+      "colorMode": "dark",
+      "density": "compact",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 32,
+        "bottom": 92,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 524,
+        "width": 183,
+        "height": 32,
+        "bottom": 556,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 270,
+        "width": 213,
+        "height": 32,
+        "bottom": 302,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "himind",
+      "colorMode": "dark",
+      "density": "comfortable",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 40,
+        "bottom": 100,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 596,
+        "width": 183,
+        "height": 40,
+        "bottom": 636,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 294,
+        "width": 213,
+        "height": 40,
+        "bottom": 334,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "light",
+      "density": "compact",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 32,
+        "bottom": 92,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 524,
+        "width": 183,
+        "height": 32,
+        "bottom": 556,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 270,
+        "width": 213,
+        "height": 32,
+        "bottom": 302,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "light",
+      "density": "comfortable",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 40,
+        "bottom": 100,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 596,
+        "width": 183,
+        "height": 40,
+        "bottom": 636,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 294,
+        "width": 213,
+        "height": 40,
+        "bottom": 334,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "dark",
+      "density": "compact",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 32,
+        "bottom": 92,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 524,
+        "width": 183,
+        "height": 32,
+        "bottom": 556,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 270,
+        "width": 213,
+        "height": 32,
+        "bottom": 302,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "dark",
+      "density": "comfortable",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 40,
+        "bottom": 100,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 596,
+        "width": 183,
+        "height": 40,
+        "bottom": 636,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 294,
+        "width": 213,
+        "height": 40,
+        "bottom": 334,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "light",
+      "density": "compact",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 32,
+        "bottom": 92,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 524,
+        "width": 183,
+        "height": 32,
+        "bottom": 556,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 270,
+        "width": 213,
+        "height": 32,
+        "bottom": 302,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "light",
+      "density": "comfortable",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 40,
+        "bottom": 100,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 596,
+        "width": 183,
+        "height": 40,
+        "bottom": 636,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 294,
+        "width": 213,
+        "height": 40,
+        "bottom": 334,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "dark",
+      "density": "compact",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 32,
+        "bottom": 92,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 524,
+        "width": 183,
+        "height": 32,
+        "bottom": 556,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 270,
+        "width": 213,
+        "height": 32,
+        "bottom": 302,
+        "right": 273
+      }
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "dark",
+      "density": "comfortable",
+      "header": {
+        "x": 312,
+        "y": 48,
+        "width": 968,
+        "height": 48,
+        "bottom": 96,
+        "right": 1280
+      },
+      "heading": {
+        "x": 326,
+        "y": 58.5,
+        "width": 864,
+        "height": 26,
+        "bottom": 84.5,
+        "right": 1190
+      },
+      "newChat": {
+        "x": 64,
+        "y": 60,
+        "width": 235,
+        "height": 40,
+        "bottom": 100,
+        "right": 299
+      },
+      "project": {
+        "x": 60,
+        "y": 596,
+        "width": 183,
+        "height": 40,
+        "bottom": 636,
+        "right": 243
+      },
+      "session": {
+        "x": 60,
+        "y": 294,
+        "width": 213,
+        "height": 40,
+        "bottom": 334,
+        "right": 273
+      }
+    },
+    {
+      "width": 1024,
+      "panel": {
+        "x": 635,
+        "y": 48,
+        "width": 389,
+        "height": 712,
+        "bottom": 760,
+        "right": 1024
+      },
+      "source": {
+        "x": 648,
+        "y": 100,
+        "width": 144,
+        "height": 26,
+        "bottom": 126,
+        "right": 792
+      },
+      "toolbar": {
+        "x": 636,
+        "y": 92,
+        "width": 388,
+        "height": 43,
+        "bottom": 135,
+        "right": 1024
+      }
+    },
+    {
+      "width": 900,
+      "panel": {
+        "x": 1,
+        "y": 48,
+        "width": 899,
+        "height": 712,
+        "bottom": 760,
+        "right": 900
+      },
+      "source": {
+        "x": 13,
+        "y": 100,
+        "width": 144,
+        "height": 26,
+        "bottom": 126,
+        "right": 157
+      },
+      "toolbar": {
+        "x": 1,
+        "y": 92,
+        "width": 899,
+        "height": 43,
+        "bottom": 135,
+        "right": 900
+      }
+    },
+    {
+      "width": 1280,
+      "welcome": {
+        "x": 436,
+        "y": 388.796875,
+        "width": 720,
+        "height": 32.90625,
+        "bottom": 421.703125,
+        "right": 1156
+      },
+      "composer": {
+        "x": 436,
+        "y": 454.703125,
+        "width": 720,
+        "height": 89,
+        "bottom": 543.703125,
+        "right": 1156
+      }
+    },
+    {
+      "width": 360,
+      "welcome": {
+        "x": 63.59375,
+        "y": 400.578125,
+        "width": 280.796875,
+        "height": 27.1875,
+        "bottom": 427.765625,
+        "right": 344.390625
+      },
+      "composer": {
+        "x": 63.59375,
+        "y": 460.765625,
+        "width": 280.796875,
+        "height": 89,
+        "bottom": 549.765625,
+        "right": 344.390625
+      }
+    },
+    {
+      "width": 320,
+      "welcome": {
+        "x": 62,
+        "y": 400.578125,
+        "width": 244,
+        "height": 27.1875,
+        "bottom": 427.765625,
+        "right": 306
+      },
+      "composer": {
+        "x": 62,
+        "y": 460.765625,
+        "width": 244,
+        "height": 89,
+        "bottom": 549.765625,
+        "right": 306
+      }
+    },
+    {
+      "size": {
+        "width": 980,
+        "height": 720
+      },
+      "styleId": "himind",
+      "heading": {
+        "x": 232,
+        "y": 20,
+        "width": 724,
+        "height": 33,
+        "bottom": 53,
+        "right": 956
+      },
+      "fields": {
+        "theme": {
+          "x": 232,
+          "y": 69,
+          "width": 724,
+          "height": 64,
+          "bottom": 133,
+          "right": 956
+        },
+        "density": {
+          "x": 232,
+          "y": 133,
+          "width": 724,
+          "height": 64,
+          "bottom": 197,
+          "right": 956
+        }
+      }
+    },
+    {
+      "size": {
+        "width": 980,
+        "height": 720
+      },
+      "styleId": "graphite",
+      "heading": {
+        "x": 232,
+        "y": 20,
+        "width": 724,
+        "height": 33,
+        "bottom": 53,
+        "right": 956
+      },
+      "fields": {
+        "theme": {
+          "x": 232,
+          "y": 69,
+          "width": 724,
+          "height": 64,
+          "bottom": 133,
+          "right": 956
+        },
+        "density": {
+          "x": 232,
+          "y": 133,
+          "width": 724,
+          "height": 64,
+          "bottom": 197,
+          "right": 956
+        }
+      }
+    },
+    {
+      "size": {
+        "width": 980,
+        "height": 720
+      },
+      "styleId": "paper",
+      "heading": {
+        "x": 232,
+        "y": 20,
+        "width": 724,
+        "height": 33,
+        "bottom": 53,
+        "right": 956
+      },
+      "fields": {
+        "theme": {
+          "x": 232,
+          "y": 69,
+          "width": 724,
+          "height": 64,
+          "bottom": 133,
+          "right": 956
+        },
+        "density": {
+          "x": 232,
+          "y": 133,
+          "width": 724,
+          "height": 64,
+          "bottom": 197,
+          "right": 956
+        }
+      }
+    },
+    {
+      "size": {
+        "width": 760,
+        "height": 520
+      },
+      "styleId": "himind",
+      "heading": {
+        "x": 216,
+        "y": 16,
+        "width": 528,
+        "height": 33,
+        "bottom": 49,
+        "right": 744
+      },
+      "fields": {
+        "theme": {
+          "x": 216,
+          "y": 65,
+          "width": 528,
+          "height": 64,
+          "bottom": 129,
+          "right": 744
+        },
+        "density": {
+          "x": 216,
+          "y": 129,
+          "width": 528,
+          "height": 64,
+          "bottom": 193,
+          "right": 744
+        }
+      }
+    },
+    {
+      "size": {
+        "width": 760,
+        "height": 520
+      },
+      "styleId": "graphite",
+      "heading": {
+        "x": 216,
+        "y": 16,
+        "width": 528,
+        "height": 33,
+        "bottom": 49,
+        "right": 744
+      },
+      "fields": {
+        "theme": {
+          "x": 216,
+          "y": 65,
+          "width": 528,
+          "height": 64,
+          "bottom": 129,
+          "right": 744
+        },
+        "density": {
+          "x": 216,
+          "y": 129,
+          "width": 528,
+          "height": 64,
+          "bottom": 193,
+          "right": 744
+        }
+      }
+    },
+    {
+      "size": {
+        "width": 760,
+        "height": 520
+      },
+      "styleId": "paper",
+      "heading": {
+        "x": 216,
+        "y": 16,
+        "width": 528,
+        "height": 33,
+        "bottom": 49,
+        "right": 744
+      },
+      "fields": {
+        "theme": {
+          "x": 216,
+          "y": 65,
+          "width": 528,
+          "height": 64,
+          "bottom": 129,
+          "right": 744
+        },
+        "density": {
+          "x": 216,
+          "y": 129,
+          "width": 528,
+          "height": 64,
+          "bottom": 193,
+          "right": 744
+        }
+      }
+    }
+  ],
+  "errors": [],
+  "inputs": {
+    "src/components/Shell.tsx": "a51bfd7f1a18be183b5ad14a74f11c4f79af570794c78470867b51653ae62d83",
+    "src/components/ConversationShell.css": "3652d50b1c06cb896c8c94ab08c4854d75e399267b4b8ab3ceee023677055673",
+    "src/components/ConversationSidebarContext.tsx": "c274478598b918f1bc46cc88ee46b0bb5c190c229b0155c9a869612006d080b8",
+    "src/components/SettingsWorkspace.css": "0da0c19e431167153c4e543bbbaf225d4bb98914dd9c4a63319f48ab45d48fa7",
+    "src/components/AppearancePanel.tsx": "e3c2419f3ed73fe327423848f95d01185c11ca7d802092b9108e2b9261c7a32d",
+    "src/components/AppearancePanel.css": "e8b014ebd7db62a403db89020d777d6e4d335f82c257d275821deda10fecb6e3",
+    "src/pages/WorkspaceConversationPanel.tsx": "e35c82dfc75894324aa34cf5b05fcf360a32ac8fec49b2ef6a8a2473e47d0f02",
+    "src/pages/WorkspaceConversationPanel.css": "636aeaba82ff241e6f7111521db6afa78813f3660eb3639ec4550d99367d66ae",
+    "src/pages/BuiltinAiProjectConversations.tsx": "dc28a8bf4ebbef50874194bb5bdbb98508b6ce91c2c4b3ffcdb7220080bf1911",
+    "src/pages/ConversationProjectList.tsx": "41a7d440afef1efe348ebd80c81e59e4b0b3519efcbf8cff075821302a2435f6",
+    "src/pages/ConversationWorkspace.tsx": "03a7c13cbf7124f8b017ccafe7568262b9250afdc54a26b43aa8836f4da0efe9",
+    "src/pages/ConversationWorkspace.css": "787536849c7773911ba8c34c9776a6feb856cde19b7bbdf0e13153239c4dfb09",
+    "src/pages/ManagedConversationReviewPanel.tsx": "65493d36762e778d203aefe25ffe0ac46ecfeafb1edec7c96903c819dd21260d",
+    "src/pages/AiToolsPanel.tsx": "ac4ccf426a42323331c87b5be28644ae14df299d95885e133fea04748866fd6d",
+    "src/pages/SettingsPage.tsx": "a625435de32fbaedaa5a9b0a48c45bf8e55296ba6fa62ff7dfadd251af15e194",
+    "src/themes/index.css": "36919b8328b4592c5e88942cdb383dcef52cdc21c3e3dc62a4b5fe8c7baa7040",
+    "scripts/fixtures/workspace-conversation.tsx": "a7edc5ad248af3e577f0f6d71851ae1878ef652e9dc442eecf511c79fad754ca",
+    "scripts/fixtures/desktop-ui.fixture.tsx": "9aef605ce68ff74bdb1204fafee52a70ad5e5376ebe8b84b3e9749a27a079d0b",
+    "scripts/check-ui-craft.browser.mjs": "2a788b6e789fd190fe6de7d606afdb3925970422e17b09111d5bbe8b198a1ed3"
+  }
+}

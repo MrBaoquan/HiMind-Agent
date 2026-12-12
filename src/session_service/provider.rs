@@ -14,6 +14,24 @@ pub(super) fn supported(provider: &str) -> bool {
     )
 }
 
+pub(super) fn supports_queue(provider: &str) -> bool {
+    supported(provider) && provider != crate::runtime::PROVIDER_BUILTIN
+}
+
+pub(super) fn owner_available(reference: &runtime::control::SessionRuntimeReference) -> bool {
+    let Some(workspace) = reference.workspace_ref.as_deref() else {
+        return false;
+    };
+    if let Some(backend) = Backend::for_provider(&reference.runtime_provider) {
+        return runtime::deepseek_harness::owner_available(
+            backend,
+            workspace,
+            &reference.session_id,
+        );
+    }
+    runtime::controller::is_available(&reference.runtime_provider, workspace)
+}
+
 pub(super) enum Prepared {
     Codex(String),
     Claude(String),
@@ -49,10 +67,16 @@ fn codex_request(
             .get("image_data")
             .and_then(Value::as_str)
             .map(str::to_string),
+        model_id: payload
+            .get("model_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         execution_access: payload
             .get("execution_access")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        skill_references: payload.get("skill_references").cloned(),
+        service_route: None,
     }
 }
 
@@ -86,6 +110,7 @@ fn deepseek_request(
         expected_turn_id: string("expected_turn_id"),
         model_id: string("model_id"),
         execution_access: string("execution_access"),
+        catalog_revision: string("catalog_revision"),
     }
 }
 
@@ -105,6 +130,31 @@ pub(super) fn set_model(
             "set_model",
             Some(reference.session_id.clone()),
             &json!({"model_id":model_id}),
+        ),
+    )
+}
+
+pub(super) fn skill_catalog(
+    provider: &str,
+    workspace: &str,
+    force_reload: bool,
+    select_id: Option<&str>,
+) -> Result<Value, String> {
+    if provider != crate::runtime::PROVIDER_CODEX {
+        return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
+    }
+    runtime::codex::call(
+        workspace,
+        codex_request(
+            if select_id.is_some() {
+                "skills.select"
+            } else if force_reload {
+                "skills.refresh"
+            } else {
+                "skills.list"
+            },
+            None,
+            &json!({"content":select_id}),
         ),
     )
 }
@@ -178,17 +228,21 @@ pub(super) fn creation_access(
 pub(super) fn create(
     prepared: Prepared,
     execution_access: Option<&str>,
+    plugin_proposal: bool,
+    route: Option<&super::service_routes::ServiceRoute>,
 ) -> Result<Created, String> {
+    if route.is_some() && (plugin_proposal || !matches!(&prepared, Prepared::Codex(_))) {
+        return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
+    }
     match prepared {
         Prepared::Codex(workspace) => {
-            let value = runtime::codex::call(
-                &workspace,
-                codex_request(
-                    "create",
-                    None,
-                    &json!({"execution_access":execution_access}),
-                ),
-            )?;
+            let mut request = codex_request(
+                if plugin_proposal { "create-plugin-proposal" } else { "create" },
+                None,
+                &json!({"execution_access":execution_access}),
+            );
+            request.service_route = route.cloned();
+            let value = runtime::codex::call(&workspace, request)?;
             let native_id = value["provider_session_id"]
                 .as_str()
                 .ok_or("CODEX_THREAD_INVALID")?
@@ -259,22 +313,28 @@ impl runtime::control::SessionRuntimeAdapter for CodexAdapter {
         use runtime::control::SessionControlOutcome as Outcome;
         let operation = match command.command_type {
             "message.inject" => "send",
+            "tools.inspect" => "tools.inspect",
             "message.steer" => "steer",
             "session.snapshot" => "snapshot",
             "session.interrupt" => "interrupt",
+            "context.compact" => "compact",
+            "session.side_chat" => "side_chat",
+            "session.fork" => "native_fork",
+            "session.revert" => "native_revert",
+            "session.revert.check" => "native_revert_check",
             _ => return Outcome::Unsupported("SESSION_COMMAND_UNSUPPORTED".into()),
         };
         let Some(workspace) = command.session.workspace_ref.as_deref() else {
             return Outcome::Failed("SESSION_WORKSPACE_REQUIRED".into());
         };
-        match runtime::codex::call(
-            workspace,
-            codex_request(
-                operation,
-                Some(command.session.session_id.clone()),
-                command.payload,
-            ),
-        ) {
+        let mut request = codex_request(operation, Some(command.session.session_id.clone()), command.payload);
+        if let Some(route) = command.payload.get("service_route").filter(|route| !route.is_null()) {
+            match serde_json::from_value(route.clone()) {
+                Ok(route) if operation == "send" => request.service_route = Some(route),
+                _ => return Outcome::Failed("SESSION_AI_SERVICE_INVALID".into()),
+            }
+        }
+        match runtime::codex::call(workspace, request) {
             Ok(value) => Outcome::Succeeded(if operation == "snapshot" {
                 json!({"result":{"ok":true,"value":value}})
             } else {
@@ -326,6 +386,8 @@ pub(super) fn command(
             let operation = match command_type {
                 "message.inject" => "send",
                 "session.interrupt" => "interrupt",
+                "native.commands" => "commands",
+                "native.command" => "command",
                 _ => return Err("SESSION_COMMAND_UNSUPPORTED".into()),
             };
             runtime::deepseek_harness::call_for(
@@ -375,6 +437,27 @@ pub(super) fn reconcile(
         }
         _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     }
+}
+
+/// Presentation is shared by desktop and the controlled plugin bridge. It is
+/// ephemeral and never establishes delivery or a durable terminal outcome.
+pub(super) fn preview(reference: &runtime::control::SessionRuntimeReference) -> Value {
+    let Some(workspace) = reference.workspace_ref.as_deref() else {
+        return Value::Null;
+    };
+    let id = &reference.session_id;
+    let current = match reference.runtime_provider.as_str() {
+        crate::runtime::PROVIDER_CODEX => runtime::codex::read_preview(workspace, id),
+        runtime::claude::PROVIDER => runtime::claude::read_preview(workspace, id),
+        runtime::deepseek_harness::PROVIDER => {
+            runtime::deepseek_harness::read_preview(workspace, id)
+        }
+        OPENCODE_PROVIDER => {
+            runtime::deepseek_harness::read_preview_for(Backend::OpenCode, workspace, id)
+        }
+        _ => None,
+    };
+    json!(current)
 }
 
 #[cfg(test)]

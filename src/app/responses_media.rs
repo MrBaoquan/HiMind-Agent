@@ -61,8 +61,23 @@ struct ParsedImageData {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageScope {
+    Default,
+    LatestUserMessage,
+    EarlierUserMessage,
+}
+
 /// 规格化一个 Responses 请求。非 data URL 图片和普通文本不会改变。
-pub(crate) fn normalize_request(mut request: Value) -> Result<NormalizedResponsesRequest, String> {
+pub(crate) fn normalize_request(request: Value) -> Result<NormalizedResponsesRequest, String> {
+    normalize(request, false)
+}
+
+pub(crate) fn normalize_conversation_request(request: Value) -> Result<NormalizedResponsesRequest, String> {
+    normalize(request, true)
+}
+
+fn normalize(mut request: Value, conversation: bool) -> Result<NormalizedResponsesRequest, String> {
     let before = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
     let inline_before = data_url_bytes(&request);
     let total_images = count_data_images(&request);
@@ -78,7 +93,27 @@ pub(crate) fn normalize_request(mut request: Value) -> Result<NormalizedResponse
         },
         warnings: Vec::new(),
     };
-    normalize_value(&mut request, &mut state);
+    if let Some(fields) = request.as_object_mut().filter(|_| conversation) {
+        for (name, value) in fields {
+            if let Some(items) = value.as_array_mut().filter(|_| name == "input") {
+                let latest = items.iter().rposition(|item| item["role"] == "user");
+                for (index, item) in items.iter_mut().enumerate() {
+                    let scope = if item["role"] != "user" {
+                        ImageScope::Default
+                    } else if Some(index) == latest {
+                        ImageScope::LatestUserMessage
+                    } else {
+                        ImageScope::EarlierUserMessage
+                    };
+                    normalize_value(item, &mut state, scope);
+                }
+            } else {
+                normalize_value(value, &mut state, ImageScope::Default);
+            }
+        }
+    } else {
+        normalize_value(&mut request, &mut state, ImageScope::Default);
+    }
     let after = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
     state.stats.inline_bytes_after = data_url_bytes(&request);
     state.stats.request_bytes_after = after.len();
@@ -89,7 +124,7 @@ pub(crate) fn normalize_request(mut request: Value) -> Result<NormalizedResponse
     })
 }
 
-fn normalize_value(value: &mut Value, state: &mut NormalizeState) {
+fn normalize_value(value: &mut Value, state: &mut NormalizeState, scope: ImageScope) {
     match value {
         Value::Array(items) => {
             let previous = std::mem::take(items);
@@ -97,7 +132,7 @@ fn normalize_value(value: &mut Value, state: &mut NormalizeState) {
             for mut item in previous {
                 if is_data_image(&item) {
                     state.image_index += 1;
-                    match normalize_image_object(item, state) {
+                    match normalize_image_object(item, state, scope) {
                         Ok(mut parts) => next.append(&mut parts),
                         Err(error) => {
                             state.warnings.push(error);
@@ -108,7 +143,7 @@ fn normalize_value(value: &mut Value, state: &mut NormalizeState) {
                         }
                     }
                 } else {
-                    normalize_value(&mut item, state);
+                    normalize_value(&mut item, state, scope);
                     next.push(item);
                 }
             }
@@ -116,7 +151,7 @@ fn normalize_value(value: &mut Value, state: &mut NormalizeState) {
         }
         Value::Object(object) => {
             for value in object.values_mut() {
-                normalize_value(value, state);
+                normalize_value(value, state, scope);
             }
         }
         _ => {}
@@ -126,6 +161,7 @@ fn normalize_value(value: &mut Value, state: &mut NormalizeState) {
 fn normalize_image_object(
     mut image: Value,
     state: &mut NormalizeState,
+    scope: ImageScope,
 ) -> Result<Vec<Value>, String> {
     let data_url =
         image_url_string(&image).ok_or_else(|| "input_image 缺少可用 image_url".to_string())?;
@@ -199,7 +235,7 @@ fn normalize_image_object(
 
     let recent = state.image_index + RECENT_INLINE_IMAGE_PREVIEWS > state.total_images;
     let duplicate = !state.seen_hashes.insert(sha256);
-    if !recent || duplicate {
+    if scope == ImageScope::EarlierUserMessage || (scope == ImageScope::Default && (!recent || duplicate)) {
         state.stats.images_replaced_with_reference += 1;
         return Ok(vec![media_note(
             &record,

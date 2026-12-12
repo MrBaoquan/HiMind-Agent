@@ -95,6 +95,7 @@ function balanceProfileForPreset(baseUrl: string): string {
 
 
 type AiProvidersPanelProps = {
+  addServiceRequest?: number;
   aiServices: AIServiceListResult | null;
   loadError?: string;
   templates: AIServiceTemplateListResult | null;
@@ -164,6 +165,7 @@ function serviceHealthLabel(provider: MediaProviderCatalogResult['providers'][nu
 }
 
 export function AiProvidersPanel({
+  addServiceRequest,
   aiServices,
   loadError = '',
   templates,
@@ -589,6 +591,10 @@ export function AiProvidersPanel({
       setCloningServiceId(null);
     }
   }
+
+  useEffect(() => {
+    if (addServiceRequest !== undefined) openNewService();
+  }, [addServiceRequest]);
 
   function openNewService() {
     setSelectedPreset('');

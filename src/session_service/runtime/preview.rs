@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 16 * 1024;
+const PREFIX_BYTES: usize = 4 * 1024;
 const MAX_SESSIONS: usize = 64;
 const TTL: Duration = Duration::from_secs(45);
 
@@ -16,12 +17,17 @@ pub(crate) struct Preview {
     after_provider_sequence: Option<i64>,
     settled_event_id: Option<String>,
     content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<String>,
 }
 
 struct Entry {
     id: String,
     text: Preview,
     last_write: Instant,
+    last_notice: Option<Instant>,
+    stream_id: String,
+    written_bytes: usize,
 }
 
 fn cache() -> &'static Mutex<HashMap<String, Entry>> {
@@ -32,8 +38,54 @@ fn cache() -> &'static Mutex<HashMap<String, Entry>> {
 pub(crate) fn snapshot(session: &str) -> Option<Preview> {
     let entries = cache().lock().ok()?;
     let entry = entries.get(session)?;
-    (entry.last_write.elapsed() < TTL && !entry.text.content.trim().is_empty())
-        .then(|| entry.text.clone())
+    (entry.last_write.elapsed() < TTL
+        && (!entry.text.content.trim().is_empty()
+            || entry
+                .text
+                .continuation
+                .as_ref()
+                .is_some_and(|tail| !tail.trim().is_empty())))
+    .then(|| entry.text.clone())
+}
+
+pub(crate) fn live(session: &str, known: Option<(&str, usize)>) -> Value {
+    let Ok(entries) = cache().lock() else {
+        return Value::Null;
+    };
+    let Some(entry) = entries
+        .get(session)
+        .filter(|entry| entry.last_write.elapsed() < TTL)
+    else {
+        return Value::Null;
+    };
+    if entry.written_bytes == 0 {
+        return Value::Null;
+    }
+    let tail = entry
+        .text
+        .continuation
+        .as_deref()
+        .unwrap_or(&entry.text.content);
+    let tail_start = entry.written_bytes.saturating_sub(tail.len());
+    let position = known
+        .filter(|(id, offset)| {
+            *id == entry.stream_id
+                && *offset >= tail_start
+                && *offset <= entry.written_bytes
+                && tail.is_char_boundary(*offset - tail_start)
+        })
+        .filter(|(_, offset)| {
+            // A reader whose version held the whole reply needs the opening/tail
+            // split before applying incremental updates to that presentation.
+            entry.text.continuation.is_none() || *offset > MAX_BYTES
+        });
+    serde_json::json!({
+        "id": entry.stream_id,
+        "size": entry.written_bytes,
+        "tail_start": tail_start,
+        "preview": position.is_none().then_some(&entry.text),
+        "delta": position.map(|(_, offset)| &tail[offset - tail_start..]),
+    })
 }
 
 pub(super) fn begin(
@@ -57,26 +109,78 @@ pub(super) fn begin(
                     after_provider_sequence: after,
                     settled_event_id,
                     content: String::new(),
+                    continuation: None,
                 },
                 last_write: Instant::now(),
+                last_notice: None,
+                stream_id: format!("{:016x}", rand::random::<u64>()),
+                written_bytes: 0,
             },
         );
     }
 }
 
 pub(super) fn append(session: &str, turn: &str, item: &str, delta: &str) {
-    if let Ok(mut entries) = cache().lock() {
+    let grew = if let Ok(mut entries) = cache().lock() {
         if let Some(entry) = entries.get_mut(session).filter(|entry| {
             entry.id == item && entry.text.turn_id == turn && entry.last_write.elapsed() < TTL
         }) {
-            let mut size = delta.len().min(MAX_BYTES - entry.text.content.len());
-            while !delta.is_char_boundary(size) {
-                size -= 1;
+            if let Some(tail) = entry.text.continuation.as_mut() {
+                append_tail(tail, delta, MAX_BYTES - PREFIX_BYTES);
+            } else if entry.text.content.len() + delta.len() > MAX_BYTES {
+                let split = PREFIX_BYTES.min(entry.text.content.len());
+                let mut prefix = split;
+                while !entry.text.content.is_char_boundary(prefix) {
+                    prefix -= 1;
+                }
+                let mut tail = entry.text.content.split_off(prefix);
+                if split < PREFIX_BYTES {
+                    let mut extra = (PREFIX_BYTES - split).min(delta.len());
+                    while !delta.is_char_boundary(extra) {
+                        extra -= 1;
+                    }
+                    entry.text.content.push_str(&delta[..extra]);
+                }
+                append_tail(&mut tail, delta, MAX_BYTES - PREFIX_BYTES);
+                entry.text.continuation = Some(tail);
+            } else {
+                entry.text.content.push_str(delta);
             }
-            entry.text.content.push_str(&delta[..size]);
+            entry.written_bytes = entry.written_bytes.saturating_add(delta.len());
             entry.last_write = Instant::now();
+            if !delta.is_empty()
+                && entry
+                    .last_notice
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(40))
+            {
+                entry.last_notice = Some(entry.last_write);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    if grew {
+        let _ = crate::session_service::changes::preview_updates().send(session.to_owned());
     }
+}
+
+fn append_tail(tail: &mut String, delta: &str, limit: usize) {
+    let mut from_delta = delta.len().saturating_sub(limit);
+    while !delta.is_char_boundary(from_delta) {
+        from_delta += 1;
+    }
+    let part = &delta[from_delta..];
+    let mut remove = (tail.len() + part.len()).saturating_sub(limit);
+    while !tail.is_char_boundary(remove) {
+        remove += 1;
+    }
+    tail.drain(..remove);
+    tail.push_str(part);
 }
 
 pub(super) fn clear(session: &str, turn: Option<&str>, item: Option<&str>) {
@@ -86,6 +190,7 @@ pub(super) fn clear(session: &str, turn: Option<&str>, item: Option<&str>) {
                 && item.is_none_or(|id| entry.id == id)
         }) {
             entries.remove(session);
+            let _ = crate::session_service::changes::preview_updates().send(session.to_owned());
         }
     }
 }
@@ -230,6 +335,26 @@ impl Drop for DshFollow<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn long_preview_keeps_the_opening_and_latest_text_within_its_cap() {
+        let session = "fixture:bounded-live-preview";
+        begin(session, "turn", "item", None, None);
+        append(
+            session,
+            "turn",
+            "item",
+            &format!("开头{}", "测试🙂".repeat(4_000)),
+        );
+        append(session, "turn", "item", "新段落");
+        let shown = snapshot(session).unwrap();
+        let continuation = shown.continuation.unwrap();
+        assert!(shown.content.starts_with("开头"));
+        assert!(continuation.ends_with("新段落"));
+        assert!(shown.content.len() + continuation.len() <= MAX_BYTES);
+        clear(session, Some("turn"), Some("item"));
+        assert!(snapshot(session).is_none());
+    }
 
     #[test]
     fn dsh_accepts_only_visible_text_and_discards_an_attempt_after_gap_or_end() {

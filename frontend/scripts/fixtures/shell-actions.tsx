@@ -6,17 +6,22 @@ import { Shell } from '../../src/components/Shell';
 import type { PageKey } from '../../src/types';
 
 function Fixture() {
+  const params = new URLSearchParams(window.location.search);
   const [page, setPage] = useState<PageKey>('workspaces');
   const [count, setCount] = useState(0);
   const [dashboardTask, setDashboardTask] = useState(false);
+  const [action, setAction] = useState('');
+  const [updateBusy, setUpdateBusy] = useState(params.has('busy'));
   return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null}
-    dashboardEnabled={false} agentVersion="fixture" updateBusy={false}
+    dashboardEnabled={params.has('dashboard')} agentVersion="fixture" updateBusy={updateBusy}
     currentTask={dashboardTask ? { task_id: 'fixture', task_type: 'command', execution_id: 'fixture', status: 'running' } : null}
     activeRunCount={count} activeRun={null} quickPluginViews={[]}
     onNavigate={target => setPage(typeof target === 'string' ? target : target.page)}
-    onOpenPluginView={() => {}} onOpenSettings={() => {}} onOpenDashboard={() => {}} onOpenBuiltinAi={() => {}}
-    onCheckUpdate={() => {}} onOpenAgentDirectory={() => {}} onQuit={() => {}}>
+    onOpenPluginView={() => {}} onOpenSettings={() => {}} onOpenDashboard={() => setAction('dashboard')} onOpenBuiltinAi={() => {}}
+    onCheckUpdate={() => { setAction('update'); setUpdateBusy(true); }} onOpenAgentDirectory={() => setAction('directory')} onQuit={() => setAction('quit')}
+    onBack={params.has('back') ? () => setAction('back') : undefined} backLabel="返回来源">
     <h1>{page}</h1>
+    <output aria-label="调用结果">{action}</output>
     <button onClick={() => setCount(1)}>启动一项</button>
     <button onClick={() => setCount(12)}>启动多项</button>
     <button onClick={() => { setCount(0); setDashboardTask(false); }}>结束任务</button>

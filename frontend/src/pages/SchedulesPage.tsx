@@ -1,8 +1,10 @@
+import { useSecondarySidebar } from '../components/SecondarySidebarContext';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { personalImApi, type PersonalImInstance } from '../services/personalIm';
 import { BookOpen, CalendarClock, CircleAlert, FolderOpen, Pause, Pencil, Play, Power, Search, Store, Trash2, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState, PageHeader, Pill } from '../components/Common';
+import { WorkflowSplitView } from '../components/WorkflowSplitView';
 import { ThemeBudgetPreview, ThemeMultiSelect, TopicTagsInput } from '../components/WorkflowThemeInputs';
 import { TopicGroupsBudgetPreview, TopicGroupsEditor } from '../components/WorkflowTopicGroups';
 import type { MissionScheduleHistory, MissionScheduleOccurrence, Schedule, ScheduleInput, ScheduleList, SkillRun, WorkflowCenterSnapshot, WorkflowPreflight, WorkflowRunPreset, WorkspaceRegistrySnapshot } from '../services/agentApi';
@@ -29,6 +31,7 @@ import type { CandidateOccurrence, ScheduleAuthorizationActions } from '../servi
 import { scheduleAuthorizationApi } from '../services/scheduleAuthorization';
 
 type SchedulesPageProps = ScheduleAuthorizationActions & {
+  active?: boolean;
   snapshot: WorkflowCenterSnapshot | null;
   skills: Array<{ id: string; name: string; version: string }>;
   onRefreshWorkflows: () => void;
@@ -37,6 +40,8 @@ type SchedulesPageProps = ScheduleAuthorizationActions & {
   onLoadMissionHistory: (id: string, before?: number | null) => Promise<MissionScheduleHistory>;
   onTriggerMission: (id: string, requestId: string) => Promise<{ occurrence: MissionScheduleOccurrence }>;
   onOpenMission: (id: string) => void;
+  onOpenWorkflow?: (id: string) => void;
+  onOpenWorkflowRun?: (id: string) => void;
   onOpenWorkspaces: () => void;
   /** 返回保存后的计划句柄：名称留空时由后端生成，页面靠它继续选中同一条计划。 */
   onSaveSchedule: (input: ScheduleInput) => Promise<string>;
@@ -241,12 +246,13 @@ function isLegacyMissionSchedule(schedule: Schedule) {
   return schedule.kind === 'mission' && storedMissionPermission(schedule.input) === 'legacy';
 }
 
-function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen, canTrigger }: {
+function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen, canTrigger, visible = true }: {
   id: string;
   refresh: number;
   onLoad: SchedulesPageProps['onLoadMissionHistory'];
   onOpen: SchedulesPageProps['onOpenMission'];
   canTrigger: boolean;
+  visible?: boolean;
 }) {
   const [page, setPage] = useState<MissionScheduleHistory | null>(null);
   const [before, setBefore] = useState<number | null>(null);
@@ -254,6 +260,7 @@ function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen, canTrigger }
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
   useEffect(() => {
+    if (!visible) return;
     let active = true;
     function load() {
       void onLoad(id, before).then(
@@ -266,7 +273,7 @@ function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen, canTrigger }
       if (document.visibilityState !== 'hidden') load();
     }, 30000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [id, before, refresh, reload, onLoad]);
+  }, [visible,id, before, refresh, reload, onLoad]);
 
   function goTo(cursor: number | null) {
     setLoading(true);
@@ -458,7 +465,8 @@ function scheduleSignature(item: Schedule) {
   ]);
 }
 
-export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSchedules, onLoadWorkspaceRegistry, onLoadMissionHistory, onTriggerMission, onOpenMission, onOpenWorkspaces, onSaveSchedule, onDeleteSchedule, onRunTarget, onRunSkill, onLoadSkillRuns, onRevealSkillRun, onPickDirectory, onLoadWorkflowPresets, onPreflightWorkflow, presetTargetId, onOpenExtensions, onLoadScheduleAuthorization = scheduleAuthorizationApi.load, onRequestScheduleAuthorization = scheduleAuthorizationApi.request, onEnableScheduleAuthorization = scheduleAuthorizationApi.enable, onRevokeScheduleAuthorization = scheduleAuthorizationApi.revoke, onOpenApprovals }: SchedulesPageProps) {
+export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkflows, onLoadSchedules, onLoadWorkspaceRegistry, onLoadMissionHistory, onTriggerMission, onOpenMission, onOpenWorkflow, onOpenWorkflowRun, onOpenWorkspaces, onSaveSchedule, onDeleteSchedule, onRunTarget, onRunSkill, onLoadSkillRuns, onRevealSkillRun, onPickDirectory, onLoadWorkflowPresets, onPreflightWorkflow, presetTargetId, onOpenExtensions, onLoadScheduleAuthorization = scheduleAuthorizationApi.load, onRequestScheduleAuthorization = scheduleAuthorizationApi.request, onEnableScheduleAuthorization = scheduleAuthorizationApi.enable, onRevokeScheduleAuthorization = scheduleAuthorizationApi.revoke, onOpenApprovals }: SchedulesPageProps) {
+  const shellLayout = Boolean(useSecondarySidebar());
   const workflows = snapshot?.workflows || [];
   const [list, setList] = useState<ScheduleList | null>(null);
   const [readError, setReadError] = useState('');
@@ -466,6 +474,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [selectedId, setSelectedId] = useState('');
+  const [detailRequested, setDetailRequested] = useState(Boolean(presetTargetId));
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   // 正在编辑的计划原本存在哪个句柄下：名称留空保存时沿用它，改名时用它清理旧记录。
   const [storedId, setStoredId] = useState('');
@@ -707,7 +716,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
 
   // 计划是「等在那里」的能力：只要选中了计划或列表里有触发出来的运行，
   // 就用统一的秒级心跳推进「下次执行」倒计时和运行态文案，页面不再是一张静止快照。
-  const nowMs = useNowTick(Boolean(selected) || liveRuns.size > 0);
+  const nowMs = useNowTick(active && (Boolean(selected) || liveRuns.size > 0));
 
   function applySchedule(item: Schedule) {
     setSelectedId(item.id);
@@ -777,19 +786,21 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   const loadRef = useRef(load);
   loadRef.current = load;
   useEffect(() => {
+    if (!active) return;
     const onRefreshPage = () => {
       onRefreshWorkflows();
       void loadRef.current();
     };
     window.addEventListener('himind:refresh-page', onRefreshPage);
     return () => window.removeEventListener('himind:refresh-page', onRefreshPage);
-  }, [onRefreshWorkflows]);
+  }, [active,onRefreshWorkflows]);
 
   // 计划跑起来之后，「下次执行 / 上次结果 / 运行中」都会变，页面自己得跟上，
   // 否则打开着也看不出计划已经执行。静默刷新只替换快照，不碰右侧表单里的编辑内容。
   // 轮询周期跟着运行态走：只有真有计划在跑时才 15 秒一次，闲时 60 秒一次——
   // 等一条明天才跑的计划不需要每秒级心跳，需要立刻重取时用统一的 F5 / Ctrl+R。
   useEffect(() => {
+    if (!active) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       void onLoadSchedules()
@@ -797,7 +808,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
         .catch(loadError => { setReadError(loadError instanceof Error ? loadError.message : typeof loadError === 'string' ? loadError : '读取定时计划失败，请检查本机服务后重试'); });
     }, hasLiveRuns ? 15000 : 60000);
     return () => window.clearInterval(timer);
-  }, [onLoadSchedules, hasLiveRuns]);
+  }, [active,onLoadSchedules, hasLiveRuns]);
 
   // 静默刷新换的是存储侧数据。选中的这条计划如果在存储里变了（例如另一处改了 Cron），
   // 而右侧表单没有未保存的改动，就让表单跟着走，避免左右两边显示两套值。
@@ -836,6 +847,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   // 从工作流页“加定时计划”跳过来时，预选目标并清空选中计划。
   useEffect(() => {
     if (!presetTargetId) return;
+    setDetailRequested(true);
     setSelectedId('');
     setStoredId('');
     setEditMode(true);
@@ -856,6 +868,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   }, [presetTargetId]);
 
   function beginNew() {
+    setDetailRequested(true);
     setSelectedId('');
     setStoredId('');
     setError('');
@@ -886,6 +899,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   function beginEdit() {
     if (!selected) return;
     applySchedule(selected);
+    setDetailRequested(true);
     setEditMode(true);
     const preset = selected.preset_id ? presets.find(item => item.id === selected.preset_id) || null : null;
     if (!preset) return;
@@ -1299,9 +1313,8 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
     );
   }
 
-  return (
-    <div className="workflow-page">
-      <PageHeader title="定时计划" />
+  const navigationHeader = <>
+      <PageHeader title="定时任务" />
       {showSummary ? (
         <section className="workflow-summary" aria-label="定时计划概览">
           <div><CalendarClock size={18} /><span><small>任务总数</small><strong>{totalSchedules}</strong></span></div>
@@ -1310,7 +1323,11 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
           <div className={failedCount ? 'attention' : ''}><CircleAlert size={18} /><span><small>上次失败</small><strong>{failedCount}</strong></span></div>
         </section>
       ) : null}
-      <div className="workflow-layout">
+  </>;
+  return (
+    <div className={`workflow-page${shellLayout ? ' region-workspace-page' : ''}`}>
+      {!shellLayout ? navigationHeader : null}
+      <WorkflowSplitView sidebarRegion={shellLayout ? 'schedules' : undefined} navigationHeader={navigationHeader} detailRequested={detailRequested} onReturnToList={() => setDetailRequested(false)}>
         <section className="card workflow-list-panel">
           <div className="card-header">
             <strong>全部计划</strong>
@@ -1346,7 +1363,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                 <button
                   type="button"
                   className={liveState ? 'is-live' : ''}
-                  onClick={() => applySchedule(item)}
+                  onClick={() => { setDetailRequested(true); applySchedule(item); }}
                 >
                   <span className="workflow-list-mark"><CalendarClock size={16} /></span>
                   <span>
@@ -1929,6 +1946,10 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                   <div><span>{selected.kind === 'mission' ? '上次触发' : '上次执行'}</span><strong>{formatStamp(selected.last_run_at)}</strong></div>
                   <div><span>上次结果</span><strong>{lastResultLabel(selected)}</strong></div>
                 </div>
+                {selected.kind === 'workflow' && (onOpenWorkflow || (onOpenWorkflowRun && selected.last_run_id)) ? <div className="schedule-actions">
+                  {onOpenWorkflow ? <button type="button" className="btn" onClick={() => onOpenWorkflow(selected.target_id)}>打开工作流</button> : null}
+                  {onOpenWorkflowRun && selected.last_run_id ? <button type="button" className="btn" onClick={() => onOpenWorkflowRun(selected.last_run_id)}>查看上次运行</button> : null}
+                </div> : null}
                 {selected.kind === 'skill' && selected.last_run_id ? (
                   <div className="schedule-actions">
                     <button type="button" className="btn" onClick={() => void onRevealSkillRun(selected.last_run_id)}>
@@ -1944,11 +1965,11 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
             ) : null}
             {!editMode && selected?.kind === 'mission' ? (
               <>
-                {!requiresUpgrade ? <ScheduleAuthorizationPanel key={selected.id} schedule={selected} onLoadHistory={onLoadMissionHistory}
+                {!requiresUpgrade ? <ScheduleAuthorizationPanel visible={active} key={selected.id} schedule={selected} onLoadHistory={onLoadMissionHistory}
                   onLoadScheduleAuthorization={onLoadScheduleAuthorization} onRequestScheduleAuthorization={onRequestScheduleAuthorization}
                   onEnableScheduleAuthorization={onEnableScheduleAuthorization} onRevokeScheduleAuthorization={onRevokeScheduleAuthorization}
                   onOpenApprovals={onOpenApprovals} onChanged={() => { void onLoadSchedules().then(setList); setHistoryRefresh(value => value + 1); }} /> : null}
-                <MissionScheduleHistoryPanel key={`${selected.id}:${historyRefresh}`} id={selected.id} refresh={historyRefresh} onLoad={onLoadMissionHistory} onOpen={onOpenMission} canTrigger={!requiresUpgrade} />
+                <MissionScheduleHistoryPanel visible={active} key={`${selected.id}:${historyRefresh}`} id={selected.id} refresh={historyRefresh} onLoad={onLoadMissionHistory} onOpen={onOpenMission} canTrigger={!requiresUpgrade} />
               </>
             ) : null}
             {!editMode && selected?.kind === 'skill' ? (
@@ -2002,7 +2023,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
             </div>
           ) : null}
         </section>
-      </div>
+      </WorkflowSplitView>
       {/* 站内确认弹窗：和工作流详情「移除工作流」同一套 .modal，标题说清动作，
           说明写清后果。原生 confirm 不在这里出现。 */}
       {pendingConfirm ? (

@@ -5,8 +5,99 @@ use super::events::{native_item_id, SessionRuntimeEvent};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub(crate) const CONTEXT_USAGE_EVENT: &str = "context.usage";
+pub(crate) const COMPACTION_STARTED: &str = "context.compaction.started";
+pub(crate) const COMPACTION_COMPLETED: &str = "context.compaction.completed";
+
 fn text(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
+}
+
+fn safe_model_label(value: &str) -> bool {
+    value.len() <= 80
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        && !value.starts_with("sk-")
+}
+
+pub(crate) fn valid_failure(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    let status = value["http_status"].as_u64();
+    match value["kind"].as_str() {
+        Some("model_unavailable") => {
+            status == Some(404)
+                && match fields.get("model") {
+                    Some(model) => {
+                        fields.len() == 3 && model.as_str().is_some_and(safe_model_label)
+                    }
+                    None => fields.len() == 2,
+                }
+        }
+        Some("route_not_found") => fields.len() == 2 && status == Some(404),
+        Some("image_input_unsupported") => (fields.len() == 1
+            && !fields.contains_key("http_status"))
+            || (fields.len() == 2 && status.is_some_and(|code| matches!(code, 400 | 415 | 422))),
+        Some("http_error") => {
+            fields.len() == 2 && status.is_some_and(|code| (400..=599).contains(&code))
+        }
+        _ => false,
+    }
+}
+
+fn turn_failure(error: &Value) -> Option<Value> {
+    // Persist only a typed HTTP code and a validated model identifier.
+    // The native message/additionalDetails can include URLs, tokens and input.
+    let message = error["message"].as_str().unwrap_or_default();
+    let http_status = error["codexErrorInfo"]["httpConnectionFailed"]["httpStatusCode"]
+        .as_u64()
+        .or_else(|| {
+            error["codexErrorInfo"]["responseStreamConnectionFailed"]["httpStatusCode"].as_u64()
+        })
+        .or_else(|| {
+            message
+                .strip_prefix("unexpected status ")
+                .and_then(|part| part.split_whitespace().next()?.parse().ok())
+        })
+        .filter(|code| (400..=599).contains(code));
+    let native_error = message.find('{').and_then(|start| {
+        serde_json::Deserializer::from_str(&message[start..])
+            .into_iter::<Value>().next()?.ok()
+    });
+    if native_error.as_ref().is_some_and(|error| {
+        super::codex_images::definite_rejection(http_status.map(|status| status as u16), error)
+    }) {
+        // Some Codex versions retain the structured error body without the
+        // HTTP status. Preserve that distinction in the ledger.
+        return Some(match http_status {
+            Some(status) => json!({"kind":"image_input_unsupported","http_status":status}),
+            None => json!({"kind":"image_input_unsupported"}),
+        });
+    }
+    let http_status = http_status?;
+    if http_status == 404 && message.contains(crate::session_service::service_routes::UPSTREAM_NOT_FOUND) {
+        return Some(json!({"kind":"route_not_found","http_status":404}));
+    }
+    let model = (http_status == 404)
+        .then(|| {
+            let (_, rest) = message.split_once("Model \"")?;
+            let (identifier, rest) = rest.split_once('"')?;
+            rest.starts_with(" is not supported").then_some(identifier)
+        })
+        .flatten();
+    Some(match model {
+        Some(model) if safe_model_label(model) => {
+            json!({"kind":"model_unavailable","http_status":http_status,"model":model})
+        }
+        Some(_) => json!({"kind":"model_unavailable","http_status":http_status}),
+        None => json!({"kind":"http_error","http_status":http_status}),
+    })
 }
 
 fn observation(
@@ -48,7 +139,11 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
         .unwrap_or_default();
     if !matches!(
         method,
-        "turn/started" | "turn/completed" | "item/started" | "item/completed"
+        "turn/started"
+            | "turn/completed"
+            | "item/started"
+            | "item/completed"
+            | "thread/tokenUsage/updated"
     ) {
         return Ok(None);
     }
@@ -67,6 +162,21 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                 .and_then(Value::as_str)
         })
         .ok_or("CODEX_EVENT_INVALID")?;
+    if method == "thread/tokenUsage/updated" {
+        let usage = &params["tokenUsage"];
+        let bounded_tokens = |value: &Value| {
+            value
+                .as_u64()
+                .filter(|number| *number <= 9_007_199_254_740_991)
+        };
+        let Some(used) = bounded_tokens(&usage["last"]["totalTokens"]) else {
+            return Ok(None);
+        };
+        let window = bounded_tokens(&usage["modelContextWindow"]).filter(|number| *number > 0);
+        let payload = json!({"used_tokens":used,"window_tokens":window});
+        let identity = payload.to_string();
+        return observation(native, turn, CONTEXT_USAGE_EVENT, &identity, payload).map(Some);
+    }
     let mut content = String::new();
     let mut label = String::new();
     let mut outcome = String::new();
@@ -106,17 +216,43 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                 .ok_or("CODEX_EVENT_INVALID")?;
             let completed = method == "item/completed";
             let kind = match item_type {
+                "contextCompaction" if completed => COMPACTION_COMPLETED,
+                "contextCompaction" => COMPACTION_STARTED,
                 "userMessage" if completed => {
                     let parts = item.get("content").and_then(Value::as_array);
-                    content = item
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-                        .filter_map(|part| part.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let mut visible_content = String::new();
+                    for part in parts.into_iter().flatten() {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                    if !visible_content.is_empty() {
+                                        visible_content.push('\n');
+                                    }
+                                    visible_content.push_str(text);
+                                }
+                            }
+                            Some("skill") => {
+                                if let Some(name) = part
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|name| super::codex_skills::valid_skill_name(name))
+                                {
+                                    if !visible_content.is_empty()
+                                        && !visible_content
+                                            .chars()
+                                            .last()
+                                            .is_some_and(char::is_whitespace)
+                                    {
+                                        visible_content.push(' ');
+                                    }
+                                    visible_content.push('$');
+                                    visible_content.push_str(name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    content = visible_content;
                     request_id = item.get("clientId").and_then(Value::as_str).filter(|id| {
                         !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
                     });
@@ -187,6 +323,11 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
     };
     let mut payload =
         json!({"content":text(&content,64*1024),"label":text(&label,240),"outcome":outcome});
+    if kind == "turn.failed" {
+        if let Some(diagnostic) = turn_failure(&params["turn"]["error"]) {
+            payload["failure"] = diagnostic;
+        }
+    }
     if image_count > 0 {
         // Native rollout payloads can contain image URLs or data URIs. Persist
         // only their count in the managed ledger.
@@ -244,7 +385,9 @@ pub(super) fn history(thread: &Value) -> Result<Vec<SessionRuntimeEvent>, String
             for method in ["item/started", "item/completed"] {
                 if method == "item/completed" {
                     let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-                    if kind == "agentMessage" && turn["status"] == "inProgress" {
+                    if (kind == "agentMessage" && turn["status"] == "inProgress")
+                        || (kind == "contextCompaction" && turn["status"] != "completed")
+                    {
                         continue;
                     }
                     if matches!(
@@ -308,6 +451,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_failure_projection_discards_urls_and_credentials() {
+        for model in [
+            "https://fixture.invalid/token",
+            "sk-fixture-token",
+            "gpt-6-luna",
+        ] {
+            let error = json!({
+                "message":format!("unexpected status 404 Not Found: Model \"{model}\" is not supported by any configured account in this group"),
+                "additionalDetails":"private input and bearer token"
+            });
+            let diagnostic = turn_failure(&error).unwrap();
+            assert!(valid_failure(&diagnostic));
+            assert_eq!(diagnostic["kind"], "model_unavailable");
+            if model == "gpt-6-luna" {
+                assert_eq!(diagnostic["model"], model);
+            } else {
+                assert!(diagnostic.get("model").is_none());
+            }
+            assert!(!diagnostic.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn conversation_service_404_preserves_upstream_status_without_route_credentials() {
+        let diagnostic = turn_failure(&json!({
+            "message": format!("unexpected status 404 Not Found: {}, url: http://127.0.0.1:1234/v1/responses",
+                crate::session_service::service_routes::UPSTREAM_NOT_FOUND),
+            "additionalDetails":"private fixture"
+        })).unwrap();
+        assert_eq!(diagnostic, json!({"kind":"route_not_found","http_status":404}));
+        assert!(valid_failure(&diagnostic));
+    }
+
+    #[test]
+    fn context_usage_records_latest_window_without_cumulative_or_private_fields() {
+        let mut frame = json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"thread-1","turnId":"turn-1",
+            "tokenUsage":{"last":{"totalTokens":9000},"total":{"totalTokens":91000},"modelContextWindow":128000}
+        }});
+        let event = project(&frame).unwrap().unwrap();
+        assert_eq!(event.event_type, CONTEXT_USAGE_EVENT);
+        assert_eq!(
+            event.payload,
+            json!({"used_tokens":9000,"window_tokens":128000})
+        );
+        assert_eq!(
+            project(&frame).unwrap().unwrap().provider_event_id,
+            event.provider_event_id
+        );
+        frame["params"]["tokenUsage"]["modelContextWindow"] = Value::Null;
+        let next = project(&frame).unwrap().unwrap();
+        assert_eq!(next.payload["window_tokens"], Value::Null);
+        assert_ne!(next.provider_event_id, event.provider_event_id);
+        frame["params"]["tokenUsage"]["last"]["totalTokens"] = json!(-1);
+        assert!(project(&frame).unwrap().is_none());
+    }
+
+    #[test]
     fn notification_and_snapshot_events_have_identical_safe_identity_without_private_fields() {
         let item = json!({"type":"agentMessage","id":"item-1","text":"visible answer","phase":"final_answer","private":"DO_NOT_STORE"});
         let notification = json!({"method":"item/completed","params":{"threadId":"native-1","turnId":"turn-1","item":item,"completedAtMs":1234}});
@@ -363,6 +564,31 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_image_modality_rejection_gets_recovery_code() {
+        for (status, code, message, expected) in [
+            (400, "unsupported_modality", "This model does not support image input.", "image_input_unsupported"),
+            (422, "image_input_not_supported", "credential-like payload omitted", "image_input_unsupported"),
+            (400, "invalid_image_format", "Invalid image format.", "http_error"),
+            (429, "image_input_not_supported", "Rate limit reached.", "http_error"),
+            (504, "timeout", "Timed out submitting image.", "http_error"),
+        ] {
+            let error = json!({"error":{"code":code,"message":message}});
+            let diagnostic = turn_failure(&json!({
+                "message":format!("unexpected status {status} Error: {error}, url: https://private.invalid/?secret=key")
+            })).unwrap();
+            assert_eq!(diagnostic, json!({"kind":expected,"http_status":status}));
+            assert!(valid_failure(&diagnostic));
+        }
+        let body = json!({"type":"error","error":{"code":"himind_image_input_unsupported",
+            "message":crate::session_service::service_routes::IMAGE_NOT_SUPPORTED}});
+        let diagnostic = turn_failure(&json!({"message":body.to_string(),"codexErrorInfo":"other"})).unwrap();
+        assert_eq!(diagnostic, json!({"kind":"image_input_unsupported"}));
+        assert!(valid_failure(&diagnostic));
+        let direct = json!({"error":{"code":"unsupported_modality","message":"This model does not support image input."}});
+        assert_eq!(turn_failure(&json!({"message":direct.to_string(),"codexErrorInfo":"other"})), Some(diagnostic));
+    }
+
+    #[test]
     fn user_image_events_keep_count_without_persisting_pixels() {
         let pixels = "data:image/png;base64,PRIVATE_TEST_PIXELS";
         let notification = json!({"method":"item/completed","params":{"threadId":"native-1","turnId":"turn-image","item":{
@@ -378,5 +604,20 @@ mod tests {
         let saved = serde_json::to_string(&event).unwrap();
         assert!(!saved.contains(pixels));
         assert!(!saved.contains("base64"));
+    }
+
+    #[test]
+    fn user_skill_events_keep_the_skill_token_without_persisting_its_path() {
+        let notification = json!({"method":"item/completed","params":{"threadId":"native-1","turnId":"turn-skill","item":{
+            "type":"userMessage","id":"user-skill","clientId":"hm-skill-1","content":[
+                {"type":"text","text":"Review this "},
+                {"type":"skill","name":"review","path":"C:/private/.agents/skills/review/SKILL.md"}
+            ]
+        }}});
+        let event = project(&notification).unwrap().unwrap();
+        assert_eq!(event.payload["content"], "Review this $review");
+        assert!(!serde_json::to_string(&event)
+            .unwrap()
+            .contains("C:/private"));
     }
 }

@@ -13,7 +13,7 @@
 .installed-page > .extension-search-toolbar { flex: 0 0 auto; }
 .installed-tabs { min-width: 0; max-width: 100%; flex-shrink: 0; overflow-x: auto; overflow-y: hidden; padding-bottom: 1px; }
 .installed-tabs > button { flex: 0 0 auto; }
-.development-toolbar > .extension-search-toolbar { flex: 1 0 100%; }
+.development-toolbar > .extension-search-toolbar { flex: 0 0 auto; width: 100%; }
 .market-kind-bar:has(> .extension-search-toolbar) { flex-direction: column; align-items: stretch; overflow: hidden; }
 .market-kind-bar:has(> .extension-search-toolbar) > .market-kind-tabs { flex: 0 0 auto; min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; padding-bottom: 1px; }
 .market-kind-bar > .extension-search-toolbar { padding-block: var(--space-2); }

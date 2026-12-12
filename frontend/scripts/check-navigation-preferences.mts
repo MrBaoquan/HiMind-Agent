@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import { CORE_GLOBAL_ENTRIES, DEFAULT_GLOBAL_PINS, normalizeGlobalPins, normalizeProjectSections, removeProjectSection } from '../src/navigationPreferences.ts';
+assert.deepEqual(normalizeGlobalPins(null), DEFAULT_GLOBAL_PINS);
+assert.deepEqual(normalizeGlobalPins([]), [], 'explicitly empty pins must survive upgrade');
+assert.deepEqual(CORE_GLOBAL_ENTRIES, ['builtin-ai','schedules','workflows']);
+assert.deepEqual(normalizeGlobalPins(['workflows','schedules','installed']), ['installed'], 'upgrade removes core destinations from customizable pins');
+assert.deepEqual(normalizeGlobalPins(['workflows','workflows','alien','builtin-ai','settings','personal-chat']), ['personal-chat']);
+const sections=normalizeProjectSections({sections:[{id:'a',name:'  测试  分区 ',collapsed:true},{id:'a',name:'重复ID'},{id:'b',name:'测试 分区'},{id:'c',name:'交付'}],assignments:{project:'a',other:'c',stale:'missing'}});
+assert.deepEqual(sections,{sections:[{id:'a',name:'测试 分区',collapsed:true},{id:'c',name:'交付',collapsed:false}],assignments:{project:'a',other:'c'}});
+assert.deepEqual(removeProjectSection(sections,'a'),{sections:[{id:'c',name:'交付',collapsed:false}],assignments:{other:'c'}});
+assert.equal(sections.assignments.project,'a','removal must not mutate the previous snapshot');
+console.log('Navigation preferences: 8 normalization/migration/non-destructive-removal cases passed');

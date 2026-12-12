@@ -179,6 +179,7 @@ pub(crate) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         distribution_update_signature_algorithm: String::new(),
     }));
     let gateway = CapabilityGateway::new(options, worker_status);
+    let _conversation_worker = crate::app::conversation_worker::start(gateway.clone(), false)?;
     let (line_tx, line_rx) = mpsc::sync_channel::<io::Result<String>>(MCP_INPUT_QUEUE_CAPACITY);
     thread::spawn(move || {
         let stdin = io::stdin();

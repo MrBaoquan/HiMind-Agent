@@ -68,9 +68,10 @@ impl Launch {
                 return Err("SESSION_EXECUTOR_BINDING_CONFLICT".into());
             }
         }
-        let version =
+        let version_output =
             crate::runtime::process::verify_command(executable.path().as_os_str(), &["--version"])
                 .map_err(|_| "CODEX_RUNTIME_UNAVAILABLE")?;
+        let version = reported_cli_version(&version_output);
         executable
             .validate()
             .map_err(|_| "SESSION_EXECUTOR_EXECUTABLE_CHANGED")?;
@@ -156,5 +157,32 @@ impl Launch {
             event.payload["executor_launch"] =
                 serde_json::json!({"pid":self.pid,"observed_at":self.observed_at});
         }
+    }
+}
+
+fn reported_cli_version(output: &str) -> String {
+    // The shared preflight joins stdout and stderr. Native CLI warnings can
+    // contain paths and vary between launches, so keep the CLI version line.
+    output
+        .lines()
+        .find(|line| {
+            line.strip_prefix("codex-cli ")
+                .is_some_and(|version| semver::Version::parse(version).is_ok())
+        })
+        .unwrap_or(output)
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reported_cli_version;
+
+    #[test]
+    fn codex_launch_version_excludes_stderr_and_keeps_existing_identity() {
+        let version = "codex-cli 0.171.0-alpha.13.2";
+        let warning = "WARNING: could not create PATH aliases";
+        assert_eq!(reported_cli_version(version), version);
+        assert_eq!(reported_cli_version(&format!("{version}\n{warning}")), version);
+        assert_eq!(reported_cli_version("v22.18.0"), "v22.18.0");
     }
 }

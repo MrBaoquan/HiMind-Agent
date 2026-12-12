@@ -3,6 +3,10 @@ import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type { CatalogView } from '../pages/mcpCatalogView';
 import type { NativeAbandonOutcome, NativeAbandonRequest, NativeTakeoverRequest, NativeExecutorEvents } from './missionNativeAttempt';
 import type { ManagedExecutorBinding } from './managedSessions';
+import type { ConversationWorkSnapshot } from '../work/conversationActions';
+import type { ConversationActionTarget } from '../work/requestLocation';
+import type { WorkConversationReader } from '../work/catalogPagination';
+import type { ResultLinksSnapshot } from '../work/results';
 
 // Only the host approval wrapper's target JSON may select a review.
 // Paths and nested/caller-supplied review references are never used.
@@ -3182,7 +3186,7 @@ export type ExtensionWorkspaceSettings = {
     error: string;
 };
 
-export type BuiltinAiWorkspaceTarget = { kind: 'project'; projectId: string; name: string; path: string } | { kind: 'extension-workspace'; name: string; path: string } | null;
+export type BuiltinAiWorkspaceTarget = { kind: 'project'; projectId: string; name: string; path: string; sessionId?: string; action?: ConversationActionTarget } | { kind: 'extension-workspace'; name: string; path: string } | null;
 
 /**
  * 「扩展开发」里的一行工作区。`available=false` 表示登记过但目录当前不可用，
@@ -4158,6 +4162,9 @@ export const agentApi = {
     setAgentMode: (mode: AgentModeSettings['mode']) => invoke<AgentModeSettings>('set_agent_mode', { mode }),
     taskHistory: (limit = 50) => invoke<AgentTaskHistoryItem[]>('get_agent_task_history', { limit }),
     localActivity: (limit = 60) => invoke<AgentActivityItem[]>('list_local_activity', { limit }),
+    workActionsSnapshot: (session_ids: string[]) => invoke<ConversationWorkSnapshot>('get_work_actions_snapshot', { input: { session_ids } }),
+    workConversationsPage: ((input) => invoke('get_work_conversations_page', { input })) as WorkConversationReader,
+    workResultLinks: () => invoke<ResultLinksSnapshot>('get_work_result_links_snapshot', { input: { limit: 1000 } }),
     listMissionExecutionOptions: () => invoke<MissionExecutionOption[]>('list_mission_execution_options'),
     updateMissionTaskExecution: (missionId: string, taskId: string, expectedPlanSha256: string, execution: MissionTaskSpec['execution']) =>
         invoke<MissionView>('update_mission_task_execution', { missionId, taskId, expectedPlanSha256, execution }),
@@ -4591,7 +4598,7 @@ export const agentApi = {
     openFolder: (path: string) => invoke('open_folder', { path }),
     /// 设置窗口的定位由「面板 + 条目 + 页签」三段组成：条目不适用时传空，
     /// 旧键位（remote / skills / logs……）后端原样透传，由前端统一映射。
-    openSettingsWindow: (panel: 'settings' | 'ai' | 'logs' = 'settings', section?: string, tab?: string, aiTab?: 'mcp' | 'services' | 'gateway' | 'routes' | 'acp') => invoke('open_settings_window', { panel, section, tab, aiTab }),
+    openSettingsWindow: (panel: 'settings' | 'ai' | 'logs' = 'settings', section?: string, tab?: string, aiTab?: 'mcp' | 'services' | 'gateway' | 'routes' | 'acp', field?: string) => invoke('open_settings_window', { panel, section, tab, aiTab, field }),
     pickWorkspaceDirectory: () => invoke<{ path?: string }>('pick_workspace_directory'),
     installPlugin: (pluginId: string, version?: string, source?: string, artifactId?: string, sha256?: string) => invoke('install_plugin', { pluginId, version, source, artifactId, sha256 }),
     uninstallPlugin: (pluginId: string) => invoke('uninstall_plugin', { pluginId }),

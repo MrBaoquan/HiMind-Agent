@@ -1,0 +1,45 @@
+{
+  "kind": "real-components-fixture-backend",
+  "checks": [
+    "default-pins-custom-pin-unpin-right-click-route-draft-and-reload",
+    "global-pins-cross-window-storage-sync",
+    "flat-child-one-section-create-reassign-rename-collapse-reload-and-section-directory",
+    "remove-membership-and-section-preserve-registry-parent-bindings-and-sessions",
+    "searchable-project-directory-24-per-page-selects-child-without-expanding-tree",
+    "project-and-recent-reference-same-session-stable-identity-draft-and-selection",
+    "pin-and-unpin-change-shortcut-membership-without-removing-project-rows",
+    "project-collapse-preserves-front-end-cache-without-requery",
+    "full-project-history-page-replacement-search-and-original-session-open",
+    "more-menu-and-pin-actions-fit-desktop-and-narrow-windows",
+    "all-business-pins-scroll-without-hiding-more-settings-or-account",
+    "storage-failure-keeps-current-pins-and-displays-retryable-feedback"
+  ],
+  "matrix": [
+    {
+      "width": 1280,
+      "overflow": false
+    },
+    {
+      "width": 760,
+      "overflow": false
+    },
+    {
+      "width": 360,
+      "overflow": false
+    }
+  ],
+  "inputs": {
+    "src/components/Shell.tsx": "8ec16a2a10f270cccaebf389abdaf69b2bb12e738934b7dad25a601e3d42d73c",
+    "src/components/GlobalNavigationRail.tsx": "ab3489d77deb80dde553769b1f810bda466774f91794c62ae2c829371e116cfb",
+    "src/components/useNavigationPreference.ts": "66c7a93cd37b0c95924b006bed1049d8bfb0e2169c7d58ceabcb6d48655b193e",
+    "src/navigationPreferences.ts": "edef7e11379b615051d77fd06aa6e36e248882bbae5dd6c2ee51a79291bcc816",
+    "src/components/ConversationShell.css": "dd41dcf8970ff62352f0f2b15a3cca86fd40e0d7d2cd455db59468f41d82e7a4",
+    "src/pages/ConversationProjectList.tsx": "a566769ef720d4d1150808e12a1fd4f042ec89748e3f905f1574f16f756db990",
+    "src/pages/ConversationHistoryDirectory.tsx": "ebee00b62fe97f373e1539514d30598cd1016a175f36b96dbc6cf4c70f593675",
+    "src/pages/WorkspaceConversationPanel.tsx": "cace780c3e8f5fd6cb2fe3f98ec40fa5629d44d7205a639ff1b57fcb0a7aac01",
+    "src/pages/BuiltinAiProjectConversations.tsx": "27ddefba22fd0178e0537ba909dfe0a0481c673b828768eb721710f8a236b85e",
+    "scripts/fixtures/workspace-conversation.tsx": "f5c317881dbe244ef9fcde00494987073201be7782b88598468ecfbc97268179",
+    "scripts/check-navigation-personalization.browser.mjs": "36c29ce37a85db8b64b92041fe2a027e92152f6724ca50ff61db64c1a1673aaa"
+  },
+  "errors": []
+}

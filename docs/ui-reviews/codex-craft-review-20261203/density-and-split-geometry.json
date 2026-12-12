@@ -1,0 +1,101 @@
+[
+  {
+    "density": "compact",
+    "controls": [
+      {
+        "selector": ".conversation-main-actions > button",
+        "h": 36,
+        "w": 235,
+        "font": "13px",
+        "radius": "8px"
+      },
+      {
+        "selector": ".conversation-project-row",
+        "h": 32,
+        "w": 243,
+        "font": "13px",
+        "radius": "5px"
+      },
+      {
+        "selector": ".conversation-session-item",
+        "h": 36,
+        "w": 243,
+        "font": "13px",
+        "radius": "8px"
+      },
+      {
+        "selector": ".workspace-conversation-composer-card",
+        "h": 89,
+        "w": 720,
+        "font": "13px",
+        "radius": "10px"
+      }
+    ]
+  },
+  {
+    "density": "comfortable",
+    "controls": [
+      {
+        "selector": ".conversation-main-actions > button",
+        "h": 36,
+        "w": 235,
+        "font": "13px",
+        "radius": "8px"
+      },
+      {
+        "selector": ".conversation-project-row",
+        "h": 32,
+        "w": 243,
+        "font": "13px",
+        "radius": "5px"
+      },
+      {
+        "selector": ".conversation-session-item",
+        "h": 36,
+        "w": 243,
+        "font": "13px",
+        "radius": "8px"
+      },
+      {
+        "selector": ".workspace-conversation-composer-card",
+        "h": 89,
+        "w": 720,
+        "font": "13px",
+        "radius": "10px"
+      }
+    ]
+  },
+  {
+    "scenario": "tools-1024-settled",
+    "controls": [
+      {
+        "selector": ".workspace-conversation",
+        "x": 260,
+        "y": 84,
+        "w": 400,
+        "h": 676
+      },
+      {
+        "selector": ".conversation-result-panel",
+        "x": 660,
+        "y": 84,
+        "w": 364,
+        "h": 676
+      },
+      {
+        "selector": ".workspace-conversation-compose",
+        "x": 290,
+        "y": 647,
+        "w": 340,
+        "h": 113
+      },
+      {
+        "selector": ".workspace-conversation-composer-card",
+        "x": 290,
+        "y": 656,
+        "w": 340,
+        "h": 89
+      }
+    ]
+  }
+]

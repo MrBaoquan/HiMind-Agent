@@ -24,6 +24,8 @@ pub(crate) enum Feature {
     ToolHistory,
     UnsupportedTools,
     NamespaceTools,
+    UserImageAccepted,
+    UserImageUnsupported,
 }
 
 impl Feature {
@@ -34,6 +36,8 @@ impl Feature {
             "tool_history" => Self::ToolHistory,
             "unsupported_tools" => Self::UnsupportedTools,
             "namespace_tools" => Self::NamespaceTools,
+            "user_image_accepted" => Self::UserImageAccepted,
+            "user_image_unsupported" => Self::UserImageUnsupported,
             _ => return None,
         })
     }
@@ -45,6 +49,8 @@ impl Feature {
             Self::ToolHistory => "tool_history",
             Self::UnsupportedTools => "unsupported_tools",
             Self::NamespaceTools => "namespace_tools",
+            Self::UserImageAccepted => "user_image_accepted",
+            Self::UserImageUnsupported => "user_image_unsupported",
         }
     }
 }
@@ -145,6 +151,14 @@ pub(crate) fn record_success_at(
     let _lease = super::atomic_file::lock(path)?;
     let mut store = read_locked(path)?;
     store.schema_version = SCHEMA_VERSION;
+    let opposite = match feature {
+        Feature::UserImageAccepted => Some(Feature::UserImageUnsupported),
+        Feature::UserImageUnsupported => Some(Feature::UserImageAccepted),
+        _ => None,
+    };
+    if let Some(opposite) = opposite {
+        store.observations.remove(&observation_key(provider, protocol, opposite.as_str()));
+    }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let item = store
         .observations
@@ -170,6 +184,14 @@ pub(crate) fn record_success_at(
 }
 
 impl Snapshot {
+    pub(crate) fn user_image_support(&self, provider: &str, protocol: &str) -> Option<bool> {
+        [Feature::UserImageUnsupported, Feature::UserImageAccepted]
+            .into_iter()
+            .find(|feature| self.observations.get(&observation_key(provider, protocol, feature.as_str()))
+                .is_some_and(|observation| observation.successes > 0 && observation_is_recent(&observation.last_seen)))
+            .map(|feature| matches!(feature, Feature::UserImageAccepted))
+    }
+
     pub(crate) fn observed_features(&self, provider: &str, protocol: &str) -> Vec<String> {
         self.observations
             .values()

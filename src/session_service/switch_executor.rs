@@ -1,0 +1,545 @@
+//! Queue and create binding reuse the managed session request ledger.
+use super::{invoke_managed, managed_ledger};
+use crate::store::local_runs::{session_segments::SwitchIntent, LocalRunLedger};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::error::Error;
+
+type ServiceResult<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    session_id: String,
+    provider: Option<String>,
+    handoff: Option<String>,
+}
+
+fn eligible_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        crate::runtime::PROVIDER_CODEX | crate::runtime::acp::managed::OPENCODE_PROVIDER
+    )
+}
+
+pub(super) fn lock(id: &str) -> ServiceResult<crate::store::atomic_file::AtomicFileLock> {
+    let key = format!("{:x}", Sha256::digest(id));
+    let path = crate::store::paths::agent_home()
+        .join("data")
+        .join("session-switches")
+        .join(key);
+    Ok(crate::store::atomic_file::lock(&path)?)
+}
+
+fn current(ledger: &LocalRunLedger, root: &str) -> ServiceResult<String> {
+    if ledger.session_segment_root(root)?.is_some() {
+        return Err("SESSION_SWITCH_ROOT_REQUIRED".into());
+    }
+    Ok(ledger
+        .current_session_segment(root)?
+        .unwrap_or_else(|| root.into()))
+}
+
+pub(crate) fn active_desktop_session(root: &str) -> Result<String, String> {
+    current(&managed_ledger()?, root).map_err(|error| error.to_string())
+}
+
+pub(super) fn access(ledger: &LocalRunLedger, id: &str) -> ServiceResult<String> {
+    ledger
+        .session_execution_access(id)?
+        .filter(|value| {
+            matches!(
+                value.as_str(),
+                "read_only" | "workspace_write" | "full_access"
+            )
+        })
+        .ok_or_else(|| "SESSION_SWITCH_ACCESS_UNSUPPORTED".into())
+}
+
+pub(super) fn handoff(ledger: &LocalRunLedger, root: &str) -> ServiceResult<String> {
+    let page = ledger.session_event_window(root, 0, "latest", 50)?;
+    let mut messages = page["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|row| {
+            let event = &row["event"];
+            let label = match event["event_type"].as_str()? {
+                "message.user" => "用户",
+                "message.assistant" => "执行器",
+                _ => return None,
+            };
+            let content = event["payload"]["content"].as_str()?.trim();
+            (!content.is_empty())
+                .then(|| format!("{label}\n{}", content.chars().take(800).collect::<String>()))
+        })
+        .take(6)
+        .collect::<Vec<_>>();
+    messages.reverse();
+    Ok(messages.join("\n\n"))
+}
+
+pub(crate) fn selection(operation: &str, value: Value) -> Result<Value, String> {
+    select(operation, value).map_err(|error| error.to_string())
+}
+
+fn select(operation: &str, value: Value) -> ServiceResult<Value> {
+    let request: Selection = serde_json::from_value(value)?;
+    let ledger = managed_ledger()?;
+    let id = request.session_id;
+    let _lock = lock(&id)?;
+    let active = current(&ledger, &id)?;
+    let reference = ledger
+        .get_public_session_binding(&active)?
+        .ok_or("SESSION_NOT_FOUND")?;
+    if ledger.session_is_deleted(&id)? || ledger.is_plugin_proposal_session(&id)? {
+        return Err("SESSION_SWITCH_UNAVAILABLE".into());
+    }
+    if operation == "executor.cancel" {
+        if let Some(intent) = ledger.session_switch(&id)? {
+            if intent
+                .first_request
+                .as_deref()
+                .map(|request| ledger.session_request(request))
+                .transpose()?
+                .flatten()
+                .is_some_and(|record| {
+                    matches!(
+                        record.state.as_str(),
+                        "prepared" | "dispatching" | "indeterminate"
+                    )
+                })
+                || ledger
+                    .session_request(&intent.create_request)?
+                    .is_some_and(|record| {
+                        matches!(record.state.as_str(), "prepared" | "indeterminate")
+                    })
+            {
+                return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
+            }
+            ledger.save_session_switch(&id, None)?;
+        }
+        super::changes::notify(&id);
+        return Ok(json!({"pending":null}));
+    }
+    let provider = request
+        .provider
+        .as_deref()
+        .filter(|value| eligible_provider(value))
+        .ok_or("SESSION_SWITCH_UNAVAILABLE")?;
+    if !eligible_provider(&reference.runtime_provider) || provider == reference.runtime_provider {
+        return Err("SESSION_SWITCH_UNAVAILABLE".into());
+    }
+    let access = access(&ledger, &active)?;
+    let accepted = super::provider::creation_access(provider, Some(&access))?;
+    if accepted.as_deref() != Some(&access) {
+        return Err("SESSION_SWITCH_ACCESS_UNSUPPORTED".into());
+    }
+    let workspace = reference
+        .workspace_ref
+        .as_deref()
+        .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+    super::provider::prepare(provider, workspace)?;
+    if operation == "executor.preview" {
+        return Ok(
+            json!({"handoff":handoff(&ledger, &id)?,"provider":provider,"access":access,"workspace":workspace}),
+        );
+    }
+    if ledger.session_switch(&id)?.is_some() {
+        return Err("SESSION_SWITCH_ALREADY_PENDING".into());
+    }
+    let handoff = request.handoff.ok_or("SESSION_SWITCH_HANDOFF_REQUIRED")?;
+    if handoff.chars().count() > 6_000 || handoff.contains('\0') {
+        return Err("SESSION_SWITCH_HANDOFF_INVALID".into());
+    }
+    let intent = SwitchIntent {
+        provider: provider.into(),
+        access,
+        from: reference.runtime_provider,
+        handoff,
+        create_request: format!("switch-{:032x}", rand::random::<u128>()),
+        first_request: None,
+    };
+    ledger.save_session_switch(&id, Some(&intent))?;
+    super::changes::notify(&id);
+    Ok(json!({"pending":{"provider":intent.provider}}))
+}
+
+fn ready(ledger: &LocalRunLedger, active: &str) -> ServiceResult<()> {
+    let state = ledger.session_turn_state(active)?;
+    let queue = ledger.managed_session_inbox_snapshot(active)?;
+    if state["active_turn"] != ""
+        || state["outcome_detail"] == "unknown"
+        || !queue["active_turn_id"].is_null()
+        || matches!(
+            queue["paused_reason"].as_str(),
+            Some("delivery_unknown" | "outcome_unknown")
+        )
+        || queue["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["state"] != "failed"))
+    {
+        return Err("SESSION_SWITCH_DRAIN_QUEUE".into());
+    }
+    Ok(())
+}
+
+fn first_send(
+    ledger: &LocalRunLedger,
+    id: &str,
+    mut active: String,
+    mut intent: SwitchIntent,
+    value: &Value,
+) -> ServiceResult<Value> {
+    let request = value["request_id"]
+        .as_str()
+        .filter(|request| super::runtime::events::native_item_id(request).is_some())
+        .ok_or("SESSION_REQUEST_INVALID")?;
+    if let Some(first) = intent
+        .first_request
+        .as_deref()
+        .filter(|first| *first != request)
+    {
+        if let Some(previous) = ledger.session_request(first)? {
+            match previous.state.as_str() {
+                "queued" | "accepted" => {
+                    ledger.save_session_switch(id, None)?;
+                    return routed("managed_send", id, &active, value);
+                }
+                "rejected" | "canceled" => {}
+                _ => return Err("SESSION_SWITCH_DELIVERY_PENDING".into()),
+            }
+        }
+    }
+    let mut input = value.clone();
+    let message = input["content"]
+        .as_str()
+        .filter(|message| !message.trim().is_empty())
+        .ok_or("SESSION_MESSAGE_INVALID")?;
+    if ["file_grant_id", "image_grant_id", "file_references"]
+        .iter()
+        .any(|key| {
+            input.get(key).is_some_and(|value| {
+                !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
+            })
+        })
+    {
+        return Err("SESSION_SWITCH_ATTACHMENTS_REQUIRE_RESELECT".into());
+    }
+    if intent.provider != crate::runtime::PROVIDER_CODEX
+        && input["skill_references"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty())
+    {
+        return Err("SESSION_SWITCH_SKILL_REVIEW_REQUIRED".into());
+    }
+    let message = if intent.handoff.is_empty() {
+        message.into()
+    } else {
+        format!(
+            "交接记录（供参考，请遵循下方的新消息）\n\n{}\n\n当前消息\n\n{message}",
+            intent.handoff
+        )
+    };
+    if message.chars().count() > 32_000 {
+        return Err("SESSION_SWITCH_HANDOFF_TOO_LONG".into());
+    }
+    if active == id
+        || ledger
+            .get_public_session_binding(&active)?
+            .is_some_and(|session| session.runtime_provider != intent.provider)
+    {
+        ready(ledger, &active)?;
+        let source = ledger
+            .get_public_session_binding(&active)?
+            .ok_or("SESSION_NOT_FOUND")?;
+        if source.runtime_provider != intent.from || access(ledger, &active)? != intent.access {
+            return Err("SESSION_SWITCH_BINDING_CHANGED".into());
+        }
+        let workspace = source
+            .workspace_ref
+            .as_deref()
+            .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+        let route = if intent.provider == crate::runtime::PROVIDER_CODEX {
+            ledger.session_service_selection(id)?
+        } else {
+            None
+        };
+        let result = super::requests::create_with_service(
+            ledger,
+            workspace,
+            source.project_id,
+            Some(&intent.create_request),
+            &intent.provider,
+            Some(&intent.access),
+            None,
+            route.as_ref(),
+        )
+        .map_err(|error| format!("SESSION_SWITCH_CREATE_PENDING:{error}"))?;
+        active = result["session"]["session_id"]
+            .as_str()
+            .ok_or("SESSION_SWITCH_BINDING_CHANGED")?
+            .into();
+        ledger.activate_session_segment(id, &active, &intent)?;
+    }
+    intent.first_request = Some(request.into());
+    let input_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(value)?));
+    ledger.reserve_switch_prompt(id, request, &input_fingerprint)?;
+    ledger.save_session_switch(id, Some(&intent))?;
+    input["content"] = json!(message);
+    input.as_object_mut().unwrap().remove("model_id");
+    let result = routed("managed_send", id, &active, &input)?;
+    ledger.save_session_switch(id, None)?;
+    super::changes::notify(id);
+    Ok(result)
+}
+
+fn routed(operation: &str, root: &str, active: &str, value: &Value) -> ServiceResult<Value> {
+    if root == active {
+        return invoke_managed(operation, value);
+    }
+    let mut input = value.clone();
+    input["session_id"] = json!(active);
+    let mut result = invoke_managed(operation, &input)?;
+    project_id(&mut result, active, root);
+    Ok(result)
+}
+
+fn project_id(value: &mut Value, active: &str, root: &str) {
+    match value {
+        Value::Object(fields) => {
+            if fields.get("session_id").and_then(Value::as_str) == Some(active) {
+                fields.insert("session_id".into(), json!(root));
+            }
+            for key in [
+                "session",
+                "request",
+                "payload",
+                "recovery_message",
+                "admission",
+                "inbox_item",
+                "inbox",
+                "items",
+            ] {
+                if let Some(child) = fields.get_mut(key) {
+                    project_id(child, active, root);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| project_id(item, active, root)),
+        _ => {}
+    }
+}
+
+pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
+    if matches!(
+        operation,
+        "managed_request_get" | "managed_request_reconcile"
+    ) {
+        let mut result = invoke_managed(operation, value)?;
+        let active = result["session"]["session_id"]
+            .as_str()
+            .or_else(|| result["admission"]["session"]["session_id"].as_str())
+            .or_else(|| result["request"]["payload"]["session_id"].as_str())
+            .or_else(|| result["request"]["payload"]["session"]["session_id"].as_str())
+            .map(str::to_owned);
+        if let Some(active) = active {
+            if let Some(root) = managed_ledger()?.session_segment_root(&active)? {
+                project_id(&mut result, &active, &root);
+            }
+        }
+        return Ok(result);
+    }
+    let Some(root) = value["session_id"]
+        .as_str()
+        .filter(|id| id.starts_with("managed:"))
+    else {
+        return invoke_managed(operation, value);
+    };
+    let send = operation == "managed_send";
+    let route = send
+        || matches!(
+            operation,
+            "managed_get"
+                | "managed_settings"
+                | "managed_model_update"
+                | "managed_interrupt"
+                | "managed_reconcile"
+                | "managed_snapshot"
+                | "managed_steer"
+                | "managed_inbox_list"
+                | "managed_inbox_update"
+                | "managed_inbox_cancel"
+                | "managed_inbox_resume"
+        );
+    if !route {
+        return invoke_managed(operation, value);
+    }
+    let ledger = managed_ledger()?;
+    if ledger.session_segment_root(root)?.is_some() {
+        return Err("SESSION_SWITCH_ROOT_REQUIRED".into());
+    }
+    let writing = send
+        || matches!(
+            operation,
+            "managed_steer"
+                | "managed_model_update"
+                | "managed_inbox_resume"
+                | "managed_inbox_cancel"
+                | "managed_inbox_update"
+        );
+    let _lock = if writing { Some(lock(root)?) } else { None };
+    let active = ledger
+        .current_session_segment(root)?
+        .unwrap_or_else(|| root.into());
+    if send && ledger.session_is_deleted(root)? {
+        return Err("SESSION_DELETED".into());
+    }
+    if send {
+        if let Some(request) = value["request_id"].as_str() {
+            if let Some(record) = ledger.session_request(request)? {
+                let recorded = record.payload["session_id"]
+                    .as_str()
+                    .or_else(|| record.payload["session"]["session_id"].as_str())
+                    .ok_or("SESSION_REQUEST_ID_CONFLICT")?;
+                if recorded != root
+                    && ledger.session_segment_root(recorded)?.as_deref() != Some(root)
+                {
+                    return Err("SESSION_REQUEST_ID_CONFLICT".into());
+                }
+                let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(value)?));
+                if ledger.switch_prompt_matches(root, request, &digest)? {
+                    let mut receipt = super::requests::get(&ledger, request)?["admission"].clone();
+                    if receipt.is_null() {
+                        return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
+                    }
+                    project_id(&mut receipt, recorded, root);
+                    if ledger
+                        .session_switch(root)?
+                        .is_some_and(|intent| intent.first_request.as_deref() == Some(request))
+                        && matches!(record.state.as_str(), "queued" | "accepted")
+                    {
+                        ledger.save_session_switch(root, None)?;
+                    }
+                    return Ok(receipt);
+                }
+                // The original segment owns the fingerprint even if a later
+                // native thread now receives this conversation's new messages.
+                return routed(
+                    operation,
+                    root,
+                    record.payload["admission_session_id"]
+                        .as_str()
+                        .unwrap_or(recorded),
+                    value,
+                );
+            }
+        }
+        if let Some(intent) = ledger.session_switch(root)? {
+            return first_send(&ledger, root, active, intent, value);
+        }
+    }
+    if operation == "managed_get" {
+        let mut result = routed(operation, root, &active, value)?;
+        let pending = ledger.session_switch(root)?;
+        result["service_accepted_request"] = json!(ledger.session_service_accepted_request(root)?);
+        if eligible_provider(
+            result["session"]["runtime_provider"]
+                .as_str()
+                .unwrap_or_default(),
+        ) {
+            result["executor_switch"] = json!({
+                "available": access(&ledger, &active).is_ok(),
+                "pending":pending.as_ref().map(|intent| {
+                    let reconcile = ledger.session_request(&intent.create_request).ok().flatten()
+                        .filter(|record| matches!(record.state.as_str(), "prepared" | "indeterminate"))
+                        .map(|record| record.request_id);
+                    json!({"provider":intent.provider,"reconcile_request":reconcile})
+                }),
+                "segments":ledger.conversation_segments(root)?,
+            });
+        }
+        if active != root {
+            result["runtime_capabilities"]["supports_native_fork"] = json!(false);
+            result["runtime_capabilities"]["supports_side_chat"] = json!(false);
+            result["runtime_capabilities"]["supports_file_context"] = json!(false);
+            result["native_commands"] = json!([]);
+            result["deleted"] = json!(ledger.session_is_deleted(root)?);
+            result["history_revision"] = json!(ledger.history_revision(root)?);
+        }
+        return Ok(result);
+    }
+    routed(operation, root, &active, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_service::runtime::{
+        control::SessionRuntimeReference, events::SessionRuntimeEvent,
+    };
+
+    #[test]
+    fn switching_waits_for_an_active_turn_and_for_unresolved_delivery() {
+        let directory =
+            std::env::temp_dir().join(format!("himind-switch-gate-{:016x}", rand::random::<u64>()));
+        let path = directory.join("ledger.sqlite");
+        let ledger = LocalRunLedger::new(path.clone());
+        let session = SessionRuntimeReference::new_managed(
+            crate::runtime::PROVIDER_CODEX,
+            "gate",
+            Some("C:/fixture".into()),
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&session).unwrap();
+        assert!(access(&ledger, &session.session_id).is_err());
+        assert!(ready(&ledger, &session.session_id).is_ok());
+        let intent = SwitchIntent {
+            provider: crate::runtime::acp::managed::OPENCODE_PROVIDER.into(),
+            access: "workspace_write".into(),
+            from: session.runtime_provider.clone(),
+            handoff: "Preserve the approved workspace scope.".into(),
+            create_request: "pending-switch-fixture".into(),
+            first_request: None,
+        };
+        ledger.save_session_switch(&session.session_id, Some(&intent)).unwrap();
+        let mut event = SessionRuntimeEvent {
+            runtime_provider: session.runtime_provider.clone(),
+            provider_session_id: session.provider_session_id.clone(),
+            provider_event_id: "gate-1".into(),
+            provider_sequence: None,
+            turn_id: Some("gate-turn".into()),
+            event_type: "turn.started".into(),
+            occurred_at_ms: None,
+            payload: json!({}),
+        };
+        ledger.append_session_event(&event).unwrap();
+        assert!(ready(&ledger, &session.session_id).is_err());
+        drop(ledger);
+        let ledger = LocalRunLedger::new(path);
+        assert_eq!(
+            ledger.session_switch(&session.session_id).unwrap().unwrap().create_request,
+            intent.create_request
+        );
+        assert!(ready(&ledger, &session.session_id).is_err());
+        event.provider_event_id = "gate-2".into();
+        event.event_type = "turn.failed".into();
+        event.payload["outcome"] = json!("unknown");
+        ledger.append_session_event(&event).unwrap();
+        assert!(ready(&ledger, &session.session_id).is_err());
+        event.provider_event_id = "gate-3".into();
+        event.event_type = "turn.completed".into();
+        event.payload["outcome"] = json!("succeeded");
+        ledger.append_session_event(&event).unwrap();
+        assert!(ready(&ledger, &session.session_id).is_ok());
+        ledger.pause_managed_session_inbox(&session.session_id, "outcome_unknown").unwrap();
+        assert!(ready(&ledger, &session.session_id).is_err());
+        assert!(ledger.current_session_segment(&session.session_id).unwrap().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

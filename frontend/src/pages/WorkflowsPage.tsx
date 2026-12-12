@@ -1,12 +1,18 @@
+import { useSecondarySidebar } from '../components/SecondarySidebarContext';
 import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowDown, ArrowLeft, Boxes, CalendarClock, CheckCircle2, ChevronRight, CircleAlert, Clock3, FileText, FolderOpen, GitBranch, KeyRound, MessageCircle, Pin, Play, Plus, RefreshCw, Repeat2, Search, ShieldCheck, Store, Trash2, Upload, Workflow, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
+import { useLayoutEffect } from 'react';
+import { captureWorkflowViewContext, restoreWorkflowViewScroll, type WorkflowViewContext } from '../work/viewContext';
+import { artifactAnchorState, focusResultAnchor } from '../work/resultAnchors';
 import { CredentialFieldsEditor } from '../components/CredentialFieldsEditor';
 import { ExtensionIcon } from '../components/ExtensionIcon';
 import { WorkflowProcessRail } from '../components/WorkflowProcessRail';
+import { WorkflowSplitView } from '../components/WorkflowSplitView';
 import { EmptyState, PageHeader, Pill } from '../components/Common';
+import { ModalSurface } from '../components/ModalSurface';
 import { ThemeBudgetPreview, ThemeMultiSelect, TopicTagsInput } from '../components/WorkflowThemeInputs';
 import { TopicGroupsBudgetPreview, TopicGroupsEditor } from '../components/WorkflowTopicGroups';
 import { agentApi, type AcpRuntimeProfile, type WorkflowCenterSnapshot, type WorkflowLocalRun, type WorkflowPreflight, type WorkflowRunPreset, type WorkflowRunPresetInput, type WorkflowRunSnapshot, type WorkflowRunVerification, type WorkflowStep } from '../services/agentApi';
@@ -47,6 +53,7 @@ import { workflowIssuePresentation } from './workflowIssuePresentation';
 import { workflowActivity } from './workflowActivity';
 
 type WorkflowsPageProps = {
+  active?: boolean;
   snapshot: WorkflowCenterSnapshot | null;
   /**
    * ACP 执行方在「AI 连接 → 运行环境」里由用户命名，运行详情要还这个名字，
@@ -56,17 +63,27 @@ type WorkflowsPageProps = {
   /**
    * 这个页面只服务两件事，两个实例分别承担：
    * - `runs`：工作流页自身，页签在「工作流（有哪些、怎么跑）」和「运行记录（跑成什么样）」之间切换；
-   * - `library`：只渲染能力库（嵌在「我的能力 → 工作流」页签里），页签归容器。
+   * - `library`：只渲染能力库（嵌在「已安装 → 工作流」页签里），页签归容器。
    * 两处共用同一套实现，避免同一份工作流在两个入口里出现两种行为。
    */
   mode: 'runs' | 'library';
   /** 库模式的启动落点：启动后跳到运行记录页签看这次运行。 */
   onOpenRun?: (runId: string) => void;
-  /** 兼容入口：早期版本用它跳「我的能力」，现在页签已经内建，仅保留传参不报错。 */
-  onOpenCapabilities?: () => void;
+  onRunSelectionChange?: (runId: string) => void;
+  initialContext?: WorkflowViewContext;
+  contextRevision?: number;
+  onContextChange?: (context: WorkflowViewContext) => void;
+  onManageInstallation?: (workflowId: string) => void;
   /** 从待处理中心或定时计划跳入时，直接打开指定 Run。 */
   initialRunId?: string;
+  initialArtifactId?: string;
+  initialArtifactSha256?: string;
+  onOpenResults?: (runId: string) => void;
+  initialWorkflowId?: string;
+  onOpenAutomation?: (workflowId: string) => void;
   onBackToTasks?: () => void;
+  onReturnToProject?: () => void;
+  backLabel?: string;
   loading: boolean;
   error: string;
   onRefresh: () => void;
@@ -542,20 +559,42 @@ function withExecutionOverrides(
   return Object.keys(overrides).length ? { execution_overrides: overrides } : {};
 }
 
-export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun, initialRunId = '', onBackToTasks, loading, error, onRefresh, onLoadRun, onVerify, onRevealArtifact, onApprove, onReject, onResume, onCancel, onStart, onPreflight, onSaveCredentialFile, onSaveCredentialSecret, onInstallLocal, onSetEnabled, onRemove, onRemoveDevelopment, onPickDirectory, onOpenExtensions, onInspectPlugins, onScheduleWorkflow, onLoadPresets, onSavePreset, onDeletePreset }: WorkflowsPageProps) {
+export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], mode, onOpenRun, onRunSelectionChange, initialContext, contextRevision = 0, onContextChange, initialRunId = '', initialArtifactId = '', initialArtifactSha256 = '', onOpenResults, initialWorkflowId = '', onOpenAutomation, onManageInstallation, onBackToTasks, onReturnToProject, backLabel = '返回任务列表', loading, error, onRefresh, onLoadRun, onVerify, onRevealArtifact, onApprove, onReject, onResume, onCancel, onStart, onPreflight, onSaveCredentialFile, onSaveCredentialSecret, onInstallLocal, onSetEnabled, onRemove, onRemoveDevelopment, onPickDirectory, onOpenExtensions, onInspectPlugins, onScheduleWorkflow, onLoadPresets, onSavePreset, onDeletePreset }: WorkflowsPageProps) {
+  const artifactHost = useRef<HTMLDivElement>(null);
+  const pageHost = useRef<HTMLDivElement>(null);
+  const returnWorkflowFocus = () => {
+    const parentModal = [...document.querySelectorAll<HTMLDialogElement>('dialog:modal')].pop();
+    return [...(parentModal || pageHost.current)?.querySelectorAll<HTMLElement>('button:not(:disabled)') || []].find(element => element.getClientRects().length) || null;
+  };
+  const shellSidebar = useSecondarySidebar();
+  const shellLayout = Boolean(shellSidebar && mode === 'runs');
+  const focusedArtifact = useRef('');
   // 工作流页把「有哪些能力」和「跑成什么样」拆成两个页签：进来先看到能跑的工作流，
   // 而不是一张运行记录表；有活动运行时才在列表上方补一条运行态。
-  const [pageTab, setPageTab] = useState<'library' | 'runs'>(() => (mode === 'library' ? 'library' : initialRunId ? 'runs' : 'library'));
+  const [pageTab, setPageTab] = useState<'library' | 'runs'>(() => initialContext?.view || (mode === 'library' ? 'library' : initialRunId ? 'runs' : 'library'));
+  const [detailRequested, setDetailRequested] = useState(initialContext?.detailRequested ?? Boolean(initialRunId || initialWorkflowId));
+  const managementOnly = Boolean(onOpenAutomation);
+  const manageInLibrary = Boolean(onManageInstallation);
   const showLibrary = mode === 'library' || pageTab === 'library';
-  const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
-  const [selectedRunId, setSelectedRunId] = useState(initialRunId);
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState(initialContext?.workflowId || initialWorkflowId);
+  const [requestedWorkflowId, setRequestedWorkflowId] = useState(initialWorkflowId);
+  const [selectedRunId, setSelectedRunId] = useState(initialContext?.runId || initialRunId);
+  useEffect(() => { onRunSelectionChange?.(selectedRunId); }, [selectedRunId, onRunSelectionChange]);
   // 选择立即生效；迟到的读取、验证或操作回执不能切回上一条运行。
-  const selectedRun = useRef(initialRunId);
+  const selectedRun = useRef(initialContext?.runId || initialRunId);
+  const restoreMainScroll = useRef<WorkflowViewContext | null>(initialContext || null);
   const runSelectionVersion = useRef(0);
   const runReadVersion = useRef(0);
   const [runDetail, setRunDetail] = useState<WorkflowRunSnapshot | null>(null);
   const [runVerification, setRunVerification] = useState<WorkflowRunVerification | null>(null);
   const [runLoading, setRunLoading] = useState(false);
+  const artifactAnchor = artifactAnchorState(runDetail?.run.run_id === selectedRunId ? runDetail.run.artifacts : [], selectedRunId === initialRunId ? initialArtifactId : '', initialArtifactSha256);
+  useEffect(() => {
+    const key = [initialRunId, initialArtifactId, initialArtifactSha256, contextRevision].join(':');
+    if (!artifactAnchor.found || runLoading || selectedRunId !== initialRunId || focusedArtifact.current === key) return;
+    const element = artifactHost.current?.querySelector<HTMLElement>(`[data-artifact-id="${CSS.escape(initialArtifactId)}"]`) || null;
+    if (element) { focusedArtifact.current = key; focusResultAnchor(element); }
+  }, [artifactAnchor.found, runLoading, runDetail, selectedRunId, initialRunId, initialArtifactId, initialArtifactSha256, contextRevision]);
   const [runError, setRunError] = useState('');
   // 详情首次读取失败（例如刚启动的运行还没落盘）时的重试预算：一次瞬时抖动
   // 不该把面板永久钉在「运行详情读取失败」，也不该逼用户再点一次列表。
@@ -587,10 +626,13 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   const [startForm, setStartForm] = useState<Record<string, unknown>>({});
   const [preflight, setPreflight] = useState<WorkflowPreflight | null>(null);
   const [preflightBusy, setPreflightBusy] = useState(false);
-  const [runWorkflowFilter, setRunWorkflowFilter] = useState('all');
-  const [runStatusFilter, setRunStatusFilter] = useState('all');
+  const [runWorkflowFilter, setRunWorkflowFilter] = useState(initialContext?.runWorkflowFilter || 'all');
+  const [runStatusFilter, setRunStatusFilter] = useState(initialContext?.runStatusFilter || 'all');
   const { query: librarySearch, setQuery: setLibrarySearch, shared: sharedSearch } = useExtensionSearch();
-  const [libraryStatusFilter, setLibraryStatusFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
+  const [libraryStatusFilter, setLibraryStatusFilter] = useState<'all' | 'enabled' | 'disabled'>(initialContext?.libraryStatus || 'all');
+  const viewContext = useRef<WorkflowViewContext>({ view: pageTab, runId: selectedRunId, workflowId: selectedWorkflowId, detailRequested, runWorkflowFilter, runStatusFilter, libraryQuery: librarySearch, libraryStatus: libraryStatusFilter, scrollTop: 0 });
+  viewContext.current = { view: pageTab, runId: selectedRunId, workflowId: selectedWorkflowId, detailRequested, runWorkflowFilter, runStatusFilter, libraryQuery: librarySearch, libraryStatus: libraryStatusFilter, scrollTop: 0 };
+  useLayoutEffect(() => () => { if (onContextChange) onContextChange(captureWorkflowViewContext(viewContext.current)); }, [onContextChange]);
   const [presets, setPresets] = useState<WorkflowRunPreset[]>([]);
   const [presetBusy, setPresetBusy] = useState('');
   // 钉 / 取消钉是列表里的一次轻量写操作，单独占一个忙态：不该把整列方案的启动按钮一起冻住。
@@ -641,14 +683,28 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   // 工作流上。启停开关就在列表行尾，右侧显示一条列表里没有的条目，用户既看不到它现在
   // 是哪一档，也没有地方改；插件页早就是这个口径（搜索把选中项筛掉时详情跟着列表走）。
   const selectedWorkflow = useMemo(
-    () => filteredWorkflows.find(item => item.package.id === selectedWorkflowId) || filteredWorkflows[0] || null,
-    [selectedWorkflowId, filteredWorkflows],
+    () => filteredWorkflows.find(item => item.package.id === selectedWorkflowId) || (requestedWorkflowId ? null : filteredWorkflows[0]) || null,
+    [selectedWorkflowId, requestedWorkflowId, filteredWorkflows],
   );
   const selectedWorkflowGraph = useMemo(() => (selectedWorkflow ? buildWorkflowGraph(selectedWorkflow.package) : null), [selectedWorkflow]);
 
   useEffect(() => {
     if (!selectedWorkflowId && filteredWorkflows[0]) setSelectedWorkflowId(filteredWorkflows[0].package.id);
   }, [selectedWorkflowId, filteredWorkflows]);
+
+  useEffect(() => {
+    if (!initialWorkflowId) return;
+    setPageTab('library');
+    setDetailRequested(true);
+    setRequestedWorkflowId(initialWorkflowId);
+    setSelectedWorkflowId(initialWorkflowId);
+    setLibrarySearch('');
+    setLibraryStatusFilter('all');
+  }, [initialWorkflowId]);
+
+  useEffect(() => {
+    if (requestedWorkflowId && selectedWorkflow) setRequestedWorkflowId('');
+  }, [requestedWorkflowId, selectedWorkflow]);
 
   useEffect(() => {
     if (!showLibrary) return;
@@ -721,8 +777,27 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   useEffect(() => {
     if (!initialRunId || mode !== 'runs') return;
     setPageTab('runs');
+    setDetailRequested(true);
     void openRun(initialRunId);
-  }, [initialRunId, mode]);
+  }, [initialRunId, mode, contextRevision]);
+
+  useEffect(() => {
+    if (!initialContext) return;
+    setPageTab(initialContext.view); setDetailRequested(initialContext.detailRequested);
+    setSelectedWorkflowId(initialContext.workflowId);
+    setRunWorkflowFilter(initialContext.runWorkflowFilter); setRunStatusFilter(initialContext.runStatusFilter);
+    setLibrarySearch(initialContext.libraryQuery); setLibraryStatusFilter(initialContext.libraryStatus);
+    restoreMainScroll.current = initialContext;
+    if (mode === 'runs' && initialContext.runId && !initialRunId) void openRun(initialContext.runId);
+  }, [initialContext, contextRevision]);
+  useEffect(() => {
+    onContextChange?.({ view: pageTab, runId: selectedRunId, workflowId: selectedWorkflowId, detailRequested,
+      runWorkflowFilter, runStatusFilter, libraryQuery: librarySearch, libraryStatus: libraryStatusFilter, scrollTop: 0 });
+  }, [pageTab, selectedRunId, selectedWorkflowId, detailRequested, runWorkflowFilter, runStatusFilter, librarySearch, libraryStatusFilter, onContextChange]);
+  useLayoutEffect(() => {
+    if (restoreMainScroll.current === null || runLoading || loading || !showLibrary && selectedRunId && !runDetail && !runError) return;
+    restoreWorkflowViewScroll(restoreMainScroll.current); restoreMainScroll.current = null;
+  }, [runLoading, runDetail, runError, showLibrary, loading]);
 
   async function verifyRun(runId: string) {
     const selection = runSelectionVersion.current;
@@ -792,7 +867,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
         startedAt: status === 'running' ? toEpochSeconds(startedAt) : null });
     }
     return map;
-  }, [runs]);
+  }, [active, runs]);
   const currentStepDefinition = useMemo(() => {
     const stepId = runDetail?.run.current_step_id || '';
     return runDetail?.workflow?.package.steps.find(step => step.id === stepId);
@@ -905,7 +980,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
     const detailActive = running(detailStatus);
     const listActive = running(selectedRunStatus);
     const retryingInitialLoad = !detailStatus && !runLoading && runDetailRetry < 3;
-    if (runLoading || !selectedRunId || (!detailActive && !listActive && !retryingInitialLoad)) return;
+    if (!active || runLoading || !selectedRunId || (!detailActive && !listActive && !retryingInitialLoad)) return;
     const selection = runSelectionVersion.current;
     let disposed = false;
     let refreshing = false;
@@ -923,17 +998,17 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [onLoadRun, detailStatus, runDetailRetry, runLoading, selectedRunStatus, selectedRunId]);
+  }, [active, onLoadRun, detailStatus, runDetailRetry, runLoading, selectedRunStatus, selectedRunId]);
 
   // 只要界面上有活动运行就按秒推进「现在」：列表里的相对更新时间和详情里的
   // 计时都会跟着动，用户看到的是活的进度而不是一张静止的快照。
   useEffect(() => {
     const hasActiveRun = runs.some(item => ['queued', 'running', 'waiting'].includes(item.run.status));
-    if (!hasActiveRun) return;
+    if (!active || !hasActiveRun) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [runs]);
+  }, [active, runs]);
 
   const timeline = useMemo(() => (runDetail ? buildRunTimeline(runDetail, nowMs) : null), [runDetail, nowMs]);
   // 审批依据只在真要审批时算：它是纯派生数据，没必要为其他状态做无用功。
@@ -1556,40 +1631,41 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
     }
   }
 
-  return (
-    <div className="workflow-page">
-      {/* 库模式渲染在「我的能力 → 工作流」页签里，页面标题与页签归容器。 */}
-      {/* 页头不放「运行工作流」：发起运行属于「工作流」页签——那里右侧详情就有「运行」，
-          挂在运行记录页头的那一枚按下去要先切回另一个页签才出现结果，动作与结果不在同一屏；
-          而且它启动的是当前选中的工作流，与正在看的这条运行记录无关。
-          运行记录是只读历史；没有记录时的空态已经给出「去看工作流」这一步。 */}
+  const navigationHeader = <>
       {mode === 'runs' ? <>
-      <PageHeader title="工作流" actions={onBackToTasks ? <button className="btn" onClick={onBackToTasks}><ArrowLeft size={14}/>返回我的任务</button> : undefined} />
-      <div className="workflow-mode-tabs segmented-control" role="tablist" aria-label="工作流视图">
-        <button type="button" role="tab" aria-selected={pageTab === 'library'} className={pageTab === 'library' ? 'active' : ''} onClick={() => setPageTab('library')}>工作流<span>{workflows.length}</span></button>
-        <button type="button" role="tab" aria-selected={pageTab === 'runs'} className={pageTab === 'runs' ? 'active' : ''} onClick={() => setPageTab('runs')}>运行记录<span>{runs.length}</span></button>
-      </div>
+      <PageHeader title="工作流" actions={<>
+        <div className="workflow-mode-tabs segmented-control" role="tablist" aria-label="工作流视图">
+          <button type="button" role="tab" aria-selected={pageTab === 'library'} className={pageTab === 'library' ? 'active' : ''} onClick={() => { setPageTab('library'); setDetailRequested(false); }}>工作流<span>{workflows.length}</span></button>
+          <button type="button" role="tab" aria-selected={pageTab === 'runs'} className={pageTab === 'runs' ? 'active' : ''} onClick={() => { setPageTab('runs'); setDetailRequested(false); }}>运行记录<span>{runs.length}</span></button>
+        </div>
+        {onBackToTasks ? <button type="button" className="btn" onClick={onBackToTasks}><ArrowLeft size={14} />{backLabel}</button> : null}
+        {onReturnToProject ? <button type="button" className="btn btn-quiet" onClick={onReturnToProject}>返回项目工作记录</button> : null}
+      </>} />
       {error ? <div className="blocker"><FileText size={18} /><div><strong>工作流数据读取失败</strong><span>{error}</span></div></div> : null}
       {/* 只在真的有运行在进行/等待时出现：常态下这一条不该占位置。 */}
       {pendingCount + runningCount + queuedCount > 0 ? (
-        <button type="button" className="workflow-live-bar" onClick={() => setPageTab('runs')}>
+        <button type="button" className="workflow-live-bar" onClick={() => { setPageTab('runs'); setDetailRequested(false); }}>
           <Clock3 size={14} />
           <strong>{[pendingCount ? `${pendingCount} 个等待处理` : '', runningCount ? `${runningCount} 个运行中` : '', queuedCount ? `${queuedCount} 个排队中` : ''].filter(Boolean).join(' · ')}</strong>
           <small>查看运行记录</small>
         </button>
       ) : null}
       </> : null}
+  </>;
+  return (
+    <div className={`workflow-page${shellLayout ? ' region-workspace-page' : ''}`} ref={pageHost}>
+      {!shellLayout ? navigationHeader : null}
       {mode === 'library' && error ? <div className="blocker"><FileText size={18} /><div><strong>工作流数据读取失败</strong><span>{error}</span></div></div> : null}
-      <div className="workflow-layout">
+      <WorkflowSplitView sidebarRegion={shellLayout ? 'workflows' : undefined} navigationHeader={navigationHeader} detailRequested={detailRequested} onReturnToList={() => setDetailRequested(false)}>
         <section className="card workflow-list-panel">
           {!showLibrary ? <>
             <div className="card-header"><strong>运行记录</strong><Pill kind={pendingCount ? 'warn' : 'neutral'}>{filteredRuns.length}</Pill></div>
             <div className="workflow-run-filters">
-              <select value={runWorkflowFilter} onChange={event => setRunWorkflowFilter(event.target.value)}>
+              <select aria-label="运行工作流筛选" value={runWorkflowFilter} onChange={event => setRunWorkflowFilter(event.target.value)}>
                 <option value="all">全部工作流</option>
                 {workflows.map(item => <option key={item.package.id} value={item.package.id}>{item.package.name}</option>)}
               </select>
-              <select value={runStatusFilter} onChange={event => setRunStatusFilter(event.target.value)}>
+              <select aria-label="运行状态筛选" value={runStatusFilter} onChange={event => setRunStatusFilter(event.target.value)}>
                 <option value="all">全部状态</option>
                 <option value="waiting">等待处理</option>
                 <option value="running">运行中</option>
@@ -1603,7 +1679,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                   type="button"
                   key={item.run.run_id}
                   className={[selectedRunId === item.run.run_id ? 'active' : '', ['queued', 'running', 'waiting'].includes(item.run.status) ? 'is-live' : ''].filter(Boolean).join(' ')}
-                  onClick={() => void openRun(item.run.run_id)}
+                  onClick={() => { setDetailRequested(true); void openRun(item.run.run_id); }}
                 >
                   <span>
                     <strong>{item.workflow_name || item.workflow_id || item.run.run_id}</strong>
@@ -1628,7 +1704,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
            ) : null}
             </div>
           </> : <>
-              <div className="card-header"><strong>工作流</strong><span className="workflow-library-actions">{libraryIssues.length ? <Pill kind="warn">{libraryIssues.length} 个读取失败</Pill> : null}<Pill kind="neutral">{filteredWorkflows.length}{filteredWorkflows.length !== workflows.length ? ` / ${workflows.length}` : ''}</Pill><button type="button" className="btn btn-icon" title="安装本地工作流包" aria-label="安装本地工作流包" disabled={localInstallBusy} onClick={() => void installLocalArchive()}><Upload size={14} /></button></span></div>
+              <div className="card-header"><strong>工作流</strong><span className="workflow-library-actions">{libraryIssues.length ? <Pill kind="warn">{libraryIssues.length} 个读取失败</Pill> : null}<Pill kind="neutral">{filteredWorkflows.length}{filteredWorkflows.length !== workflows.length ? ` / ${workflows.length}` : ''}</Pill>{!manageInLibrary ? <button type="button" className="btn btn-icon" title="安装本地工作流包" aria-label="安装本地工作流包" disabled={localInstallBusy} onClick={() => void installLocalArchive()}><Upload size={14} /></button> : null}</span></div>
               <div className={`workflow-library-filters${sharedSearch ? ' shared-search' : ''}`}>
                 {!sharedSearch ? <ExtensionSearch query={librarySearch} onQueryChange={setLibrarySearch} label="搜索工作流" /> : null}
                 {/* 筛选仍需要「已启用」这个选项；列表和详情则只在停用等例外态占用视觉。 */}
@@ -1653,7 +1729,9 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                       {onInspectPlugins ? <button type="button" className="btn" onClick={onInspectPlugins}>检查已装插件</button> : null}
                     </details>
                   </span>
-                  <button
+                  {onManageInstallation ? (
+                    <button type="button" className="btn" onClick={() => onManageInstallation(issue.package_id)}>管理安装</button>
+                  ) : <button
                     type="button"
                     className="btn btn-icon btn-danger-quiet"
                     title={`移除 ${issue.package_id}`}
@@ -1669,7 +1747,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                     }}
                   >
                     <Trash2 size={14} />
-                  </button>
+                  </button>}
                 </div>
               ))}
               {filteredWorkflows.map(item => {
@@ -1683,6 +1761,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                   key={item.package.id}
                   className={[
                     'workflow-list-item',
+                    manageInLibrary ? 'workflow-list-item-readonly' : '',
                     selectedWorkflow?.package.id === item.package.id ? 'active' : '',
                     item.enabled ? '' : 'is-disabled',
                   ].filter(Boolean).join(' ')}
@@ -1690,7 +1769,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                   <button
                     type="button"
                     className={live ? 'is-live' : ''}
-                    onClick={() => setSelectedWorkflowId(item.package.id)}
+                    onClick={() => { setDetailRequested(true); setRequestedWorkflowId(''); setSelectedWorkflowId(item.package.id); }}
                   >
                     <span className="workflow-list-mark"><Workflow size={16} /></span>
                     <span>
@@ -1713,7 +1792,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                       详情头部原来还有一枚同样的开关，现在是第二次说同一句话，已删掉——
                       同一屏上一个布尔值只留一个控件；默认启用态在详情里不再重复说明。
                       停用的连带后果写进 title：停用后不能运行，指向它的定时计划也不会执行。 */}
-                  <label className="toggle compact workflow-quick-toggle" title={item.enabled ? '停用工作流（停用后不能运行，指向它的定时计划也不会执行）' : '启用工作流（启用后可以运行，也可以被定时计划调用）'}>
+                  {!manageInLibrary ? <label className="toggle compact workflow-quick-toggle" title={item.enabled ? '停用工作流（停用后不能运行，指向它的定时计划也不会执行）' : '启用工作流（启用后可以运行，也可以被定时计划调用）'}>
                     <input
                       type="checkbox"
                       checked={item.enabled}
@@ -1725,7 +1804,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                       )}
                     />
                     <span className="slider" />
-                  </label>
+                  </label> : null}
                 </div>
                 );
               })}
@@ -1926,12 +2005,13 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                   <WorkflowProcessRail nodes={timeline?.steps || []} mode="run" activities={activity} />
                 </section>
                 <section className="workflow-section">
-                  <div className="workflow-section-title"><strong>输出文件</strong><span>{runDetail.run.artifacts.length}</span></div>
-                  <div className="workflow-run-artifacts">
+                  <div className="workflow-section-title"><strong>输出文件</strong><span>{runDetail.run.artifacts.length}</span>{onOpenResults ? <button className="btn btn-quiet" onClick={() => onOpenResults(runDetail.run.run_id)}>查看本次交付物</button> : null}</div>
+                  {artifactAnchor.notice && !runLoading ? <p className="workflow-inline-error" role="status">{artifactAnchor.notice}{initialArtifactSha256 ? <code>请求版本 {initialArtifactSha256}</code> : null}</p> : null}
+                  <div className="workflow-run-artifacts" ref={artifactHost}>
                     {runDetail.run.artifacts.map(artifact => (
-                      <div key={artifact.artifact_id}>
+                      <div key={artifact.artifact_id} data-artifact-id={artifact.artifact_id} data-artifact-sha256={artifact.sha256} tabIndex={-1}>
                         <FileText size={14} />
-                        <span><strong>{artifact.name}</strong><small>{formatBytes(artifact.size_bytes)}</small></span>
+                        <span><strong>{artifact.name}</strong><small>{formatBytes(artifact.size_bytes)} · SHA-256 <code title={artifact.sha256}>{artifact.sha256.slice(0, 12)}</code></small></span>
                         <button type="button" className="btn btn-icon" title="在文件夹中显示" aria-label={`在文件夹中显示 ${artifact.name}`} disabled={Boolean(actionBusy)} onClick={() => void onRevealArtifact(runDetail.run.run_id, artifact.artifact_id)}><FolderOpen size={14} /></button>
                       </div>
                     ))}
@@ -1955,7 +2035,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
             <>
               <div className="workflow-detail-head">
                 <div className="workflow-detail-title">
-                  <ExtensionIcon kind="workflow" name={selectedWorkflow.package.name} icon={selectedWorkflow.icon} size={48} />
+                  <ExtensionIcon kind="workflow" name={selectedWorkflow.package.name} icon={selectedWorkflow.icon} size={shellLayout ? 32 : 48} />
                   <div>
                     <span>工作流</span>
                     {/* 状态跟着标题走：与技能、插件详情同一个位置。 */}
@@ -1970,27 +2050,22 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                         按钮位置两种状态都一样。 */}
                     {selectedWorkflow.enabled ? null : (
                       <div className="workflow-disabled-note">
-                        <CircleAlert size={13} aria-hidden="true" />{extensionStatus('disabled').label} · 打开左侧列表的开关后可以运行
+                        <CircleAlert size={13} aria-hidden="true" />{extensionStatus('disabled').label} · {manageInLibrary ? '在已安装中启用后可以运行' : '打开左侧列表的开关后可以运行'}
                       </div>
                     )}
                   </div>
                 </div>
                 <div className="workflow-detail-actions">
-                  {/* 详情只留动作：运行 / 加定时计划 / 移除。
-                      启停不在这里：列表行尾那枚开关已经是这个状态的唯一控件，同一屏上左右
-                      再各挂一枚，说的是同一个布尔值，用户看不出该按哪一个，一处改完另一处
-                      也要跟着动才算对（原来这里还有一枚「启用 + 开关」）。
-                      停用的原因与出路写在标题那一侧，这里保持「只有动作」。 */}
-                  <button
+                  {onOpenAutomation ? <button type="button" className="btn btn-primary" onClick={() => onOpenAutomation(selectedWorkflow.package.id)}>在自动化中打开</button> : <button
                     type="button"
                     className="btn btn-primary"
-                    title={selectedWorkflow.enabled ? '选一套启动参数后运行' : '工作流已停用，先在左侧列表打开开关'}
+                    title={selectedWorkflow.enabled ? '选一套启动参数后运行' : '工作流已停用'}
                     disabled={!selectedWorkflow.enabled}
                     onClick={() => openStart()}
                   >
                     <Play size={14} />运行
-                  </button>
-                  {selectedWorkflow.development && selectedWorkflow.stable_version ? (
+                  </button>}
+                  {!manageInLibrary && selectedWorkflow.development && selectedWorkflow.stable_version ? (
                     <button
                       type="button"
                       className="btn"
@@ -2004,15 +2079,17 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                       <Repeat2 size={14} />恢复正式版
                     </button>
                   ) : null}
-                  <button
+                  {!managementOnly ? <button
                     type="button"
                     className="btn"
                     title="到「定时计划」为这个工作流建立计划"
                     onClick={() => onScheduleWorkflow(selectedWorkflow.package.id)}
                   >
                     <CalendarClock size={14} />加定时计划
-                  </button>
-                  <button
+                  </button> : null}
+                  {onManageInstallation ? (
+                    <button type="button" className="btn" onClick={() => onManageInstallation(selectedWorkflow.package.id)}>管理安装</button>
+                  ) : <button
                     type="button"
                     className="btn btn-danger-quiet"
                     title="移除工作流"
@@ -2027,7 +2104,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                     }}
                   >
                     <Trash2 size={14} />移除
-                  </button>
+                  </button>}
                 </div>
               </div>
               {/* 头部（身份 + 状态 + 动作）留在卡片上不滚，正文单独滚动：
@@ -2045,6 +2122,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                 <div><span>支持环境</span><strong>{selectedWorkflow.package.supported_runtimes.length}</strong></div>
                 <div><span>输出文件</span><strong>{selectedWorkflow.package.artifacts.length}</strong></div>
               </div>
+              {!managementOnly ? <>
               <div className="workflow-section">
                 <div className="workflow-section-title">
                   <strong>运行指标</strong>
@@ -2138,8 +2216,13 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                     ))}
                 </div>
               </div>
+              </> : null}
               </div>
             </>
+                ) : requestedWorkflowId ? (
+                  <div className="workflow-detail-body workflow-detail-empty"><EmptyState icon={Workflow}
+                    title={loading ? "正在读取工作流…" : "找不到该工作流"}
+                    text={loading ? "" : "可从左侧选择其他工作流，或到市场检查安装状态。"} /></div>
                 ) : !workflows.length && !libraryIssues.length ? (
                   /* 一个都没装时，右侧就是唯一的下一步：不写字面意义上的「请选择」，
                      而是在用户注意力最大的区域直接给出安装入口。 */
@@ -2153,10 +2236,9 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                   text={workflows.length && !filteredWorkflows.length ? '换一个关键词或状态，也可以选回「全部」。' : '左侧列表用于查看步骤和输出文件。'}
                 /></div>}
         </section>
-      </div>
-      {startOpen && selectedWorkflow ? (
-        <div className="modal-backdrop" role="presentation" onClick={event => { if (event.currentTarget === event.target) setStartOpen(false); }}>
-          <section className="modal workflow-start-modal" role="dialog" aria-modal="true" aria-labelledby="workflow-start-title">
+      </WorkflowSplitView>
+      {active && startOpen && selectedWorkflow ? (
+        <ModalSurface className="modal workflow-start-modal" titleId="workflow-start-title" onClose={() => setStartOpen(false)} fallbackFocus={returnWorkflowFocus} dismissOnBackdrop>
             <div className="workflow-start-head">
               <div>
                 <span>{startStep === 'choose' ? '选择启动方案' : '启动运行'}</span>
@@ -2379,12 +2461,10 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                 </div>
               )}
             </div>
-          </section>
-        </div>
+        </ModalSurface>
       ) : null}
-      {manageOpen && selectedWorkflow && manageDraft ? (
-        <div className="modal-backdrop" role="presentation" onClick={event => { if (event.currentTarget === event.target) setManageOpen(false); }}>
-          <section className="modal workflow-preset-manager" role="dialog" aria-modal="true" aria-labelledby="workflow-preset-manager-title">
+      {active && manageOpen && selectedWorkflow && manageDraft ? (
+        <ModalSurface className="modal workflow-preset-manager" titleId="workflow-preset-manager-title" onClose={() => setManageOpen(false)} fallbackFocus={returnWorkflowFocus} dismissOnBackdrop>
             <div className="workflow-start-head">
               <div>
                 <span>方案管理</span>
@@ -2534,14 +2614,12 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                 </div>
               </div>
             </div>
-          </section>
-        </div>
+        </ModalSurface>
       ) : null}
       {/* 站内确认弹窗：和插件页「卸载 / 停用」同一套 .modal 结构，标题说清动作，
           说明写清后果，确认按钮用危险色。原生 confirm 不在这里出现。 */}
-      {pendingConfirm ? (
-        <div className="modal-backdrop" role="presentation" onClick={event => { if (event.currentTarget === event.target) setPendingConfirm(null); }}>
-          <section className="modal workflow-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="workflow-confirm-title">
+      {active && pendingConfirm ? (
+        <ModalSurface className="modal workflow-confirm-modal" titleId="workflow-confirm-title" onClose={() => setPendingConfirm(null)} fallbackFocus={returnWorkflowFocus} dismissOnBackdrop>
             <div className="modal-header">
               <div>
                 <h3 id="workflow-confirm-title">{pendingConfirm.title}</h3>
@@ -2565,8 +2643,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                 </button>
               </div>
             </div>
-          </section>
-        </div>
+        </ModalSurface>
       ) : null}
     </div>
   );

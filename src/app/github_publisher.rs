@@ -324,7 +324,7 @@ pub(crate) fn build_release_manifest(
     manifest
 }
 
-struct GithubClient {
+pub(crate) struct GithubClient {
     client: reqwest::blocking::Client,
     api_base: String,
     token: String,
@@ -332,7 +332,7 @@ struct GithubClient {
 
 impl GithubClient {
     /// `token` 为 `None` 时不带认证头，用于公开仓库的只读读取。
-    fn new(token: Option<&str>) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new(token: Option<&str>) -> Result<Self, Box<dyn Error>> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
@@ -343,7 +343,7 @@ impl GithubClient {
         })
     }
 
-    fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+    pub(crate) fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
         let request = self
             .client
             .get(format!("{}{}", self.api_base, path))
@@ -357,7 +357,7 @@ impl GithubClient {
         }
     }
 
-    fn post(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+    pub(crate) fn post(&self, path: &str) -> reqwest::blocking::RequestBuilder {
         let request = self
             .client
             .post(format!("{}{}", self.api_base, path))

@@ -1,4 +1,6 @@
 import type { MissionEvent, MissionTaskView, MissionView } from '../services/agentApi';
+import { useEffect, useRef } from 'react';
+import { focusResultAnchor } from '../work/resultAnchors';
 import { eventLabel, missionDeliveries, missionEvidencePlanCompatible } from './missionView';
 
 const body = (value: unknown) => value == null || value === '' ? '未提供正文' : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -31,14 +33,14 @@ function candidate(value: unknown, workspace: string) {
     && sameWorkspaceRoot(record.workspace_root, workspace)
     && ['candidate_id','tree_digest','status_digest'].every(key => typeof record[key] === 'string' && /^[a-f0-9]{64}$/.test(record[key] as string)) ? record : null;
 }
-function EvidenceRecord({title, run, event, children}: {title: string; run: string; event?: MissionEvent; children?: React.ReactNode}) {
+function EvidenceRecord({title, run, event, children, onOpenRun}: {title: string; run: string; event?: MissionEvent; children?: React.ReactNode; onOpenRun?: (runId: string) => void}) {
   return <section className="mission-evidence-record"><h4>{title}</h4><dl>
     <div><dt>运行</dt><dd><code>{run || '未提供运行号'}</code></dd></div>
     <div><dt>记录</dt><dd><code>{event?.event_id || '未提供记录 ID'}</code></dd></div>
     <div><dt>时间</dt><dd><time dateTime={event?.occurred_at}>{event?.occurred_at || '未提供时间'}</time></dd></div>
-  </dl>{children || <p className="muted">未提供正文</p>}</section>;
+  </dl>{onOpenRun && run?.trim() ? <button type="button" className="btn btn-quiet" data-evidence-run-id={run} aria-label={`查看${title}的来源运行`} onClick={() => onOpenRun(run)}>查看来源运行</button> : null}{children || <p className="muted">未提供正文</p>}</section>;
 }
-function AttemptEvidence({task, events, missionId, plan, workspace, entries = false}: {task: MissionTaskView; events: MissionEvent[]; missionId: string; plan: string; workspace: string; entries?: boolean}) {
+function AttemptEvidence({task, events, missionId, plan, workspace, entries = false, onOpenRun}: {task: MissionTaskView; events: MissionEvent[]; missionId: string; plan: string; workspace: string; entries?: boolean; onOpenRun?: (runId: string) => void}) {
   const matching = events.filter(event => event.mission_id === missionId && event.task_id === task.spec.id);
   const implementation = task.attempt_run_id ? [...matching].reverse().find(event => event.event_type === 'task_awaiting_verification' && event.payload.run_id === task.attempt_run_id) : undefined;
   const distinctRuns = Boolean(task.attempt_run_id && task.verification_run_id && task.attempt_run_id !== task.verification_run_id);
@@ -68,11 +70,11 @@ function AttemptEvidence({task, events, missionId, plan, workspace, entries = fa
   const checks = Array.isArray(checkEvent?.payload.checks) ? checkEvent.payload.checks.filter(item => object(item)) as Record<string,unknown>[] : null;
   const records = [
     {title:'实现结果', content:
-      <EvidenceRecord title="实现结果" run={task.attempt_run_id} event={implementation}>
+      <EvidenceRecord title="实现结果" run={task.attempt_run_id} event={implementation} onOpenRun={onOpenRun}>
         <p>{implementation?.summary || '未提供实现摘要'}</p><pre>{body(implementation?.payload.result ?? implementation?.payload.output)}</pre>
       </EvidenceRecord>},
     {title:'必需检查', content:
-      <EvidenceRecord title="必需检查" run={task.attempt_run_id} event={checkEvent}>
+      <EvidenceRecord title="必需检查" run={task.attempt_run_id} event={checkEvent} onOpenRun={onOpenRun}>
         <p>任务：<code>{task.spec.id}</code> · implementation_run_id：<code>{task.attempt_run_id || '未提供'}</code></p>
         {latest && boundaryKnown ? <><p>检查时冻结候选：<code>{String(after?.candidate_id)}</code></p>
           <p>检查前候选：<code>{String(before?.candidate_id)}</code> · 检查后候选：<code>{String(after?.candidate_id)}</code></p>
@@ -87,7 +89,7 @@ function AttemptEvidence({task, events, missionId, plan, workspace, entries = fa
         </div>) : <p className="muted">未提供检查结果；不推测通过数量</p>}
       </EvidenceRecord>},
     {title:'独立验收', content:
-      <EvidenceRecord title="独立验收" run={task.verification_run_id} event={checked || started}>
+      <EvidenceRecord title="独立验收" run={task.verification_run_id} event={checked || started} onOpenRun={onOpenRun}>
         <pre>{body(checked?.payload.reviewer_output)}</pre>
         {checked?.payload.reason ? <p>{String(checked.payload.reason)}</p> : null}
         {!checked ? <p className="muted">未提供关联到本次实现与核验运行的验收结果</p> : null}
@@ -107,23 +109,27 @@ function AttemptEvidence({task, events, missionId, plan, workspace, entries = fa
 }
 
 /** Same records as overview, scoped to this row; lineage never substitutes a sibling's verdict. */
-export function MissionTaskEvidence({mission, task, events}: {mission: MissionView; task: MissionTaskView; events: MissionEvent[]}) {
+export function MissionTaskEvidence({mission, task, events, onOpenRun}: {mission: MissionView; task: MissionTaskView; events: MissionEvent[]; onOpenRun?: (runId: string) => void}) {
   const group = missionDeliveries(mission).groups.find(group => group.attempts.some(attempt => attempt.spec.id === task.spec.id));
   return <div className="mission-task-evidence">
-    <AttemptEvidence task={task} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root} entries/>
+    <AttemptEvidence task={task} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root} entries onOpenRun={onOpenRun}/>
     {group && group.attempts.length > 1 ? <details className="mission-evidence-history mission-task-lineage"><summary>返工谱系与历史（{group.attempts.length} 次尝试）</summary>
-      {group.attempts.map(attempt => <AttemptEvidence key={attempt.spec.id} task={attempt} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root}/>)}
+      {group.attempts.map(attempt => <AttemptEvidence key={attempt.spec.id} task={attempt} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root} onOpenRun={onOpenRun}/>)}
     </details> : !group ? <p className="muted">返工归属未确认：父任务缺失或关联成环，未串用其他交付记录。</p> : null}
   </div>;
 }
-export function MissionEvidence({mission, events}: {mission: MissionView; events: MissionEvent[]}) {
+export function MissionEvidence({mission, events, onOpenRun, targetTaskId = '', targetRevision = 0}: {mission: MissionView; events: MissionEvent[]; onOpenRun?: (runId: string) => void; targetTaskId?: string; targetRevision?: number}) {
+  const host = useRef<HTMLElement>(null);
+  const exists = mission.tasks.some(task => task.spec.id === targetTaskId);
+  useEffect(() => { if (targetTaskId && exists) focusResultAnchor(host.current?.querySelector<HTMLElement>(`[data-attempt-id="${CSS.escape(targetTaskId)}"]`) || null); }, [targetTaskId, targetRevision, exists]);
   const {groups, unassociated} = missionDeliveries(mission);
-  return <section className="mission-detail-panel mission-delivery"><h3>交付结果与验收</h3>
+  return <section ref={host} className="mission-detail-panel mission-delivery"><h3>交付结果与验收</h3>
+    {targetTaskId && !exists ? <p role="status">此任务尝试已不在当前计划中，无法定位原证据。</p> : null}
     <p>{mission.status === 'completed' ? '任务已完成。' : '总体尚未完成；已有交付与失败记录可先查看。'}实现、系统必需检查、独立验收分别列出。</p>
     {groups.length ? groups.map(group => <details key={group.root.spec.id} open={groups.length === 1} className="mission-delivery-group">
       <summary>{group.root.spec.title} · {group.done ? '交付已通过验收' : '交付尚未完成'} · {group.attempts.length} 次尝试</summary>
-      {group.attempts.map(task => <AttemptEvidence key={task.spec.id} task={task} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root}/>)}
+      {group.attempts.map(task => <AttemptEvidence key={task.spec.id} task={task} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root} onOpenRun={onOpenRun}/>)}
     </details>) : <p className="muted">尚无可展示的交付记录</p>}
-    {unassociated.length ? <details><summary>归属未确认的尝试（{unassociated.length}）</summary><p>父任务缺失或关联成环，未计入交付进度。</p>{unassociated.map(task => <AttemptEvidence key={task.spec.id} task={task} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root}/>)}</details> : null}
+    {unassociated.length ? <details><summary>归属未确认的尝试（{unassociated.length}）</summary><p>父任务缺失或关联成环，未计入交付进度。</p>{unassociated.map(task => <AttemptEvidence key={task.spec.id} task={task} events={events} missionId={mission.mission_id} plan={mission.plan_sha256} workspace={mission.workspace.root} onOpenRun={onOpenRun}/>)}</details> : null}
   </section>;
 }

@@ -158,10 +158,10 @@ export function AiToolsPanel({
 
   const visible = filter === 'attention' ? attention : filter === 'ready' ? ready : filter === 'idle' ? idle : detected;
 
-  const headline = `${ready.length} 个工具可运行 · ${attention.length} 个需行动`;
-  const headlineDescription = attention.length
-    ? '接入、模型、执行在这里一次管好。'
-    : `${idle.length} 个未接入；可运行与需行动可同时成立。`;
+  const headline = !detected.length ? '尚未发现本机工具' : `${ready.length} 个工具可运行 · ${attention.length} 个需行动`;
+  const headlineDescription = !detected.length ? '安装工具后重新检查，或在下方添加自定义执行器。'
+    : attention.length ? '查看下方工具的待处理事项。'
+    : idle.length ? `${idle.length} 个工具尚未接入。` : '已发现的工具均已就绪。';
 
   const bindingStoreUnavailable = aiServices?.clients.binding_store_state === 'unreadable'
     || gatewayStatus?.bindings_available === false;
@@ -250,17 +250,17 @@ export function AiToolsPanel({
         <div><strong>绑定记录不可用，已暂停来源变更</strong><span>{aiServices?.clients.binding_store_error || gatewayStatus?.binding_store_error}</span></div>
         <button type="button" className="btn ai-service-tool-btn" onClick={onRefresh}><RefreshCw size={12} />重新检查</button>
       </div> : aiServices?.clients.binding_store_state === 'recovered' ? <div className="ai-client-sync-banner" role="status"><span>绑定记录已从有效备份恢复，请核对工具的分发状态。</span></div> : null}
-      <section className={`ai-overview ${attention.length ? 'attention' : 'ready'}`}>
+      <section className={`ai-overview ${attention.length ? 'attention' : ready.length ? 'ready' : 'empty'}`}>
         <div className="ai-overview-main">
-          <div className="ai-overview-icon">{attention.length ? <CircleAlert size={20} /> : <ShieldCheck size={20} />}</div>
+          <div className="ai-overview-icon">{attention.length ? <CircleAlert size={20} /> : ready.length ? <ShieldCheck size={20} /> : <MonitorDot size={20} />}</div>
           <div className="ai-overview-copy">
             <span className="ai-overview-eyebrow">工具接入</span>
             <strong>{headline}</strong>
-            <span>{headlineDescription} 快照：{snapshotTime}</span>
+            <span>{headlineDescription} <time dateTime={snapshotTime} title={new Date(snapshotTime).toLocaleString()}>检查于 {new Date(snapshotTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></span>
           </div>
         </div>
         {/* 计数只出现一次：工具多到摆得下筛选按钮时交给按钮，概览卡不再重复一遍。 */}
-        {detected.length < FILTER_ROW_MIN_TOOLS ? (
+        {detected.length > 0 && detected.length < FILTER_ROW_MIN_TOOLS ? (
           <div className="ai-overview-stats" aria-label="工具接入统计">
             <div><span>已就绪</span><strong>{ready.length}</strong></div>
             <div><span>待处理</span><strong className={attention.length ? 'warning-text' : ''}>{attention.length}</strong></div>
@@ -269,9 +269,9 @@ export function AiToolsPanel({
           </div>
         ) : null}
         <div className="ai-overview-actions">
-          <button className="btn btn-primary" disabled={Boolean(busyAction) || !actionable.length} onClick={onApplyAll}>
-            <PlugZap size={15} />{busyAction === 'apply-all' ? '接入中' : actionable.length ? '接入全部' : '已接入'}
-          </button>
+          {actionable.length ? <button className="btn btn-primary" disabled={Boolean(busyAction)} onClick={onApplyAll}>
+            <PlugZap size={15} />{busyAction === 'apply-all' ? '接入中' : '接入全部'}
+          </button> : <button type="button" className="btn btn-primary" disabled={Boolean(busyAction)} onClick={onRefresh}><RefreshCw size={15} />重新发现工具</button>}
           <button className="btn btn-quiet" disabled={Boolean(busyAction)} onClick={onTest}>{busyAction === 'test' ? <BusyIndicator size={13} /> : <Activity size={15} />}{busyAction === 'test' ? '检查中' : '检查连接'}</button>
         </div>
       </section>
@@ -288,7 +288,7 @@ export function AiToolsPanel({
 
       {dashboardEnabled && !identity?.authorized ? <div className="blocker account-blocker"><CircleAlert size={18} /><div><strong>工作台账号未连接</strong><span>不影响本机工具接入；需要工作台数据时再连接账号。</span></div><button className="btn" onClick={onOpenAccount}>连接账号</button></div> : null}
 
-      {!hasAnySource ? <div className="blocker"><CircleAlert size={18} /><div><strong>还没有 Agent 模型来源</strong><span>可直接使用客户端原生账号；需要 Agent 提供模型时再添加服务。</span></div><button className="btn" onClick={onOpenModelSources}>新增 AI 服务</button></div> : null}
+      {!hasAnySource ? <div className="ai-optional-source"><PlugZap size={16} aria-hidden="true" /><div><strong>由 Agent 提供模型（可选）</strong><span>原生账号可直接使用；统一分发模型时再添加服务。</span></div><button className="btn" onClick={onOpenModelSources}>新增 AI 服务</button></div> : null}
 
       <details className={`ai-advanced ai-gateway-advanced${gatewayStatus?.running ? ' is-running' : ''}`}>
         <summary>

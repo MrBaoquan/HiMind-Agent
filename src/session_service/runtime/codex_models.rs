@@ -1,6 +1,6 @@
 //! Native Codex model discovery without creating a thread or requesting inference.
 //! All pages share one deadline and owned process. No personal files are read here.
-use super::codex_rpc::CodexProcess;
+use super::codex_rpc::{CodexProcess, Rpc};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::process::Command;
@@ -16,13 +16,14 @@ pub(crate) struct NativeModel {
     pub model: String,
     pub label: String,
     pub is_default: bool,
+    pub image_input: Option<bool>,
 }
 
 #[cfg(test)]
 #[path = "codex_models_test_support.rs"]
 pub(crate) mod test_support;
 
-fn identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
         && value.as_bytes()[0].is_ascii_alphanumeric()
@@ -63,12 +64,24 @@ fn discover_with_command(
         Arc::new(|_| Ok(())),
         remaining(start, timeout)?,
     )?;
+    list(&process.rpc, start, timeout)
+}
+
+pub(super) fn image_input(rpc: &Rpc, model: &str) -> Option<bool> {
+    list(rpc, Instant::now(), Duration::from_secs(2))
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.model == model)?
+        .image_input
+}
+
+fn list(rpc: &Rpc, start: Instant, timeout: Duration) -> Result<Vec<NativeModel>, String> {
     let mut cursor = Value::Null;
     let mut seen_cursors = HashSet::new();
     let mut models = BTreeMap::<String, NativeModel>::new();
     let mut received = 0;
     for _ in 0..MAX_PAGES {
-        let page = process.rpc.call_with_timeout(
+        let page = rpc.call_with_timeout(
             "model/list",
             json!({"cursor":cursor,"limit":100,"includeHidden":false}),
             remaining(start, timeout)?,
@@ -88,7 +101,10 @@ fn discover_with_command(
             if hidden {
                 continue;
             }
-            let Some(model) = item["model"].as_str().filter(|model| identifier(model)) else {
+            let Some(model) = item["model"]
+                .as_str()
+                .filter(|model| valid_identifier(model))
+            else {
                 return Err("CODEX_MODEL_CATALOG_INVALID".into());
             };
             let label = item["displayName"]
@@ -102,6 +118,12 @@ fn discover_with_command(
                 is_default: item["isDefault"]
                     .as_bool()
                     .ok_or("CODEX_MODEL_CATALOG_INVALID")?,
+                image_input: item["inputModalities"].as_array().and_then(|modalities| {
+                    modalities
+                        .iter()
+                        .any(|value| value == "text" || value == "image")
+                        .then(|| modalities.iter().any(|value| value == "image"))
+                }),
             };
             if let Some(previous) = models.insert(model.into(), entry.clone()) {
                 if previous != entry {

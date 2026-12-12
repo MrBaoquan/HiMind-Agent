@@ -3,7 +3,7 @@ import type { WorkflowSubmissionStatus } from '../services/agentApi';
 import type { WorkbenchSubmissionContext, WorkbenchSubmissionScope } from '../services/extensionSubmission';
 import { WorkbenchAudienceDialog } from '../components/WorkbenchAudienceDialog';
 import { createOrganizationDirectoryAdapter, type OrganizationPage } from '../services/organizationDirectory';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState, type CSSProperties } from 'react';
 import { ArrowLeft, Blocks, CheckCircle2, ChevronDown, CircleAlert, Clock3, Copy, FileText, FolderOpen, FolderPlus, GitBranch, Hammer, Inbox, MessageCircle, MoreHorizontal, Plus, RefreshCw, Save, Search, Send, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -14,6 +14,8 @@ import { extensionKindIcons } from '../components/ExtensionKindMark';
 import { ExtensionIcon } from '../components/ExtensionIcon';
 import { InstructionProjectionPanel } from '../components/InstructionProjectionPanel';
 import { OperationPlanCard } from '../components/OperationPlanCard';
+import { PanelSplitter } from '../components/PanelSplitter';
+import { usePanelWidth } from '../components/usePanelWidth';
 import { FUNCTIONAL_CATEGORIES } from '../data/categoryCatalog';
 import { extensionKindLabels, extensionKindOrder } from '../data/extensionKinds';
 import { agentApi } from '../services/agentApi';
@@ -299,6 +301,8 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
   }, [kindFilter, query, workspaceProjects]);
   const selected = visible.find(project => project.key === selectedKey) || visible[0] || null;
   const hasRail = workspaceItems.length > 1;
+  const railId = useId();
+  const rail = usePanelWidth('himind.extension-dev-rail.width', { initial: 196, min: 170, max: 290, contentMin: 650 });
   // 新建扩展默认落在上次选过的目录：连着建几个扩展时不必每次重挑。
   const createRoot = workspaceItems.some(item => item.key === preferredWorkspace) ? preferredWorkspace : activeKey;
   const workspaceChoices = useMemo(() => {
@@ -460,7 +464,7 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
   };
 
   return <div className="development-page">
-      <PageHeader title="扩展开发" description={props.dashboardEnabled ? '创建、开发、测试并分发自己的 Agent 能力。' : '创建、开发和测试自己的 Agent 能力。'} actions={<>
+      <PageHeader title="开发工作区" actions={<>
       {/* 有左栏时，添加动作收进左栏的「+」；没有左栏时页头只留一个「添加」下拉。
           页头主操作始终是「新建扩展」，不再让三个同级按钮平分注意力。 */}
       {hasRail ? null : <ActionMenu label="添加" icon={<FolderPlus size={15} />} title="添加工作区或已有项目" disabled={busy} panelWidth={220}>
@@ -480,8 +484,10 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     {/* 构建、校验与打包已收回内核：没装扩展开发工具也能干活，但插件类扩展要 Go。 */}
 
     {readiness && !readiness.kernel.go.installed ? <div className="development-notice"><CircleAlert size={16} /><div><strong>Go 工具链未就绪</strong><span>插件类扩展需要 go 在 PATH 中；技能、工作流、专家、项目规则不受影响。</span></div></div> : null}
-    {props.loading ? <div className="development-body development-body-loading" role="status"><BusyIndicator size={16} /><span>正在读取工作区和扩展</span></div> : <div className={`development-body ${hasRail ? 'has-rail' : ''}`}>
-      {hasRail ? <aside className="development-rail" aria-label="开发工作区">
+    <div ref={rail.host} className={`development-body${props.loading ? ' development-body-loading' : hasRail ? ' has-rail' : ''}`}
+      style={{ '--development-rail-width': `${rail.width}px` } as CSSProperties}>
+      {props.loading ? <div role="status"><BusyIndicator size={16} /> 正在读取工作区和扩展</div> : <>
+      {hasRail ? <aside className="development-rail" id={railId} aria-label="开发工作区">
         <div className="development-rail-head"><strong>工作区</strong><ActionMenu variant="icon" icon={<Plus size={15} />} title="添加工作区或已有项目" disabled={busy} panelWidth={220}>
           {close => <>
             <ActionMenuItem icon={<FolderPlus size={15} />} label="添加工作区" onClick={() => { close(); void addWorkspace(); }} />
@@ -501,6 +507,8 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
           />)}
         </div>
       </aside> : null}
+      {hasRail ? <PanelSplitter label="调整扩展开发目录宽度" controls={railId} width={rail.width} min={170} max={rail.max} defaultWidth={196}
+        side="left" onResize={rail.resize} onSave={rail.save} /> : null}
       <div className="development-main">
         <header className="development-workspace-head">
           <div className="development-workspace-copy">
@@ -579,7 +587,8 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
           </main>
         </section>}
       </div>
-    </div>}
+      </>}
+    </div>
     {audienceRequest ? <WorkbenchAudienceDialog name={audienceRequest.name} version={audienceRequest.version} github={audienceRequest.github} update={audienceRequest.action === 'update' || audienceRequest.action === 'change'} published={audienceRequest.action === 'change'} directory={organizationDirectory} load={loadSubmissionContext} onClose={() => setAudienceRequest(undefined)} onConfirm={async (scope, revision) => {
       const { kind, id, version, action, submissionId } = audienceRequest;
       if (action === 'publish') return props.onPublishDistribution(kind, id, version, scope);

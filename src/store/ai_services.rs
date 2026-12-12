@@ -487,6 +487,22 @@ impl CustomAIService {
             .map(|endpoint| family.normalize_protocol(&endpoint.protocol))
     }
 
+    /// Identity of the inference route, including credential rotation.
+    pub(crate) fn routing_revision(&self, endpoint: &AIServiceEndpoint) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for component in [
+            self.created_at.as_str(),
+            endpoint.protocol.as_str(),
+            endpoint.base_url.as_str(),
+            self.encrypted_api_key.as_str(),
+        ] {
+            hash.update((component.len() as u64).to_le_bytes());
+            hash.update(component.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     pub(crate) fn public_json(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,

@@ -27,7 +27,9 @@ import type {
 import type { AIServiceCapability } from './aiServiceCapabilities';
 
 type AiConnectionsPageProps = {
+  addServiceRequest?: number;
   initialTab?: AiConnectionsTab;
+  onTabChange?: (tab: AiConnectionsTab) => void;
   identity: DashboardIdentityStatus | null;
   dashboardEnabled: boolean;
   targets: McpTargetDescriptor[];
@@ -106,7 +108,9 @@ const TAB_ORDER = AI_CONNECTIONS_TAB_ORDER;
 const TAB_LABELS = AI_CONNECTIONS_TAB_LABELS;
 
 export function AiConnectionsPage({
+  addServiceRequest,
   initialTab = 'mcp',
+  onTabChange,
   identity,
   dashboardEnabled,
   targets,
@@ -146,10 +150,12 @@ export function AiConnectionsPage({
   onSetAcpProfileEnabled,
   onRemoveAcpProfile,
 }: AiConnectionsPageProps) {
-  const [activeTab, setActiveTab] = useState<AiConnectionsTab>(initialTab);
+  const [fallbackTab, setFallbackTab] = useState<AiConnectionsTab>(initialTab);
+  const activeTab = onTabChange ? initialTab : fallbackTab;
+  const setActiveTab = (next: AiConnectionsTab) => { setFallbackTab(next); onTabChange?.(next); };
 
   useEffect(() => {
-    setActiveTab(initialTab);
+    setFallbackTab(initialTab);
   }, [initialTab]);
 
   // WAI-ARIA tabs 键盘约定：左右/上下键循环、Home/End 跳首尾，焦点跟着切换走。
@@ -167,7 +173,8 @@ export function AiConnectionsPage({
 
   return (
     <div className="ai-page">
-      <PageHeader title="AI 连接" description={AI_CONNECTIONS_DESCRIPTION} />
+      <div className="settings-page-heading">
+      <PageHeader title="AI 与执行器" description={AI_CONNECTIONS_DESCRIPTION} />
 
       <div className="ai-tabs" role="tablist" aria-label="AI 连接分类">
         {TAB_ORDER.map((tab, index) => (
@@ -185,10 +192,11 @@ export function AiConnectionsPage({
           >{TAB_LABELS[tab]}</button>
         ))}
       </div>
+      </div>
 
       {TAB_ORDER.filter(tab => tab !== activeTab).map(tab => <div key={tab} id={`ai-panel-${tab}`} role="tabpanel" aria-labelledby={`ai-tab-${tab}`} hidden />)}
       {activeTab === 'acp' ? (
-        <div id="ai-panel-acp" role="tabpanel" aria-labelledby="ai-tab-acp">
+        <div id="ai-panel-acp" role="tabpanel" aria-labelledby="ai-tab-acp" data-setting="model-runtime">
           <AcpProfilesPanel
             snapshot={acpProfiles}
             busyAction={busyAction}
@@ -198,8 +206,9 @@ export function AiConnectionsPage({
           />
         </div>
       ) : activeTab === 'services' ? (
-        <div id="ai-panel-services" role="tabpanel" aria-labelledby="ai-tab-services">
+        <div id="ai-panel-services" role="tabpanel" aria-labelledby="ai-tab-services" data-setting="model-services">
           <AiProvidersPanel
+            addServiceRequest={addServiceRequest}
             aiServices={aiServices}
             loadError={aiServicesError}
             templates={aiServiceTemplates}
@@ -215,7 +224,7 @@ export function AiConnectionsPage({
           />
         </div>
       ) : activeTab === 'gateway' ? (
-        <div id="ai-panel-gateway" role="tabpanel" aria-labelledby="ai-tab-gateway">
+        <div id="ai-panel-gateway" role="tabpanel" aria-labelledby="ai-tab-gateway" data-setting="model-gateway">
           <GatewayProfilesPanel
             profiles={gatewayProfiles}
             aiServices={aiServices}
@@ -230,7 +239,7 @@ export function AiConnectionsPage({
             : null}
         </div>
       ) : activeTab === 'routes' ? (
-        <div id="ai-panel-routes" role="tabpanel" aria-labelledby="ai-tab-routes">
+        <div id="ai-panel-routes" role="tabpanel" aria-labelledby="ai-tab-routes" data-setting="model-routes">
           <AiServiceRoutesPanel
             aiServices={aiServices}
             onOpenServices={() => setActiveTab('services')}
@@ -238,7 +247,7 @@ export function AiConnectionsPage({
           />
         </div>
       ) : (
-        <div id="ai-panel-mcp" role="tabpanel" aria-labelledby="ai-tab-mcp">
+        <div id="ai-panel-mcp" role="tabpanel" aria-labelledby="ai-tab-mcp" data-setting="model-tools">
           <AiToolsPanel
             targets={targets}
             aiServices={aiServices}

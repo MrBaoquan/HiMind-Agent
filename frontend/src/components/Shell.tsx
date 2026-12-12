@@ -1,15 +1,31 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
-import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle2, ChevronDown, CircleAlert, CircleHelp, CircleUserRound, Clapperboard, Clock3, Database, Download, ExternalLink, Eye, EyeOff, FileCode2, FileText, FolderOpen, Info, LayoutDashboard, LayoutGrid, LogOut, Menu, MessageCircle, Minus, MonitorPlay, Music, Package, PanelLeftClose, PanelLeftOpen, Puzzle, Radar, RefreshCw, Search, Settings, Sparkles, Square, Star, Terminal, Video, Workflow, Wrench, X, type LucideIcon } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
+import { Activity, CheckCircle2, ChevronDown, CircleHelp, CircleUserRound, Clock3, ExternalLink, FolderOpen, Inbox, Info, LogOut, Minus, RefreshCw, Search, Settings, Square, X } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
+import { GlobalNavigationRail } from './GlobalNavigationRail';
+import { ArrowLeft, PanelLeft, SquarePen } from 'lucide-react';
 import { useModalFocus } from './useModalFocus';
 import type { NavigationTarget, PageKey } from '../types';
-import { pageLabel, visibleNavigationSections, primaryNavigationItems, navigationSectionForPage, type NavigationItem } from '../navigation';
+import { pageLabel, navigationSectionForPage } from '../navigation';
 import type { CurrentTaskStatus, DashboardIdentityStatus, PluginQuickAccessView } from '../services/agentApi';
-import { compareQuickViews, dedupeQuickAccessViews, pickUniqueQuickAccessLabels, quickAccessKey, quickAccessLabel } from '../data/quickAccess';
+import { dedupeQuickAccessViews, quickAccessKey } from '../data/quickAccess';
 import { shortRunId, taskElapsedSeconds, taskTypeLabel } from '../pages/taskView';
 import { formatElapsedCn } from '../pages/workflowRunView';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import './ProductWorkspace.css';
+import { useAppTheme } from './useAppTheme';
+import { ConversationSidebarContext } from './ConversationSidebarContext';
+import { usePanelWidth } from './usePanelWidth';
+import { PanelSplitter } from './PanelSplitter';
+import { Plus } from 'lucide-react';
+import './ConversationShell.css';
+import { SecondarySidebarContext, type SidebarRegion } from './SecondarySidebarContext';
+import { useNavigationPreference } from './useNavigationPreference';
+import { migratePluginPins, normalizePluginPins, normalizePluginUsage, PLUGIN_APP_PINS_KEY, PLUGIN_APP_USAGE_KEY } from '../pluginApplicationPreferences';
+import { pluginApplicationIcon } from './PluginApplicationIcon';
+import { PluginApplicationsPage } from '../pages/PluginApplicationsPage';
+import './SecondaryWorkspace.css';
+import { ActionMenu, ActionMenuItem } from './ActionMenu';
 
 /**
  * 常驻运行条的数据：只取「第一条在跑的运行」做代表，数量用来提示后面还有。
@@ -44,6 +60,7 @@ type ShellProps = {
   currentPage: PageKey;
   approvalCount: number;
   workflowApprovalCount: number;
+  inboxComplete?: boolean;
   identity: DashboardIdentityStatus | null;
   dashboardEnabled: boolean;
   agentVersion: string;
@@ -55,7 +72,10 @@ type ShellProps = {
   activeRun: ActiveRunSummary | null;
   quickPluginViews: PluginQuickAccessView[];
   onNavigate: (target: NavigationTarget) => void;
-  onOpenPluginView: (pluginId: string, viewId: string) => void;
+  onBack?: () => void;
+  onOpenSearch?: () => void;
+  backLabel?: string;
+  onOpenPluginView: (pluginId: string, viewId: string) => void | Promise<void>;
   onOpenSettings: () => void;
   onOpenDashboard: () => void;
   onOpenBuiltinAi: () => void;
@@ -65,281 +85,25 @@ type ShellProps = {
   children: ReactNode;
 };
 
-const quickViewIconMap: Record<string, LucideIcon> = {
-  'app-window': AppWindow,
-  appwindow: AppWindow,
-  app: AppWindow,
-  window: AppWindow,
-  blocks: Blocks,
-  book: BookOpen,
-  'book-open': BookOpen,
-  cable: Cable,
-  calendar: CalendarDays,
-  'calendar-days': CalendarDays,
-  clapperboard: Clapperboard,
-  code: FileCode2,
-  download: Download,
-  database: Database,
-  file: FileText,
-  'file-code': FileCode2,
-  'file-code-2': FileCode2,
-  folder: FolderOpen,
-  'folder-open': FolderOpen,
-  grid: LayoutGrid,
-  'layout-grid': LayoutGrid,
-  dashboard: LayoutDashboard,
-  chart: LayoutGrid,
-  table: LayoutGrid,
-  extension: Puzzle,
-  plugin: Puzzle,
-  film: Clapperboard,
-  media: Video,
-  music: Music,
-  monitor: MonitorPlay,
-  'monitor-play': MonitorPlay,
-  package: Package,
-  puzzle: Puzzle,
-  radar: Radar,
-  settings: Settings,
-  sparkles: Sparkles,
-  terminal: Terminal,
-  video: Video,
-  play: MonitorPlay,
-  flow: Workflow,
-  workflow: Workflow,
-  wrench: Wrench,
-};
 
-function quickViewIcon(icon: string | undefined) {
-  const key = (icon || '').trim().toLowerCase().replace(/[ _]+/g, '-');
-  return quickViewIconMap[key] || AppWindow;
-}
 
-type QuickAccessUsage = Record<string, { count: number; lastUsed: number }>;
-type QuickAccessFilter = 'all' | 'favorites' | 'frequent';
-
-const QUICK_ACCESS_FAVORITES_KEY = 'himind.quick-access.favorites';
-const QUICK_ACCESS_HIDDEN_KEY = 'himind.quick-access.hidden';
-const QUICK_ACCESS_USAGE_KEY = 'himind.quick-access.usage';
-const QUICK_ACCESS_VISIBLE_LIMIT = 4;
-
-function readQuickAccessFavorites(): string[] {
-  try {
-    const value = JSON.parse(window.localStorage.getItem(QUICK_ACCESS_FAVORITES_KEY) || '[]');
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function readQuickAccessHidden(): string[] {
-  try {
-    const value = JSON.parse(window.localStorage.getItem(QUICK_ACCESS_HIDDEN_KEY) || '[]');
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function readQuickAccessUsage(): QuickAccessUsage {
-  try {
-    const value = JSON.parse(window.localStorage.getItem(QUICK_ACCESS_USAGE_KEY) || '{}');
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-    const usage: QuickAccessUsage = {};
-    for (const [key, raw] of Object.entries(value)) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-      const item = raw as { count?: unknown; lastUsed?: unknown };
-      const count = Number(item.count);
-      const lastUsed = Number(item.lastUsed);
-      if (!Number.isFinite(count) || count <= 0) continue;
-      usage[key] = { count: Math.min(Math.floor(count), 9999), lastUsed: Number.isFinite(lastUsed) ? lastUsed : 0 };
-    }
-    return usage;
-  } catch {
-    return {};
-  }
-}
-
-function quickViewSearchText(view: PluginQuickAccessView) {
-  return [view.short_title, view.title, view.plugin_name, view.plugin_id, view.view_id].join('\n').toLocaleLowerCase('zh-CN');
-}
-
-type QuickAccessDialogProps = {
-  views: PluginQuickAccessView[];
-  favorites: Set<string>;
-  hidden: Set<string>;
-  usage: QuickAccessUsage;
-  onToggleFavorite: (view: PluginQuickAccessView) => void;
-  onToggleHidden: (view: PluginQuickAccessView) => void;
-  onOpen: (view: PluginQuickAccessView) => void;
-  onClose: () => void;
-  returnFocusRef: RefObject<HTMLButtonElement | null>;
-};
-
-function QuickAccessDialog({ views, favorites, hidden, usage, onToggleFavorite, onToggleHidden, onOpen, onClose, returnFocusRef }: QuickAccessDialogProps) {
-  const dialogRef = useRef<HTMLElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<QuickAccessFilter>('all');
-  useModalFocus(dialogRef, true, onClose, searchRef, returnFocusRef);
-
-  const favoriteViews = useMemo(
-    () => views.filter(view => favorites.has(quickAccessKey(view))).sort(compareQuickViews),
-    [favorites, views],
-  );
-  const frequentViews = useMemo(
-    () => views
-      .filter(view => usage[quickAccessKey(view)]?.count > 0)
-      .sort((left, right) => {
-        const leftUsage = usage[quickAccessKey(left)];
-        const rightUsage = usage[quickAccessKey(right)];
-        return rightUsage.count - leftUsage.count
-          || rightUsage.lastUsed - leftUsage.lastUsed
-          || compareQuickViews(left, right);
-      }),
-    [usage, views],
-  );
-  const sourceViews = filter === 'favorites' ? favoriteViews : filter === 'frequent' ? frequentViews : [...views].sort(compareQuickViews);
-  const normalizedQuery = query.trim().toLocaleLowerCase('zh-CN');
-  const visibleViews = normalizedQuery
-    ? sourceViews.filter(view => quickViewSearchText(view).includes(normalizedQuery))
-    : sourceViews;
-
-  return (
-    <div className="quick-access-dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-      <section ref={dialogRef} className="quick-access-dialog" role="dialog" aria-modal="true" aria-labelledby="quick-access-dialog-title" tabIndex={-1}>
-        <header className="quick-access-dialog-head">
-          <div>
-            <h2 id="quick-access-dialog-title">全部工具</h2>
-            <p>搜索插件入口，收藏常用工具；隐藏只影响快捷栏，不会卸载插件。</p>
-          </div>
-          <button type="button" className="btn btn-icon" aria-label="关闭工具面板" title="关闭" onClick={onClose}><X size={16} /></button>
-        </header>
-        <div className="quick-access-dialog-search" role="search">
-          <Search size={16} aria-hidden="true" />
-          <input
-            ref={searchRef}
-            type="search"
-            value={query}
-            onChange={event => setQuery(event.target.value)}
-            onKeyDown={event => {
-              if (event.key === 'Enter' && visibleViews[0]) {
-                event.preventDefault();
-                onOpen(visibleViews[0]);
-              } else if (event.key === 'ArrowDown') {
-                event.preventDefault();
-                dialogRef.current?.querySelector<HTMLButtonElement>('[data-quick-row-main]')?.focus();
-              }
-            }}
-            placeholder="搜索工具、插件或视图"
-            aria-label="搜索快捷工具"
-          />
-          {query ? <button type="button" className="quick-access-dialog-search-clear" title="清空搜索" aria-label="清空搜索" onClick={() => { setQuery(''); searchRef.current?.focus(); }}><X size={14} /></button> : null}
-        </div>
-        <div className="quick-access-dialog-filters" aria-label="快捷工具筛选">
-          {([
-            ['all', '全部', views.length],
-            ['favorites', '收藏', favoriteViews.length],
-            ['frequent', '常用', frequentViews.length],
-          ] as const).map(([value, label, count]) => (
-            <button
-              key={value}
-              type="button"
-              className={filter === value ? 'active' : ''}
-              aria-pressed={filter === value}
-              onClick={() => setFilter(value)}
-            >
-              {label}<span>{count}</span>
-            </button>
-          ))}
-        </div>
-        <div className="quick-access-dialog-list" role="list" aria-label="插件工具">
-          {visibleViews.map(view => {
-            const key = quickAccessKey(view);
-            const Icon = quickViewIcon(view.icon);
-            const favorite = favorites.has(key);
-            const isHidden = hidden.has(key);
-            const viewUsage = usage[key];
-            return (
-              <div className={`quick-access-dialog-row${isHidden ? ' is-hidden' : ''}`} role="listitem" key={key} data-quick-access-key={key}>
-                <button type="button" className="quick-access-dialog-row-main" data-quick-row-main onClick={() => onOpen(view)}>
-                  <span className="quick-access-dialog-row-icon"><Icon size={18} strokeWidth={1.8} aria-hidden="true" /></span>
-                  <span className="quick-access-dialog-row-copy"><strong>{quickAccessLabel(view)}</strong><small>{view.plugin_name} · {view.title}</small></span>
-                </button>
-                <span className="quick-access-dialog-row-meta">
-                  {isHidden ? <span className="quick-access-dialog-tag hidden"><EyeOff size={11} aria-hidden="true" />已隐藏</span> : null}
-                  {favorite ? <span className="quick-access-dialog-tag favorite"><Star size={11} fill="currentColor" aria-hidden="true" />收藏</span> : null}
-                  {viewUsage?.count ? <span className="quick-access-dialog-tag">使用 {viewUsage.count} 次</span> : null}
-                </span>
-                <div className="quick-access-row-actions">
-                  <button
-                    type="button"
-                    className={`quick-access-favorite-button${favorite ? ' active' : ''}`}
-                    aria-label={favorite ? `取消收藏 ${quickAccessLabel(view)}` : `收藏 ${quickAccessLabel(view)}`}
-                    aria-pressed={favorite}
-                    title={favorite ? '取消收藏' : '收藏'}
-                    onClick={() => onToggleFavorite(view)}
-                  >
-                    <Star size={16} fill={favorite ? 'currentColor' : 'none'} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={`quick-access-hide-button${isHidden ? ' active' : ''}`}
-                    aria-label={isHidden ? `恢复 ${quickAccessLabel(view)} 到快捷栏` : `从快捷栏隐藏 ${quickAccessLabel(view)}`}
-                    aria-pressed={isHidden}
-                    title={isHidden ? '恢复到快捷栏' : '从快捷栏隐藏（不会卸载插件）'}
-                    onClick={() => onToggleHidden(view)}
-                  >
-                    {isHidden ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-          {!visibleViews.length ? (
-            <div className="quick-access-dialog-empty">
-              {filter === 'favorites' ? <Star size={24} aria-hidden="true" /> : filter === 'frequent' ? <Clock3 size={24} aria-hidden="true" /> : <Search size={24} aria-hidden="true" />}
-              <strong>{query ? '没有匹配的工具' : filter === 'favorites' ? '还没有收藏' : filter === 'frequent' ? '还没有常用记录' : '没有可用工具'}</strong>
-              <span>{query ? '换个关键词，或清空搜索查看全部入口。' : filter === 'favorites' ? '点击工具右侧的星标即可固定到顶部。' : '打开工具后会自动记录使用频次。'}</span>
-            </div>
-          ) : null}
-        </div>
-        <footer className="quick-access-dialog-foot">
-          <span>{visibleViews.length} / {views.length} 个入口</span>
-          <span>Enter 打开首个结果 · Esc 关闭</span>
-        </footer>
-      </section>
-    </div>
-  );
-}
-type MenuKey = 'agent' | 'view' | 'help';
-
-function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, sidebarCollapsed, sidebarTrigger, onToggleSidebar, onNavigate, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; sidebarCollapsed: boolean; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
-  const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
+function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, drawerOpen, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const closeOnPointerDown = (event: PointerEvent) => {
-      if (!menuBarRef.current?.contains(event.target as Node)) setOpenMenu(null);
-    };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setOpenMenu(null);
         setAboutOpen(false);
       }
     };
-    document.addEventListener('pointerdown', closeOnPointerDown);
     document.addEventListener('keydown', closeOnEscape);
     return () => {
-      document.removeEventListener('pointerdown', closeOnPointerDown);
       document.removeEventListener('keydown', closeOnEscape);
     };
   }, []);
 
-  const toggleMenu = (menu: MenuKey) => setOpenMenu(current => current === menu ? null : menu);
   const runAction = (action: () => void) => {
-    setOpenMenu(null);
     action();
   };
   useEffect(() => {
@@ -363,8 +127,7 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
     if (target instanceof Element && target.closest('button, a, input, select, [role="menu"]')) return;
     void invoke('window_toggle_maximize').catch(error => console.error('窗口最大化失败', error));
   };
-  const menuBadge = (item: NavigationItem) => item.badgeKey === 'inbox' && inboxCount > 0 ? <span className="menu-badge">{inboxCount}</span> : null;
-  const taskCenterLabel = pageLabel('tasks');
+  const taskCenterLabel = '执行动态';
   // 状态入口同时覆盖两条执行线：工作台任务（currentTask）和本机工作流/技能运行。
   // 后者以前只有停在「工作流」页才看得见，切到别的页面就不知道还有东西在跑。
   const busyLabel = currentTask ? '执行中' : activeRunCount > 0 ? `${activeRunCount} 个运行中` : '';
@@ -373,93 +136,57 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
     : activeRunCount > 0
       ? `${taskCenterLabel} · ${activeRunCount} 个任务运行中`
       : `${taskCenterLabel} · 当前没有执行中的任务`;
-  const visibleSections = visibleNavigationSections({ dashboardEnabled });
-  const conversationMode = currentPage === 'builtin-ai';
-  const sidebarLabel = conversationMode ? '主导航' : sidebarCollapsed ? '展开侧栏' : '收缩侧栏';
+
   return (
     <>
-      <div className="app-menu-bar" ref={menuBarRef} aria-label="应用菜单" data-tauri-drag-region onDoubleClick={handleTitleBarDoubleClick}>
+      <div className="app-menu-bar" data-navigation-history={onBack ? 'true' : undefined} ref={menuBarRef} aria-label="应用菜单" data-tauri-drag-region onDoubleClick={handleTitleBarDoubleClick}>
         <button
           type="button"
           ref={sidebarTrigger}
           className="app-sidebar-toggle"
-          title={sidebarLabel}
-          aria-label={sidebarLabel}
+          title="主导航"
+          aria-label="主导航"
           aria-controls="shell-sidebar"
-          aria-haspopup={conversationMode ? 'dialog' : undefined}
-          aria-expanded={conversationMode ? !sidebarCollapsed : undefined}
-          aria-pressed={conversationMode ? undefined : sidebarCollapsed}
+          aria-expanded={drawerOpen}
           onClick={onToggleSidebar}
         >
-          {conversationMode ? <Menu size={19} aria-hidden="true" /> : sidebarCollapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
+          <PanelLeft size={18} aria-hidden="true" />
         </button>
+        {onBack ? <button type="button" className="app-history-back" title={`${backLabel || '返回来源'} · Alt+←`} aria-label={backLabel || '返回来源'} onClick={() => runAction(onBack)}><ArrowLeft size={17} aria-hidden="true" /></button> : null}
         <div className="app-menu-brand" aria-label="HiMind Agent" data-tauri-drag-region>
-          <span className="app-menu-brand-mark"><span /></span>
-          <strong>HiMind Agent</strong>
-        </div>
-        <div className="app-menu-group">
-          <button type="button" className={openMenu === 'agent' ? 'active' : ''} onClick={() => toggleMenu('agent')} aria-expanded={openMenu === 'agent'}>
-            HiMind <ChevronDown size={13} aria-hidden="true" />
-          </button>
-          {openMenu === 'agent' ? (
-            <div className="app-menu-dropdown" role="menu">
-              <button type="button" role="menuitem" onClick={() => runAction(onOpenBuiltinAi)}><MessageCircle size={16} /><span>打开 AI 对话</span></button>
-              {dashboardEnabled ? <button type="button" role="menuitem" onClick={() => runAction(onOpenDashboard)}><ExternalLink size={16} /><span>打开工作台</span></button> : null}
-              <button type="button" role="menuitem" onClick={() => runAction(onOpenAgentDirectory)}><FolderOpen size={16} /><span>打开数据目录</span></button>
-              <button type="button" role="menuitem" disabled={updateBusy} onClick={() => runAction(onCheckUpdate)}>{updateBusy ? <BusyIndicator size={16} /> : <RefreshCw size={16} />}<span>{updateBusy ? '正在检查更新' : '检查更新'}</span></button>
+          <ActionMenu className="app-brand-menu" icon={<span className="app-menu-brand-mark" aria-hidden="true"><span /></span>} label="HiMind" title="应用菜单" align="start">
+            {close => <>
+              {dashboardEnabled ? <ActionMenuItem icon={<ExternalLink size={16} />} label="打开工作台" onClick={() => { close(); onOpenDashboard(); }} /> : null}
+              <ActionMenuItem icon={<FolderOpen size={16} />} label="打开数据目录" onClick={() => { close(); onOpenAgentDirectory(); }} />
+              <ActionMenuItem icon={updateBusy ? <BusyIndicator size={16} /> : <RefreshCw size={16} />} label={updateBusy ? '正在检查更新' : '检查更新'} disabled={updateBusy} onClick={() => { close(); onCheckUpdate(); }} />
+              <ActionMenuItem icon={<Info size={16} />} label="关于 HiMind" onClick={() => { close(); setAboutOpen(true); }} />
               <div className="app-menu-separator" role="separator" />
-              <button type="button" role="menuitem" className="danger" onClick={() => runAction(onQuit)}><LogOut size={16} /><span>退出 HiMind Agent</span></button>
-            </div>
-          ) : null}
-        </div>
-
-        <div className="app-menu-group">
-          <button type="button" className={openMenu === 'view' ? 'active' : ''} onClick={() => toggleMenu('view')} aria-expanded={openMenu === 'view'}>
-            查看 <ChevronDown size={13} aria-hidden="true" />
-          </button>
-          {openMenu === 'view' ? (
-            <div className="app-menu-dropdown" role="menu">
-              {visibleSections.map((section, sectionIndex) => <div key={section.id}>
-                  {sectionIndex > 0 ? <div className="app-menu-separator" role="separator" /> : null}
-                  {section.label ? <div className="app-menu-section-label">{section.label}</div> : null}
-                  {section.items.map(item => {
-                    const Icon = item.icon;
-                    return <button type="button" role="menuitem" key={item.key} onClick={() => runAction(() => onNavigate(item.key))}><Icon size={16} /><span>{item.label}</span>{menuBadge(item)}</button>;
-                  })}
-                </div>)}
-            </div>
-          ) : null}
-        </div>
-
-        <div className="app-menu-group">
-          <button type="button" className={openMenu === 'help' ? 'active' : ''} onClick={() => toggleMenu('help')} aria-expanded={openMenu === 'help'}>
-            帮助 <ChevronDown size={13} aria-hidden="true" />
-          </button>
-          {openMenu === 'help' ? (
-            <div className="app-menu-dropdown" role="menu">
-              <button type="button" role="menuitem" onClick={() => runAction(() => onNavigate('help'))}><BookOpen size={16} /><span>使用帮助</span></button>
-              <button type="button" role="menuitem" onClick={() => { setOpenMenu(null); setAboutOpen(true); }}><Info size={16} /><span>关于 HiMind</span></button>
-            </div>
-          ) : null}
+              <ActionMenuItem icon={<LogOut size={16} />} label="退出 HiMind Agent" danger onClick={() => { close(); onQuit(); }} />
+            </>}
+          </ActionMenu>
         </div>
         <div className="app-menu-drag-space" aria-hidden="true" data-tauri-drag-region />
         <div className="app-title-actions" aria-label="任务与帮助">
+          {onOpenSearch && !drawerOpen ? <button type="button" className="app-inbox-button app-search-button" aria-label="全局查找" title="全局查找（Ctrl+K）" aria-keyshortcuts="Control+K Meta+K" onClick={() => runAction(onOpenSearch)}><Search size={15} /><span className="product-inbox-label">查找</span></button> : null}
+          <button type="button" className={`app-inbox-button${currentPage === 'inbox' ? ' active' : ''}`} onClick={() => runAction(() => onNavigate({ page: 'inbox', navigation: 'push' }))} title={inboxComplete ? `待处理 · ${inboxCount} 项` : `待处理 · 已读取 ${inboxCount} 项，部分来源暂未完整读取`} aria-label={inboxComplete ? `待处理，${inboxCount} 项` : `待处理，已读取 ${inboxCount} 项`} aria-current={currentPage === 'inbox' ? 'page' : undefined}>
+            <Inbox size={16} aria-hidden="true" /><span className="product-inbox-label">待处理</span><span className="app-inbox-count">{inboxComplete ? inboxCount : inboxCount ? `${inboxCount}+` : '…'}</span>
+          </button>
           <button
             type="button"
-            className={`app-status-chip${busyLabel ? ' running' : ''}${currentPage === 'tasks' ? ' active' : ''}`}
-            onClick={() => runAction(() => onNavigate('tasks'))}
+            className={`app-status-chip${busyLabel ? ' running' : ''}`}
+            onClick={() => runAction(() => onNavigate({ page: 'work', workView: 'running' }))}
             title={statusTitle}
             aria-label={busyLabel ? `${taskCenterLabel}，${busyLabel}` : taskCenterLabel}
-            aria-current={currentPage === 'tasks' ? 'page' : undefined}
           >
             <Activity size={16} strokeWidth={1.9} aria-hidden="true" />
+            <span className="product-task-label">执行动态</span>
             {busyLabel ? <span className="app-status-chip-state"><BusyIndicator size={12} /><span>{busyLabel}</span></span> : null}
           </button>
           <span className="app-task-status-announcement" role="status" aria-atomic="true">{statusTitle}</span>
           <button
             type="button"
             className={`app-help-button${currentPage === 'help' ? ' active' : ''}`}
-            onClick={() => runAction(() => onNavigate('help'))}
+            onClick={() => runAction(() => onNavigate({ page: 'help', navigation: 'push' }))}
             title="帮助中心 · 查看能做什么"
             aria-label="帮助中心"
             aria-current={currentPage === 'help' ? 'page' : undefined}
@@ -490,29 +217,45 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
   );
 }
 
-export function Shell({ currentPage, approvalCount, workflowApprovalCount, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeRun, quickPluginViews, onNavigate, onOpenPluginView, onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
+export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeRun, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
+  useAppTheme();
   const conversationMode = currentPage === 'builtin-ai';
-  const [conversationSidebarOpen, setConversationSidebarOpen] = useState(false);
-  const [wideNavigation, setWideNavigation] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
+  const region = (['workflows','schedules','plugin-apps'].includes(currentPage) ? currentPage : null) as SidebarRegion | null;
+  const sidebarLabel = conversationMode ? '会话工作区' : region === 'workflows' ? '工作流导航' : region === 'schedules' ? '定时任务导航' : '插件应用导航';
+  const hasSidebar = conversationMode || Boolean(region);
+  const section = navigationSectionForPage(currentPage);
+  const [navigationOpen, setNavigationOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try { return localStorage.getItem('himind.main-sidebar.collapsed') === 'true'; } catch { return false; }
+  });
+  const [regionCollapsed,setRegionCollapsed] = useState<Record<string,boolean>>(() => { try { const value = JSON.parse(localStorage.getItem('himind.region-sidebar.collapsed') || '{}'); return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; } catch { return {}; } });
+  const collapsed = conversationMode ? sidebarCollapsed : Boolean(region && regionCollapsed[region]);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const sidebar = usePanelWidth('himind.main-sidebar.width', { initial: 260, min: 220, max: 360, contentMin: 400 });
+  const [conversationSidebarHost, setConversationSidebarHost] = useState<HTMLDivElement | null>(null);
+  const [secondaryHost,setSecondaryHost] = useState<HTMLDivElement | null>(null);
+  const { value: pluginPins, update: updatePluginPins, error: pluginPinError } = useNavigationPreference(PLUGIN_APP_PINS_KEY,normalizePluginPins);
+  const { value: pluginUsage, update: updatePluginUsage } = useNavigationPreference(PLUGIN_APP_USAGE_KEY,normalizePluginUsage);
+  const pluginViews = useMemo(() => dedupeQuickAccessViews(quickPluginViews),[quickPluginViews]);
   useEffect(() => {
-    const media = window.matchMedia('(min-width: 1024px)');
+    try { if (localStorage.getItem(PLUGIN_APP_PINS_KEY) === null) updatePluginPins(migratePluginPins(JSON.parse(localStorage.getItem('himind.quick-access.favorites') || '[]'),JSON.parse(localStorage.getItem('himind.quick-access.hidden') || '[]'))); } catch { /* existing preferences remain available */ }
+  }, []);
+  const togglePluginPin = (view: PluginQuickAccessView) => { const key = quickAccessKey(view); updatePluginPins(current => current.includes(key) ? current.filter(item => item !== key) : [...current,key]); };
+  const openPluginApplication = async (view: PluginQuickAccessView) => {
+    await onOpenPluginView(view.plugin_id,view.view_id);
+    const key = quickAccessKey(view);
+    updatePluginUsage(current => ({...current,[key]:{count:Math.min((current[key]?.count || 0) + 1,9999),lastUsed:Date.now()}}));
+  };
+  const [wideNavigation, setWideNavigation] = useState(() => window.matchMedia('(min-width: 900px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 900px)');
     const sync = () => setWideNavigation(media.matches);
     sync();
     media.addEventListener('change', sync);
     return () => media.removeEventListener('change', sync);
   }, []);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    try {
-      return window.localStorage.getItem('himind.sidebar.collapsed') === '1';
-    } catch {
-      return false;
-    }
-  });
+
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const [quickAccessOpen, setQuickAccessOpen] = useState(false);
-  const [favoriteQuickAccessKeys, setFavoriteQuickAccessKeys] = useState<string[]>(readQuickAccessFavorites);
-  const [hiddenQuickAccessKeys, setHiddenQuickAccessKeys] = useState<string[]>(readQuickAccessHidden);
-  const [quickAccessUsage, setQuickAccessUsage] = useState<QuickAccessUsage>(readQuickAccessUsage);
   const sidebarTrigger = useRef<HTMLButtonElement>(null);
   const sidebarDrawer = useRef<HTMLElement>(null);
   const sidebarDrawerClose = useRef<HTMLButtonElement>(null);
@@ -520,31 +263,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   const contentRef = useRef<HTMLDivElement>(null);
   const focusConversationEntry = useRef(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
-  const quickAccessTriggerRef = useRef<HTMLButtonElement>(null);
-  const favoriteQuickAccessSet = useMemo(() => new Set(favoriteQuickAccessKeys), [favoriteQuickAccessKeys]);
-  const hiddenQuickAccessSet = useMemo(() => new Set(hiddenQuickAccessKeys), [hiddenQuickAccessKeys]);
-  const normalizedQuickPluginViews = useMemo(() => dedupeQuickAccessViews(quickPluginViews), [quickPluginViews]);
-  const quickBarPluginViews = useMemo(
-    () => normalizedQuickPluginViews.filter(view => !hiddenQuickAccessSet.has(quickAccessKey(view))),
-    [hiddenQuickAccessSet, normalizedQuickPluginViews],
-  );
-  const visibleQuickPluginViews = useMemo(() => {
-    const ordered = [
-      ...quickBarPluginViews.filter(view => favoriteQuickAccessSet.has(quickAccessKey(view))),
-      ...quickBarPluginViews
-        .filter(view => (quickAccessUsage[quickAccessKey(view)]?.count || 0) > 0)
-        .sort((left, right) => {
-          const leftUsage = quickAccessUsage[quickAccessKey(left)];
-          const rightUsage = quickAccessUsage[quickAccessKey(right)];
-          return rightUsage.count - leftUsage.count
-            || rightUsage.lastUsed - leftUsage.lastUsed
-            || compareQuickViews(left, right);
-        }),
-      ...[...quickBarPluginViews].sort(compareQuickViews),
-    ];
-    return pickUniqueQuickAccessLabels(ordered, QUICK_ACCESS_VISIBLE_LIMIT);
-  }, [favoriteQuickAccessSet, quickBarPluginViews, quickAccessUsage]);
-  const quickAccessCountLabel = normalizedQuickPluginViews.length > 99 ? '99+' : String(normalizedQuickPluginViews.length);
+  const accountTrigger = useRef<HTMLButtonElement>(null);
   // 常驻运行条优先跟随工作台任务；没有工作台任务时跟随本机在跑的第一个运行，
   // 这样未连接工作台（独立模式）时也能看到「有东西正在执行」和已运行时长。
   const localRun = dashboardEnabled && currentTask ? null : activeRun;
@@ -558,55 +277,23 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
       contentRef.current?.querySelector<HTMLElement>('[data-conversation-entry]')?.focus({ preventScroll: true });
     }
   }, [currentPage]);
-  const drawerOpen = conversationMode && conversationSidebarOpen;
-  const conversationRail = conversationMode && wideNavigation;
-  const closeConversationSidebar = () => {
+  const drawerOpen = hasSidebar && navigationOpen;
+  const toolsNeedSpace = toolsOpen && sidebar.available >= 960 && sidebar.available - 52 - sidebar.width < 730;
+  const sidebarVisible = hasSidebar && (drawerOpen || (wideNavigation && !collapsed && !(conversationMode && toolsNeedSpace)));
+  const closeNavigation = () => {
     setAccountMenuOpen(false);
-    setConversationSidebarOpen(false);
+    setNavigationOpen(false);
   };
-  useModalFocus(sidebarDrawer, drawerOpen, closeConversationSidebar, sidebarDrawerClose, sidebarTrigger);
-  useEffect(() => {
-    if (!conversationMode) setConversationSidebarOpen(false);
-  }, [conversationMode]);
-  useEffect(() => {
-    const nav = sidebarNavRef.current;
-    if (!nav) return;
-    nav.querySelector<HTMLButtonElement>('button.active')?.scrollIntoView({ block: 'nearest' });
-  }, [currentPage, dashboardEnabled]);
-  useEffect(() => {
-    try {
-      window.localStorage.setItem('himind.sidebar.collapsed', sidebarCollapsed ? '1' : '0');
-    } catch {
-      // Local storage may be unavailable in restricted webview profiles.
-    }
-  }, [sidebarCollapsed]);
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(QUICK_ACCESS_FAVORITES_KEY, JSON.stringify(favoriteQuickAccessKeys));
-    } catch {
-      // Favorites remain usable in memory if the webview blocks storage.
-    }
-  }, [favoriteQuickAccessKeys]);
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(QUICK_ACCESS_HIDDEN_KEY, JSON.stringify(hiddenQuickAccessKeys));
-    } catch {
-      // Hiding remains usable in memory if the webview blocks storage.
-    }
-  }, [hiddenQuickAccessKeys]);
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(QUICK_ACCESS_USAGE_KEY, JSON.stringify(quickAccessUsage));
-    } catch {
-      // Usage ordering remains usable in memory if the webview blocks storage.
-    }
-  }, [quickAccessUsage]);
+  useModalFocus(sidebarDrawer, drawerOpen, closeNavigation, sidebarDrawerClose, sidebarTrigger);
   useEffect(() => {
     const closeOnPointerDown = (event: PointerEvent) => {
       if (!accountMenuRef.current?.contains(event.target as Node)) setAccountMenuOpen(false);
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setAccountMenuOpen(false);
+      if (event.key === 'Escape' && accountMenuOpen) {
+        setAccountMenuOpen(false);
+        accountTrigger.current?.focus({ preventScroll: true });
+      }
     };
     document.addEventListener('pointerdown', closeOnPointerDown);
     document.addEventListener('keydown', closeOnEscape);
@@ -614,7 +301,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
       document.removeEventListener('pointerdown', closeOnPointerDown);
       document.removeEventListener('keydown', closeOnEscape);
     };
-  }, []);
+  }, [accountMenuOpen]);
   useEffect(() => {
     // 桌面 WebView 不应把浏览器的默认菜单带进应用；编辑控件仍保留
     // 系统菜单，避免复制、粘贴和输入法操作退化。
@@ -628,35 +315,38 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
     return () => document.removeEventListener('contextmenu', suppressBrowserContextMenu, true);
   }, []);
 
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (!event.defaultPrevented && !event.isComposing && !event.repeat && (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey
+        && ['Digit1', 'Digit2', 'Digit3'].includes(event.code)
+        && ![...document.querySelectorAll('[aria-modal="true"]')].some(node => node.getClientRects().length)) {
+        event.preventDefault();
+        onNavigate(event.code === 'Digit1' ? 'builtin-ai' : event.code === 'Digit2' ? 'schedules' : 'workflows');
+        closeNavigation();
+        return;
+      }
+      if (event.defaultPrevented || event.isComposing || event.repeat || !(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'n') return;
+      if ([...document.querySelectorAll('[aria-modal="true"]')].some(node => node.getClientRects().length)) return;
+      event.preventDefault(); onNavigate({ page: 'builtin-ai', newConversation: true }); closeNavigation();
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  }, [onNavigate]);
+
+  useEffect(() => {
+    if (!conversationMode) return;
+    const search = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
+      if (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable="true"],[role="textbox"]')) return;
+      if ([...document.querySelectorAll('[aria-modal="true"]')].some(node => node.getClientRects().length)) return;
+      event.preventDefault(); window.dispatchEvent(new Event('himind:conversation-search')); closeNavigation();
+    };
+    window.addEventListener('keydown', search, true); return () => window.removeEventListener('keydown', search, true);
+  }, [conversationMode]);
+
   const runAccountAction = (action: () => void) => {
     setAccountMenuOpen(false);
     action();
-  };
-  const recordQuickAccessUse = (view: PluginQuickAccessView) => {
-    const key = quickAccessKey(view);
-    setQuickAccessUsage(current => {
-      const previous = current[key];
-      return {
-        ...current,
-        [key]: {
-          count: Math.min((previous?.count || 0) + 1, 9999),
-          lastUsed: Date.now(),
-        },
-      };
-    });
-  };
-  const openQuickAccessView = (view: PluginQuickAccessView) => {
-    recordQuickAccessUse(view);
-    setQuickAccessOpen(false);
-    onOpenPluginView(view.plugin_id, view.view_id);
-  };
-  const toggleQuickAccessFavorite = (view: PluginQuickAccessView) => {
-    const key = quickAccessKey(view);
-    setFavoriteQuickAccessKeys(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
-  };
-  const toggleQuickAccessHidden = (view: PluginQuickAccessView) => {
-    const key = quickAccessKey(view);
-    setHiddenQuickAccessKeys(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
   };
   const openDashboardAccount = () => {
     onNavigate('dashboard');
@@ -664,51 +354,48 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   };
   // The rail is narrow, so the account row keeps a short name and a one-word
   // state while the wider account popover carries the fuller wording.
-  const accountName = dashboardEnabled ? (identity?.authorized ? identity.user_name || 'HiMind 账号' : 'HiMind 账号') : '本机运行';
+  const accountName = dashboardEnabled ? (identity?.authorized ? identity.user_name || 'HiMind 账号' : '登录') : '本机运行';
   const accountStatus = dashboardEnabled ? (identity?.authorized ? '已连接' : '未连接') : '服务就绪';
   const accountDetail = dashboardEnabled ? (identity?.authorized ? '当前工作台账号' : '尚未连接工作台账号') : '本机服务已就绪';
   const accountHealthy = !dashboardEnabled || Boolean(identity?.authorized);
   const accountInitial = dashboardEnabled && identity?.authorized ? (identity.user_name || '').trim().slice(0, 1) : '';
 
   return (
-    <div className={`shell${conversationMode ? ' conversation-shell' : ''}`}>
-      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} sidebarCollapsed={conversationMode ? !drawerOpen : sidebarCollapsed} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
-        if (!conversationMode) setSidebarCollapsed(current => !current);
-        else if (drawerOpen) closeConversationSidebar();
-        else setConversationSidebarOpen(true);
-      }} onNavigate={onNavigate} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
-      <div className={`shell-body${drawerOpen && conversationRail ? ' conversation-drawer-over-rail' : ''}`}>
-        {drawerOpen ? <div className="conversation-nav-scrim" aria-hidden="true" onClick={closeConversationSidebar} /> : null}
-        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar${drawerOpen ? ' conversation-nav-drawer' : conversationRail ? ' collapsed conversation-nav-rail' : sidebarCollapsed && !conversationMode ? ' collapsed' : ''}`} hidden={conversationMode && !drawerOpen && !conversationRail} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? '主导航' : undefined}>
-        {drawerOpen ? <header className="conversation-nav-head"><strong>HiMind Agent</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label="关闭主导航" onClick={closeConversationSidebar}><X size={17} aria-hidden="true" /></button></header> : null}
-        <nav ref={sidebarNavRef} aria-label="主导航">
-          <div className="sidebar-nav-group">
-            {primaryNavigationItems.map(item => <button
-              type="button"
-              key={item.key}
-              className={item.pages.includes(currentPage) ? 'active' : ''}
-              onClick={() => {
-                if (item.key === 'builtin-ai' && !conversationMode && !wideNavigation) focusConversationEntry.current = true;
-                if (drawerOpen) closeConversationSidebar();
-                onNavigate(item.key);
-              }}
-              aria-current={item.pages.includes(currentPage) ? 'page' : undefined}
-              aria-label={item.label}
-              title={item.label}
-            >
-              <item.icon size={17} strokeWidth={1.8} aria-hidden="true" />
-              <span>{item.label}</span>
-              {item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? <span className="badge">{approvalCount + workflowApprovalCount}</span> : null}
-              {item.key === 'workflows' && activeRunCount > 0 ? <span className="nav-live-badge" title={`${activeRunCount} 个任务运行中`}><span className="nav-live-dot" aria-hidden="true" />{activeRunCount}</span> : null}
-            </button>)}
-          </div>
-        </nav>
-        <div className="sidebar-footer" ref={accountMenuRef}>
+    <SecondarySidebarContext.Provider value={{ host: secondaryHost, region, visible: sidebarVisible, close: closeNavigation }}>
+    <ConversationSidebarContext.Provider value={{ host: conversationSidebarHost, visible: conversationMode && sidebarVisible, onToolsOpen: setToolsOpen,
+      activate: keepSidebar => { onNavigate('builtin-ai'); if (!keepSidebar) closeNavigation(); } }}>
+    <div ref={sidebar.host} className={`shell product-workspace codex-workspace${conversationMode ? ' conversation-shell' : ''}${region ? ' has-region-workspace' : ''}${collapsed ? ' is-sidebar-collapsed' : ''}`}
+      style={{ '--main-sidebar-width': `${sidebar.width}px` } as CSSProperties}>
+      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} drawerOpen={sidebarVisible} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
+        if (!hasSidebar) { onNavigate('builtin-ai'); closeNavigation(); return; }
+        if (conversationMode && toolsNeedSpace) {
+          if (drawerOpen) closeNavigation(); else setNavigationOpen(true);
+        } else if (wideNavigation) {
+          const next = !collapsed;
+          if (conversationMode) {
+            setSidebarCollapsed(next);
+            try { localStorage.setItem('himind.main-sidebar.collapsed', String(next)); } catch { /* window state remains usable */ }
+          } else if (region) {
+            const value = {...regionCollapsed,[region]:next}; setRegionCollapsed(value);
+            try { localStorage.setItem('himind.region-sidebar.collapsed',JSON.stringify(value)); } catch { /* window state remains usable */ }
+          }
+          closeNavigation();
+        } else if (drawerOpen) closeNavigation();
+        else setNavigationOpen(true);
+      }} onNavigate={onNavigate} onBack={onBack} backLabel={backLabel} onOpenSearch={onOpenSearch} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
+      <div className={`shell-body${drawerOpen && wideNavigation ? ' product-drawer-over-rail' : ''}`}>
+        <GlobalNavigationRail currentPage={currentPage} dashboardEnabled={dashboardEnabled} inert={drawerOpen}
+          pluginPins={pluginPins.flatMap(key => { const view = pluginViews.find(view => quickAccessKey(view) === key); return view ? [{key,label:`${view.plugin_name} · ${view.title}`,icon:pluginApplicationIcon(view.icon),onOpen:() => { void openPluginApplication(view).catch(() => {}); },onRemove:() => togglePluginPin(view)}] : []; })}
+          onNavigate={target => { onNavigate(target); closeNavigation(); }}>
+        <div className="sidebar-footer global-rail-footer" ref={accountMenuRef}>
+          <div className="global-rail-divider" role="separator" />
+          <button type="button" className="main-settings-entry" aria-label="设置" title="设置" onClick={onOpenSettings}><Settings size={20} aria-hidden="true" /><span>设置</span></button>
           <button
+            ref={accountTrigger}
             className={`sidebar-account ${dashboardEnabled && identity?.authorized ? 'authorized' : ''}${!dashboardEnabled ? ' independent-account' : ''}${accountMenuOpen ? ' open' : ''}`}
             type="button"
             onClick={() => setAccountMenuOpen(current => !current)}
-            title="打开账号菜单"
+            title={accountName + ' · ' + accountStatus}
             aria-label="打开账号菜单"
             aria-haspopup="menu"
             aria-expanded={accountMenuOpen}
@@ -732,75 +419,29 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
                 <CircleUserRound size={17} aria-hidden="true" />
                 <span><strong>账号与凭据</strong><small>管理工作台、插件和服务凭据</small></span>
               </button> : null}
-              <button type="button" role="menuitem" className={currentPage === 'settings' || currentPage === 'ai' || currentPage === 'logs' ? 'active' : ''} onClick={() => runAccountAction(onOpenSettings)}>
-                <Settings size={17} aria-hidden="true" />
-                <span><strong>设置</strong><small>连接、权限与运行状态</small></span>
-              </button>
+
             </div>
           ) : null}
         </div>
+        </GlobalNavigationRail>
+        {drawerOpen ? <div className="product-nav-scrim" aria-hidden="true" onClick={closeNavigation} /> : null}
+        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar conversation-main-sidebar${!conversationMode ? ' region-sidebar' : ''} ${drawerOpen ? 'product-nav-drawer' : ''}`} hidden={!sidebarVisible} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? '主导航' : sidebarLabel}>
+        {drawerOpen ? <header className="product-nav-head"><strong>HiMind Agent</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label="关闭主导航" onClick={closeNavigation}><X size={17} aria-hidden="true" /></button></header> : null}
+        <nav hidden={!conversationMode} ref={sidebarNavRef} className="conversation-main-actions" aria-label="会话导航">
+          <button type="button" className="main-new-conversation" aria-keyshortcuts="Control+n Meta+n" onClick={() => { onNavigate({ page: 'builtin-ai', newConversation: true }); closeNavigation(); }}><SquarePen size={17} aria-hidden="true" /><span>新对话</span><kbd aria-hidden="true">Ctrl N</kbd></button>
+          <button type="button" aria-keyshortcuts="Control+k Meta+k" onClick={() => { window.dispatchEvent(new Event('himind:conversation-search')); closeNavigation(); }}><Search size={17} aria-hidden="true" /><span>搜索</span><kbd aria-hidden="true">Ctrl K</kbd></button>
+
+        </nav>
+        <div hidden={!conversationMode} ref={setConversationSidebarHost} className="conversation-main-history" />
+        <div hidden={conversationMode} ref={setSecondaryHost} className="secondary-sidebar-host" />
         </aside>
+        {wideNavigation && sidebarVisible && !drawerOpen ? <PanelSplitter label="调整主侧栏宽度" controls="shell-sidebar" width={sidebar.width} min={220} max={sidebar.max} defaultWidth={260} side="left" onResize={sidebar.resize} onSave={sidebar.save} /> : null}
         <main className={`main${conversationMode ? ' builtin-ai-main' : ''}`} inert={drawerOpen}>
-          {!conversationMode && normalizedQuickPluginViews.length ? (
-            <div className="quick-access-bar" aria-label="快捷入口">
-              <span className="quick-access-caption">快捷工具</span>
-              <div className="quick-access-items" role="toolbar" aria-label="插件快捷入口">
-                {visibleQuickPluginViews.map(view => {
-                  const Icon = quickViewIcon(view.icon);
-                  const label = quickAccessLabel(view);
-                  const key = quickAccessKey(view);
-                  const favorite = favoriteQuickAccessSet.has(key);
-                  const accessibleLabel = `${view.plugin_name} · ${view.title}`;
-                  return (
-                    <button
-                      type="button"
-                      key={key}
-                      className={`quick-access-button${favorite ? ' is-favorite' : ''}`}
-                      data-quick-access-key={key}
-                      onClick={() => openQuickAccessView(view)}
-                      aria-label={accessibleLabel}
-                      title={favorite ? `已收藏 · ${accessibleLabel}` : accessibleLabel}
-                    >
-                      <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
-                      <span className="quick-access-button-label">{label}</span>
-                      {favorite ? <Star className="quick-access-favorite-mark" size={10} fill="currentColor" aria-hidden="true" /> : null}
-                    </button>
-                  );
-                })}
-              </div>
-              <button
-                ref={quickAccessTriggerRef}
-                type="button"
-                className="quick-access-button quick-access-all-button"
-                onClick={() => setQuickAccessOpen(true)}
-                aria-label="打开全部工具并搜索"
-                aria-haspopup="dialog"
-                aria-expanded={quickAccessOpen}
-                title="搜索、收藏和管理全部插件工具"
-              >
-                <Search size={17} strokeWidth={1.8} aria-hidden="true" />
-                <span className="quick-access-button-label">全部工具</span>
-                <span className="quick-access-count" aria-hidden="true">{quickAccessCountLabel}</span>
-              </button>
-            </div>
-          ) : null}
-          {quickAccessOpen ? (
-            <QuickAccessDialog
-              views={normalizedQuickPluginViews}
-              favorites={favoriteQuickAccessSet}
-              hidden={hiddenQuickAccessSet}
-              usage={quickAccessUsage}
-              onToggleFavorite={toggleQuickAccessFavorite}
-              onToggleHidden={toggleQuickAccessHidden}
-              onOpen={openQuickAccessView}
-              onClose={() => setQuickAccessOpen(false)}
-              returnFocusRef={quickAccessTriggerRef}
-            />
-          ) : null}
-          <div className="main-content" ref={contentRef}>
-            {(navigationSectionForPage(currentPage)?.items.length ?? 0) > 1 ? <nav className="section-navigation" aria-label={`${navigationSectionForPage(currentPage)?.label}导航`}>
-              {navigationSectionForPage(currentPage)?.items.filter(item => !item.visibleIf || item.visibleIf({ dashboardEnabled })).map(item => <button type="button" key={item.key} className={currentPage === item.key ? 'active' : ''} aria-current={currentPage === item.key ? 'page' : undefined} onClick={() => onNavigate(item.key)}>{item.label}{item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? ` (${approvalCount + workflowApprovalCount})` : ''}</button>)}
+          {!conversationMode && !region && section && section.items.length > 1 && !['work', 'automation'].includes(section.id) ? <nav className="section-navigation" aria-label={`${section.label}导航`}>
+              {section.items.filter(item => !item.visibleIf || item.visibleIf({ dashboardEnabled })).map(item => <button type="button" key={item.key} className={currentPage === item.key ? 'active' : ''} aria-current={currentPage === item.key ? 'page' : undefined} onClick={() => onNavigate(item.target || item.key)}>{item.label}{item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? ` (${approvalCount + workflowApprovalCount})` : ''}</button>)}
             </nav> : null}
+          <div className="main-content" ref={contentRef}>
+            <PluginApplicationsPage active={currentPage === 'plugin-apps'} views={pluginViews} pins={pluginPins} usage={pluginUsage} error={pluginPinError} onTogglePin={togglePluginPin} onOpen={openPluginApplication} />
             {currentPage === 'builtin-ai' ? null : dashboardEnabled && currentTask ? (
               <button type="button" className="current-task-strip" onClick={() => onNavigate('tasks')} title="查看我的任务">
                 <BusyIndicator size={15} />
@@ -825,5 +466,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
         </main>
       </div>
     </div>
+    </ConversationSidebarContext.Provider>
+    </SecondarySidebarContext.Provider>
   );
 }

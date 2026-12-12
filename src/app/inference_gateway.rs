@@ -1168,6 +1168,28 @@ fn capability_observation_key(binding: &GatewayBinding) -> (String, String) {
     )
 }
 
+fn conversation_request_has_image(binding: &GatewayBinding, request: &Value) -> bool {
+    binding.client == crate::session_service::service_routes::CLIENT_ID
+        && ["input", "messages"].into_iter().any(|field| {
+            request[field].as_array().into_iter().flatten()
+                .rfind(|message| message["role"] == "user")
+                .is_some_and(|message| {
+                    message["content"].as_array().into_iter().flatten().any(|part| {
+                        matches!(part["type"].as_str(), Some("input_image" | "image_url"))
+                    })
+                })
+        })
+}
+
+fn observe_accepted_conversation_image(binding: &GatewayBinding, body: &[u8]) {
+    if binding.client == crate::session_service::service_routes::CLIENT_ID
+        && serde_json::from_slice::<Value>(body)
+            .is_ok_and(|request| conversation_request_has_image(binding, &request))
+    {
+        persistence::observation_success(&binding.exposed_model, &binding.protocol, "user_image_accepted");
+    }
+}
+
 /// 已有两次以上成功回退观测时，提前把同一 Provider 的同类请求收敛到已知可用形状，
 /// 避免每个新会话都先撞一次 400。只处理 Responses 入口。
 fn apply_observed_responses_fallbacks(
@@ -2150,8 +2172,11 @@ fn forward(
     let normalized_responses = if kind == "openai-responses" {
         let request: Value = serde_json::from_slice(body)
             .map_err(|_| translate_error(stream, "Responses 请求体不是合法 JSON"))?;
-        let normalized = crate::app::responses_media::normalize_request(request)
-            .map_err(|error| media_normalize_error(stream, &error))?;
+        let normalized = if binding.client == crate::session_service::service_routes::CLIENT_ID {
+            crate::app::responses_media::normalize_conversation_request(request)
+        } else {
+            crate::app::responses_media::normalize_request(request)
+        }.map_err(|error| media_normalize_error(stream, &error))?;
         if normalized.stats.images_total > 0 {
             persistence::event(GatewayEvent::MediaNormalized);
         }
@@ -2358,7 +2383,10 @@ fn forward(
             );
             return Ok(());
         }
-        if matches!(status.as_u16(), 400 | 422) {
+        if matches!(status.as_u16(), 400 | 422)
+            || (status.as_u16() == 415
+                && response_binding.client == crate::session_service::service_routes::CLIENT_ID)
+        {
             let request = serde_json::from_slice::<Value>(
                 final_request_body.as_deref().unwrap_or(&outgoing_body),
             )
@@ -2437,6 +2465,9 @@ fn forward(
         }
         if complete {
             record_successful_responses_fallbacks(response_binding, learned_features);
+            observe_accepted_conversation_image(
+                response_binding, final_request_body.as_deref().unwrap_or(&outgoing_body),
+            );
         }
         let usage = scanner.usage;
         if kind == "models" {
@@ -2505,6 +2536,11 @@ fn forward(
             .is_ok_and(|value| value.is_object() && value.get("error").is_none())
         {
             record_successful_responses_fallbacks(response_binding, learned_features);
+        }
+        if parsed.as_ref().is_ok_and(|value| value["status"] == "completed") {
+            observe_accepted_conversation_image(
+                response_binding, final_request_body.as_deref().unwrap_or(&outgoing_body),
+            );
         }
         let usage = parsed
             .map(|value| extract_usage(&response_binding.protocol, &value))
@@ -3059,6 +3095,10 @@ fn forward_responses_translated(
         prepared_candidates.push((candidate, payload, normalized.attempted));
     }
     if prepared_candidates.is_empty() {
+        if preparation_error == crate::session_service::service_routes::IMAGE_NOT_SUPPORTED {
+            let _ = write_json_error(stream, 400, "himind_image_input_unsupported", &preparation_error);
+            return Err(GatewayError::Answered);
+        }
         return Err(translate_error(stream, &preparation_error));
     }
     let candidate_bindings = prepared_candidates
@@ -3100,6 +3140,7 @@ fn forward_responses_translated(
         .unwrap_or(binding);
     let display_model = binding_exposed_model(binding).to_string();
     let attempted_normalizations = candidate_attempted;
+    let sent_body = &prepared.get(&binding.id).expect("prepared candidate").0;
     let status = response.status();
     if !status.is_success() {
         let upstream_headers = response.headers().clone();
@@ -3131,8 +3172,14 @@ fn forward_responses_translated(
             );
             return Ok(());
         }
-        if matches!(status.as_u16(), 400 | 422) {
-            let request = request.clone();
+        if matches!(status.as_u16(), 400 | 422)
+            || (status.as_u16() == 415 && binding.client == crate::session_service::service_routes::CLIENT_ID)
+        {
+            let request = if binding.client == crate::session_service::service_routes::CLIENT_ID {
+                serde_json::from_str::<Value>(sent_body).unwrap_or_default()
+            } else {
+                request.clone()
+            };
             write_upstream_compatibility_diagnostic(
                 stream,
                 CompatibilityDiagnosticInput {
@@ -3196,6 +3243,9 @@ fn forward_responses_translated(
             }
             failed = !delivered || translator.failed();
         }
+        if !failed {
+            observe_accepted_conversation_image(binding, sent_body.as_bytes());
+        }
         let (input, output) = translator.usage();
         record_usage(
             binding,
@@ -3233,6 +3283,9 @@ fn forward_responses_translated(
         }
     };
     let chat: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    if chat["choices"].as_array().is_some_and(|choices| !choices.is_empty()) {
+        observe_accepted_conversation_image(binding, sent_body.as_bytes());
+    }
     let mut translated = crate::app::responses_chat::response_to_responses(&chat, &display_model);
     namespace_tools.restore_response(&mut translated);
     let payload = translated.to_string();
@@ -3525,10 +3578,25 @@ fn normalize_compatibility_candidate(
     let model_rule = matrix.model_rule(&provider.id, &requested_model);
     let fallback_client = crate::app::ai_compatibility::ClientCapability::default();
     let client = matrix.client(&binding.client).unwrap_or(&fallback_client);
+    // Permit this explicit Codex image send to reach an unclassified Chat
+    // endpoint. An explicit provider or model restriction still applies.
+    let conversation_image = conversation_request_has_image(binding, &request);
+    let mut provider = provider.clone();
+    if conversation_image
+        && provider.user_input_image == crate::app::ai_compatibility::CapabilitySupport::Unknown
+    {
+        provider.user_input_image = crate::app::ai_compatibility::CapabilitySupport::Supported;
+    }
     let normalized = crate::app::ai_compatibility::normalize_provider_request(
-        &protocol, request, client, provider, model_rule,
+        &protocol, request, client, &provider, model_rule,
     )
-    .map_err(|error| error.message)?;
+    .map_err(|error| {
+        if conversation_image && matches!(error.feature, crate::app::ai_compatibility::CompatibilityFeature::UserInputImage) {
+            crate::session_service::service_routes::IMAGE_NOT_SUPPORTED.into()
+        } else {
+            error.message
+        }
+    })?;
     Ok(NormalizedOutbound {
         attempted: normalized
             .changes
@@ -3545,6 +3613,13 @@ fn compatibility_normalize_error(
     protocol: &str,
     error: &crate::app::ai_compatibility::CompatibilityNormalizationError,
 ) -> GatewayError {
+    if binding.client == crate::session_service::service_routes::CLIENT_ID
+        && matches!(error.feature, crate::app::ai_compatibility::CompatibilityFeature::UserInputImage)
+    {
+        let _ = write_json_error(stream, 400, "himind_image_input_unsupported",
+            crate::session_service::service_routes::IMAGE_NOT_SUPPORTED);
+        return GatewayError::Answered;
+    }
     persistence::event(GatewayEvent::CompatibilityRejected);
     let provider_protocol = crate::store::ai_services::AIServiceProtocol::parse(protocol)
         .unwrap_or(crate::store::ai_services::AIServiceProtocol::OpenaiChat);
@@ -3682,6 +3757,19 @@ fn write_upstream_compatibility_diagnostic(
         upstream_headers,
         attempted_normalizations,
     } = input;
+    if conversation_request_has_image(binding, request)
+        && serde_json::from_slice::<Value>(upstream_body).is_ok_and(|error| {
+            crate::session_service::runtime::codex_images::definite_rejection(Some(status.as_u16()), &error)
+        })
+    {
+        persistence::observation_success(&binding.exposed_model, &binding.protocol, "user_image_unsupported");
+        return write_json_error(
+            stream,
+            status.as_u16(),
+            "himind_image_input_unsupported",
+            crate::session_service::service_routes::IMAGE_NOT_SUPPORTED,
+        ).map_err(|_| GatewayError::Answered);
+    }
     let upstream_text = String::from_utf8_lossy(upstream_body);
     let gateway_request_id = current_request_id();
     let request_id = Some(gateway_request_id.clone());
@@ -4556,6 +4644,15 @@ fn write_upstream_not_found_diagnostic(
     upstream_status: u16,
     raw: &[u8],
 ) -> Result<(), GatewayError> {
+    if binding.client == crate::session_service::service_routes::CLIENT_ID && upstream_status == 404 {
+        return write_json_error(
+            stream,
+            404,
+            "himind_conversation_service_not_found",
+            crate::session_service::service_routes::UPSTREAM_NOT_FOUND,
+        )
+        .map_err(|_| GatewayError::Answered);
+    }
     let payload = upstream_not_found_payload(client_protocol, upstream_url, upstream_status, raw);
     write_buffered_head(
         stream,

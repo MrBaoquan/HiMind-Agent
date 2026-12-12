@@ -3,6 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (() => {
+        try {
+          const p = window.__HIMIND_APPEARANCE__ || JSON.parse(localStorage.getItem('himind.appearance.v2') || 'null') || {};
+          const root = document.documentElement;
+          root.dataset.visualStyle = ['himind', 'graphite', 'paper'].includes(p.styleId) ? p.styleId : 'himind';
+          root.dataset.density = p.density === 'comfortable' ? 'comfortable' : 'compact';
+          const mode = p.colorMode || localStorage.getItem('himind.appearance.theme');
+          if (mode === 'light' || mode === 'dark') root.dataset.appTheme = mode;
+          root.style.colorScheme = mode === 'light' || mode === 'dark' ? mode : 'light dark';
+          if ([14, 16, 18].includes(p.conversationFontSize)) root.style.setProperty('--conversation-font-size', p.conversationFontSize + 'px');
+        } catch { document.documentElement.dataset.visualStyle = 'himind'; }
+      })();
+    </script>
     <link rel="icon" type="image/png" href="/brand/himind-app.png" />
     <title>HiMind Agent</title>
   </head>

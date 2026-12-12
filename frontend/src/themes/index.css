@@ -1,0 +1,61 @@
+@import './styles/himind.css';
+@import './styles/graphite.css';
+@import './styles/paper.css';
+@import './craft.css';
+
+:root[data-visual-style] {
+  --bg: var(--color-canvas);
+  --surface: var(--color-panel);
+  --surface-raised: var(--color-panel);
+  --surface-muted: var(--color-sidebar);
+  --text: var(--color-text);
+  --text-primary: var(--color-text);
+  --text-secondary: var(--color-muted);
+  --text-muted: var(--color-muted);
+  --text-subtle: var(--color-muted);
+  --border: var(--color-divider);
+  --border-strong: var(--color-control-border);
+  --control-border: var(--color-control-border);
+  --neutral-soft: var(--color-selected);
+  --primary: var(--color-accent);
+  --primary-strong: var(--color-accent);
+  --primary-hover: color-mix(in srgb, var(--color-accent) 90%, var(--color-text));
+  --primary-soft: color-mix(in srgb, var(--color-accent) 10%, var(--color-panel));
+  --primary-border: color-mix(in srgb, var(--color-accent) 35%, var(--color-panel));
+  --accent: var(--color-accent);
+  --radius: var(--radius-control);
+  --radius-navigation: var(--radius-control);
+  --radius-preview: min(var(--radius-control), var(--radius-panel));
+  --radius-popover: var(--radius-panel);
+  --radius-lg: var(--radius-panel);
+  --shadow: var(--shadow-floating);
+  --shadow-2: var(--shadow-floating);
+  --focus-ring: 0 0 0 1px var(--color-panel), 0 0 0 3px var(--color-accent);
+}
+
+:root[data-density='compact'] { --control-h: 32px; --fs-body: 13px; --fs-meta: 12px; --work-row-height: 32px; }
+:root[data-density='comfortable'] {
+  --control-h: 40px; --fs-body: 14px; --fs-meta: 12px; --work-row-height: 40px;
+  --space-2: 12px; --space-3: 16px; --space-4: 24px;
+}
+:root[data-visual-style] :where(.product-workspace, .settings-window-root, .workspace-conversations, .conversation-settings-drawer, .conversation-external-history, .conversation-folder-dialog, .conversation-details-popover) {
+  color-scheme: inherit;
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) :is(.card, .workflow-detail-panel, .workflow-list-panel, .settings-section) {
+  border-radius: var(--radius-panel); box-shadow: var(--shadow-panel);
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn { border-radius: var(--radius-control); }
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn-primary { color: var(--color-on-accent); }
+:root[data-visual-style] .pill.neutral { color: var(--color-muted); background: var(--color-selected); }
+:root[data-visual-style] .pill.success { color: var(--success-strong); background: var(--success-soft); }
+:root[data-visual-style] .pill.warn { color: var(--warning-strong); background: var(--warning-soft); }
+:root[data-visual-style] .pill.danger { color: var(--danger-strong); background: var(--danger-soft); }
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) .workspace-status-metrics { background: var(--color-sidebar); }
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) :is(.ai-usage-segmented button, .workflow-section-tools .btn) { min-height: var(--control-h); }
+:root[data-visual-style] :is(.modal, .expert-studio-modal) { color: var(--color-text); background: var(--color-panel); border-color: var(--color-control-border); box-shadow: var(--shadow-floating); }
+:root[data-visual-style] .modal-surface.modal { max-width: calc(100vw - 32px); }
+:root[data-visual-style] .modal-surface.workflow-start-modal { max-height: min(760px, calc(100dvh - 32px)); }
+:root[data-visual-style] .modal-surface.workflow-preset-manager { max-height: min(720px, calc(100dvh - 32px)); }
+:root[data-visual-style] :is(.modal, .expert-studio-modal) :is(input, select, textarea) { color: var(--color-text); background: var(--color-panel); border-color: var(--color-control-border); }
+:root[data-visual-style] .workflow-preset-manager-pin { width: var(--control-h); height: var(--control-h); }
+:root[data-visual-style] .workflow-preset-manager-pin:hover:not(:disabled) { background: var(--color-selected); }

@@ -121,49 +121,65 @@ impl SessionRuntimeReference {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.session_id.trim().is_empty()
-            || self.session_id.len() > 2048
-            || self.session_id.chars().any(char::is_control)
-        {
-            return Err("SESSION_REFERENCE_ID_INVALID".into());
-        }
-        if self.runtime_provider.is_empty()
-            || self.runtime_provider.len() > 128
-            || !self
-                .runtime_provider
-                .bytes()
-                .all(|value| value.is_ascii_alphanumeric() || b"._-".contains(&value))
-        {
-            return Err("SESSION_REFERENCE_PROVIDER_INVALID".into());
-        }
-        if self.provider_session_id.trim().is_empty()
-            || self.provider_session_id.len() > 512
-            || self.provider_session_id.chars().any(char::is_control)
-        {
-            return Err("SESSION_REFERENCE_NATIVE_ID_INVALID".into());
-        }
-        let managed_uuid = self.session_id.strip_prefix("managed:");
-        let is_managed_id = managed_uuid.is_some_and(|value| {
+        Self::validate_fields(
+            &self.session_id,
+            &self.runtime_provider,
+            &self.provider_session_id,
+            self.history_session_id.as_deref(),
+            self.workspace_ref.as_deref(),
+            self.project_id.as_deref(),
+        )
+    }
+
+    pub(crate) fn validate_fields(
+        session_id: &str,
+        runtime_provider: &str,
+        provider_session_id: &str,
+        history_session_id: Option<&str>,
+        workspace_ref: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<(), String> {
+        let is_managed_id = session_id.strip_prefix("managed:").is_some_and(|value| {
             value.len() == 36
                 && value.bytes().enumerate().all(|(index, byte)| match index {
                     8 | 13 | 18 | 23 => byte == b'-',
                     _ => byte.is_ascii_hexdigit(),
                 })
         });
-        let legacy_id = self
-            .history_session_id
-            .as_ref()
-            .map(|history_id| format!("history:{history_id}"))
-            .unwrap_or_else(|| {
-                format!(
-                    "runtime:{}:{}",
-                    self.runtime_provider, self.provider_session_id
-                )
-            });
-        if !is_managed_id && self.session_id != legacy_id {
-            return Err("SESSION_REFERENCE_IDENTITY_MISMATCH".into());
+        if !is_managed_id
+            && (session_id.trim().is_empty()
+                || session_id.len() > 2048
+                || session_id.chars().any(char::is_control))
+        {
+            return Err("SESSION_REFERENCE_ID_INVALID".into());
         }
-        if let Some(history_id) = &self.history_session_id {
+        if runtime_provider.is_empty()
+            || runtime_provider.len() > 128
+            || !runtime_provider
+                .bytes()
+                .all(|value| value.is_ascii_alphanumeric() || b"._-".contains(&value))
+        {
+            return Err("SESSION_REFERENCE_PROVIDER_INVALID".into());
+        }
+        if provider_session_id.trim().is_empty()
+            || provider_session_id.len() > 512
+            || provider_session_id.chars().any(char::is_control)
+        {
+            return Err("SESSION_REFERENCE_NATIVE_ID_INVALID".into());
+        }
+        if !is_managed_id {
+            let legacy_matches = match history_session_id {
+                Some(history_id) => session_id.strip_prefix("history:") == Some(history_id),
+                None => session_id
+                    .strip_prefix("runtime:")
+                    .and_then(|id| id.split_once(':'))
+                    == Some((runtime_provider, provider_session_id)),
+            };
+            if !legacy_matches {
+                return Err("SESSION_REFERENCE_IDENTITY_MISMATCH".into());
+            }
+        }
+        if let Some(history_id) = history_session_id {
             let (source, native_id) = history_id
                 .split_once(':')
                 .ok_or("SESSION_REFERENCE_HISTORY_INVALID")?;
@@ -176,17 +192,17 @@ impl SessionRuntimeReference {
                 _ => return Err("SESSION_REFERENCE_HISTORY_INVALID".into()),
             };
             if source.stable_session_id(native_id)?.as_str() != history_id
-                || native_id != self.provider_session_id
+                || native_id != provider_session_id
             {
                 return Err("SESSION_REFERENCE_HISTORY_MISMATCH".into());
             }
         }
-        if self.workspace_ref.as_ref().is_some_and(|value| {
+        if workspace_ref.is_some_and(|value| {
             value.trim().is_empty() || value.len() > 4096 || value.chars().any(char::is_control)
         }) {
             return Err("SESSION_REFERENCE_WORKSPACE_INVALID".into());
         }
-        if self.project_id.as_ref().is_some_and(|value| {
+        if project_id.is_some_and(|value| {
             value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control)
         }) {
             return Err("SESSION_REFERENCE_PROJECT_INVALID".into());

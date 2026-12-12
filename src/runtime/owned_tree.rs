@@ -113,6 +113,46 @@ mod windows {
     }
     pub(crate) struct OwnedTree(Handle);
     impl OwnedTree {
+        fn create() -> Result<Self, Box<dyn Error>> {
+            if fault("create") {
+                return Err("injected Job create failure".into());
+            }
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let tree = Self(handle);
+            let mut limits = ExtendedLimits::default();
+            limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            let configured = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    9,
+                    &limits as *const _ as *const c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                )
+            };
+            if configured == 0 || fault("configure") {
+                return Err(format!(
+                    "cannot configure runtime Job: {}",
+                    std::io::Error::last_os_error()
+                )
+                .into());
+            }
+            Ok(tree)
+        }
+
+        /// Attach an inert terminal shell before allowing interactive input.
+        pub(crate) fn attach_terminal(
+            process: std::os::windows::io::RawHandle,
+        ) -> Result<Self, Box<dyn Error>> {
+            let tree = Self::create()?;
+            if unsafe { AssignProcessToJobObject(tree.0, process) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(tree)
+        }
+
         pub(crate) fn contains_pid(&self, pid: u32) -> bool {
             let process = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
             if process.is_null() {
@@ -156,29 +196,8 @@ mod windows {
         }
 
         pub(crate) fn spawn(command: &mut Command) -> Result<(Child, Self), Box<dyn Error>> {
-            if fault("create") {
-                return Err("injected Job create failure".into());
-            }
-            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if handle.is_null() {
-                let error = std::io::Error::last_os_error();
-                return Err(error.into());
-            }
-            let tree = Self(handle);
-            let mut limits = ExtendedLimits::default();
-            limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            let configured = unsafe {
-                SetInformationJobObject(
-                    handle,
-                    9,
-                    &limits as *const _ as *const c_void,
-                    std::mem::size_of::<ExtendedLimits>() as u32,
-                )
-            };
-            if configured == 0 || fault("configure") {
-                let error = std::io::Error::last_os_error();
-                return Err(format!("cannot configure runtime Job: {error}").into());
-            }
+            let tree = Self::create()?;
+            let handle = tree.0;
             // Rust ORs these flags with its own creation flags. All current
             // entry points request hidden processes; preserve that policy.
             command.creation_flags(0x08000000 | 0x00000004); // NO_WINDOW | SUSPENDED

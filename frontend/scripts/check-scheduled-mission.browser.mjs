@@ -234,11 +234,12 @@ try {
   assert.equal(await page.getByText('请选择原生执行权限', { exact: true }).count(), 1);
   assert.deepEqual(await latestSave(), paused);
   await page.setViewportSize({ width: 320, height: 800 });
+  await page.locator('.automation-split-view.is-compact').waitFor();
   const upgradeGeometry = await permission.evaluate(element => {
     const select = element.getBoundingClientRect();
     return { viewport: innerWidth, left: select.left, right: select.right, width: select.width, height: select.height };
   });
-  assert.ok(upgradeGeometry.left >= 0 && upgradeGeometry.right <= 321 && upgradeGeometry.width >= 24 && upgradeGeometry.height >= 24);
+  assert.ok(upgradeGeometry.left >= 0 && upgradeGeometry.right <= 321 && upgradeGeometry.width >= 24 && upgradeGeometry.height >= 24, JSON.stringify(upgradeGeometry));
   await page.screenshot({ path: resolve(evidence, 'legacy-schedule-upgrade-320.png'), fullPage: true });
   await page.setViewportSize({ width: 1024, height: 768 });
   await permission.selectOption('full_access');
