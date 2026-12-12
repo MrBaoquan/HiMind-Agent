@@ -27,12 +27,12 @@ assert.ok(reducedMotionEnd > reducedMotionOpen, 'reduced-motion policy must have
 const reducedMotionCss = css.slice(reducedMotionOpen + 1, reducedMotionEnd);
 assert.match(reducedMotionCss, /\.busy-indicator\s*\{\s*animation:\s*spin \.8s linear infinite !important;\s*\}/,
   'indeterminate build feedback must keep rotating when reduced motion is enabled');
-assert.match(page, /function workspaceBuildStatus\(progress: WorkspaceBuildProgress\)[\s\S]*?progress\.stage === 'activating'[\s\S]*?正在启用[\s\S]*?progress\.stage === 'refreshing'[\s\S]*?正在刷新项目状态/,
-  'workspace status must distinguish activation and final refresh from compilation');
-assert.match(page, /function workspaceBuildButtonLabel\(progress: WorkspaceBuildProgress\)[\s\S]*?progress\.stage === 'activating'[\s\S]*?启用 \$\{progress\.done\}\/\$\{progress\.total\}[\s\S]*?progress\.stage === 'refreshing'[\s\S]*?刷新状态/,
+assert.match(page, /function workspaceBuildStatus\(progress: WorkspaceBuildProgress\)[\s\S]*?progress\.stage === 'confirming'[\s\S]*?正在测试并冻结候选[\s\S]*?progress\.stage === 'refreshing'[\s\S]*?正在刷新项目状态/,
+  'workspace status must distinguish candidate confirmation and final refresh from compilation');
+assert.match(page, /function workspaceBuildButtonLabel\(progress: WorkspaceBuildProgress\)[\s\S]*?progress\.stage === 'confirming'[\s\S]*?确认候选 \$\{progress\.done\}\/\$\{progress\.total\}[\s\S]*?progress\.stage === 'refreshing'[\s\S]*?刷新状态/,
   'the primary action must keep a truthful phase label while a batch build is running');
 assert.match(main, /const reportProgress = \(stage: ExtensionBuildStage\)[\s\S]*?stage,[\s\S]*?await buildOneProjectAutomatically\(project\.id, reportProgress, true\)/,
-  'workspace build must relay the actual compile/activation/refresh stage from each project');
+  'workspace build must relay the actual compile/candidate-confirmation/refresh stage from each project');
 assert.match(main, /onProgress\?\.\(\{[\s\S]*?done: projects\.length,[\s\S]*?stage: 'refreshing'/,
   'batch build must announce its final derived-state refresh');
 

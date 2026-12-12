@@ -55,7 +55,7 @@ try {
 
   const cases = [
     { stage: 'building', release: 'releaseBuild', label: '构建 1/1', status: '正在增量构建 1/1 · 示例插件', screenshot: 'building-held.png' },
-    { stage: 'activating', release: 'releaseActivation', label: '启用 1/1', status: '正在启用 1/1 · 示例插件', screenshot: 'activation-held.png' },
+    { stage: 'confirming', release: 'releaseConfirming', label: '确认候选 1/1', status: '正在测试并冻结候选 1/1 · 示例插件', screenshot: 'confirmation-held.png' },
     { stage: 'refreshing', release: 'releaseRefresh', label: '刷新状态', status: '正在刷新项目状态 · 示例插件', screenshot: 'refresh-held.png' },
   ];
   for (const item of cases) {

@@ -4,11 +4,11 @@ import { ConfirmProvider } from '../../src/components/ConfirmDialog';
 import { ExtensionDevelopmentPage } from '../../src/pages/ExtensionDevelopmentPage';
 import { agentApi } from '../../src/services/agentApi';
 
-type Stage = 'building' | 'activating' | 'refreshing';
+type Stage = 'building' | 'confirming' | 'refreshing';
 type FixtureControl = {
   currentStage: Stage | null;
   releaseBuild?: () => void;
-  releaseActivation?: () => void;
+  releaseConfirming?: () => void;
   releaseRefresh?: () => void;
 };
 
@@ -76,13 +76,13 @@ const props = {
   onBuild: emptyAsync,
   onBuildWorkspace: async (_projects: unknown[], onProgress?: (progress: { done: number; total: number; name: string; stage: Stage }) => void) => {
     const control = window.workspaceBuildProgressFixture;
-    const hold = (stage: Stage, field: 'releaseBuild' | 'releaseActivation' | 'releaseRefresh') => new Promise<void>(resolve => {
+    const hold = (stage: Stage, field: 'releaseBuild' | 'releaseConfirming' | 'releaseRefresh') => new Promise<void>(resolve => {
       control.currentStage = stage;
       onProgress?.({ done: 1, total: 1, name: '示例插件', stage });
       control[field] = resolve;
     });
     await hold('building', 'releaseBuild');
-    await hold('activating', 'releaseActivation');
+    await hold('confirming', 'releaseConfirming');
     await hold('refreshing', 'releaseRefresh');
     control.currentStage = null;
     return { succeeded: 1, failures: [], skipped: [] };
