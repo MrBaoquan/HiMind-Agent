@@ -8349,7 +8349,7 @@ impl CapabilityGateway {
         if !provider.available {
             warnings.push(crate::extension_authoring::warning(
                 &format!(
-                    "本机可以完成本地创作、候选测试和客户端注册；提审与分发需要已连接的 AI 工作台（当前：{}）。",
+                    "本机可以完成本地创作、候选测试和客户端注册；提交到 AI 工作台审核需要连接并授权工作台（当前：{}）。仅发布到 GitHub 不要求工作台连接，仍需明确源码目标、GitHub 仓库写权限及签名。",
                     provider.message
                 ),
             ));

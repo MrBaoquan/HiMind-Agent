@@ -38,3 +38,5 @@ AI 对话是创作入口；内置 `com.himind.extension-development-tools` 1.6.0
 候选存在不代表源码工程已登记或发布落点已选定。当前预览新增 `source_binding` 与结构化 `blockers`：未登记返回 `distribution_project_unregistered`，已登记目录不可用返回 `distribution_workspace_unavailable`；两者都不会将旧默认 Workbench 目标展示成明确选择。真正发布在共享入口先检查此绑定，再解析候选及凭据、访问目标。
 
 完成正常源登记后，通过 `extension.distribution.target.get` 刷新并核对具体 kind/ID/目标。GitHub 仓库、分支、源码提交号和授权缺失均显示为计划阻断。此修复不代替远端权限、签名或人工发布授权，也不修改已安装客户端。
+
+真实模型曾照旧预检警告推断所有分发都必须连接工作台；源码提示现已明确仅工作台提审需要该连接，GitHub-only 发布按自身仓库、权限和签名合同办理。这是提示文案修正，既有现场模型原件继续保留，不把它回写为新构建验收。
