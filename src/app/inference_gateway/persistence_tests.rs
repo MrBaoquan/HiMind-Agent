@@ -573,12 +573,22 @@ fn observation_jobs_and_memory_views_keep_captured_home_identity() {
 }
 
 #[test]
-fn upstream_failure_event_uses_actual_sink_and_withholds_raw_data() {
+fn upstream_failure_event_records_safe_provider_diagnostics_only() {
     let f = Fixture::new();
     initialize();
     flush_for_test();
-    let binding = super::super::tests::binding("private-client", "anthropic", "FAKE_local_token");
-    let raw = br#"{"error":{"authorization":"Bearer FAKE_sk_secret","message":"PRIVATE_PROMPT"}}"#;
+    let raw = br#"{"error":{"code":"access_denied","type":"permission_error","authorization":"Bearer FAKE_sk_secret","message":"PRIVATE_PROMPT"}}"#;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static(
+            "Application/JSON; charset=PRIVATE_header_parameter",
+        ),
+    );
+    headers.insert(
+        "x-request-id",
+        reqwest::header::HeaderValue::from_static("upstream-req-1234"),
+    );
     let id;
     {
         let _scope = super::super::request_runtime::RequestScope::enter_with_destination(
@@ -589,14 +599,7 @@ fn upstream_failure_event_uses_actual_sink_and_withholds_raw_data() {
             Some(f.destination()),
         );
         id = super::super::request_runtime::request_id();
-        super::super::log_upstream_failure(
-            &binding,
-            "https://user:FAKE_url_secret@private.invalid/v1?key=FAKE_query_secret",
-            404,
-            raw,
-            "PRIVATE_PROMPT",
-            "PRIVATE_STRUCTURE",
-        );
+        super::super::log_upstream_failure(403, &headers, raw);
     }
     flush_for_test();
     let persisted = std::fs::read_to_string(f.0.join("logs/ai-gateway-events.jsonl")).unwrap();
@@ -607,16 +610,18 @@ fn upstream_failure_event_uses_actual_sink_and_withholds_raw_data() {
     assert!(!id.is_empty());
     assert_eq!(
         row["event"],
-        serde_json::json!({"code":"upstream_rejected","status":404,"bytes":raw.len()})
+        serde_json::json!({
+            "code":"upstream_rejected",
+            "status":403,
+            "bytes":raw.len(),
+            "classification":"forbidden",
+            "content_type":"application/json",
+            "upstream_request_id":"upstream-req-1234",
+            "upstream_error_code":"access_denied",
+            "upstream_error_type":"permission_error"
+        })
     );
-    for private in [
-        "private.invalid",
-        "FAKE_",
-        "PRIVATE_",
-        "private-client",
-        "authorization",
-        "https://",
-    ] {
+    for private in ["FAKE_", "PRIVATE_", "authorization", "Bearer"] {
         assert!(!persisted.contains(private), "{persisted}");
     }
 }

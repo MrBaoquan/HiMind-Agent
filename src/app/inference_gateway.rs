@@ -1404,38 +1404,6 @@ fn flatten_responses_namespace(
     Ok(Some((request.to_string().into_bytes(), mapping)))
 }
 
-fn summarize_responses_request(body: &[u8]) -> String {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return "invalid-json".to_string();
-    };
-    let model = value.get("model").and_then(Value::as_str).unwrap_or("");
-    let stream = value
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let input_count = value
-        .get("input")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or_default();
-    let tool_types = value
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(|tool| tool.get("type").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
-    let previous = value.get("previous_response_id").is_some();
-    let store = value.get("store").and_then(Value::as_bool);
-    format!(
-        "model={model} stream={stream} input_items={input_count} tools={tool_types} previous_response_id={previous} store={store:?} bytes={}",
-        body.len()
-    )
-}
 /// OpenCode Go（`opencode.ai`）要求每个会话带稳定的 `x-opencode-session`。
 ///
 /// 官方文档写明「每个会话发送一个稳定的 session ID，用于优化路由与 prompt 缓存」，
@@ -2205,20 +2173,6 @@ fn forward(
             );
         }
     }
-    let request_summary = if kind == "openai-responses" {
-        summarize_responses_request(body)
-    } else {
-        String::new()
-    };
-    // Anthropic 入口直通上游时，上游 400 只会被记成 status + 字节数，
-    // 事后完全无法复盘。这里先按结构清点一次请求，失败日志直接带上它。
-    let anthropic_request_profile = if kind == "anthropic" {
-        serde_json::from_slice::<Value>(body)
-            .map(|request| describe_request_structure(&request))
-            .unwrap_or_else(|_| "invalid-json".to_string())
-    } else {
-        String::new()
-    };
     let mut namespace_tools = crate::app::responses_tools::NamespaceTools::default();
     let normalized_responses = if kind == "openai-responses" {
         let request: Value = serde_json::from_slice(body)
@@ -2407,14 +2361,7 @@ fn forward(
             &upstream_protocol,
             protocol_endpoint(&upstream_protocol),
         );
-        log_upstream_failure(
-            response_binding,
-            &upstream_url,
-            status.as_u16(),
-            &raw,
-            &request_summary,
-            &anthropic_request_profile,
-        );
+        log_upstream_failure(status.as_u16(), &upstream_headers, &raw);
         if status.as_u16() == 404 {
             write_upstream_not_found_diagnostic(
                 stream,
@@ -2696,7 +2643,7 @@ fn forward_translated(
             &AIServiceProtocol::OpenaiChat,
             UpstreamEndpoint::ChatCompletions,
         );
-        log_upstream_failure(binding, &upstream_url, status.as_u16(), &raw_error, "", "");
+        log_upstream_failure(status.as_u16(), &upstream_headers, &raw_error);
         if status.as_u16() == 404 {
             write_upstream_not_found_diagnostic(
                 stream,
@@ -2926,7 +2873,7 @@ fn forward_anthropic_responses_translated(
             &AIServiceProtocol::OpenaiResponses,
             UpstreamEndpoint::Responses,
         );
-        log_upstream_failure(binding, &upstream_url, status.as_u16(), &raw_error, "", "");
+        log_upstream_failure(status.as_u16(), &upstream_headers, &raw_error);
         if status.as_u16() == 404 {
             write_upstream_not_found_diagnostic(
                 stream,
@@ -3224,7 +3171,7 @@ fn forward_responses_translated(
             &AIServiceProtocol::OpenaiChat,
             UpstreamEndpoint::ChatCompletions,
         );
-        log_upstream_failure(binding, &upstream_url, status.as_u16(), &raw_error, "", "");
+        log_upstream_failure(status.as_u16(), &upstream_headers, &raw_error);
         if status.as_u16() == 404 {
             write_upstream_not_found_diagnostic(
                 stream,
@@ -3463,7 +3410,7 @@ fn forward_chat_responses_translated(
             &AIServiceProtocol::OpenaiResponses,
             UpstreamEndpoint::Responses,
         );
-        log_upstream_failure(binding, &upstream_url, status.as_u16(), &raw_error, "", "");
+        log_upstream_failure(status.as_u16(), &upstream_headers, &raw_error);
         if status.as_u16() == 404 {
             write_upstream_not_found_diagnostic(
                 stream,
@@ -4680,18 +4627,37 @@ fn write_upstream_failure(stream: &mut impl Write, error: &UpstreamError) -> Gat
     GatewayError::Answered
 }
 
-fn log_upstream_failure(
-    _binding: &GatewayBinding,
-    _upstream_url: &str,
-    status: u16,
-    raw: &[u8],
-    _request_summary: &str,
-    _request_profile: &str,
-) {
+fn log_upstream_failure(status: u16, headers: &reqwest::header::HeaderMap, raw: &[u8]) {
+    let body_text = String::from_utf8_lossy(raw);
     persistence::event(GatewayEvent::UpstreamRejected {
         status,
         bytes: raw.len(),
+        classification: request_policy::FailureClass::from_http(status, raw),
+        content_type: safe_upstream_content_type(headers),
+        upstream_request_id: upstream_request_id(headers, &body_text),
+        upstream_error_code: request_policy::diagnostic_error_code(raw),
+        upstream_error_type: request_policy::diagnostic_error_type(raw),
     });
+}
+
+fn safe_upstream_content_type(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = headers
+        .get(reqwest::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim();
+    if value.is_empty()
+        || value.len() > 96
+        || !value.is_ascii()
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'+' | b'.' | b'-' | b'_')
+        })
+    {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
 }
 
 /// 上游 404 的可读错误体。不能把上游原文直接丢给客户端：

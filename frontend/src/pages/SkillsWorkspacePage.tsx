@@ -462,7 +462,7 @@ function SkillListItem({ item, selected, onSelect }: { item: CodexSkillStatusIte
   const railTone = degraded ? (item.readiness.state === 'blocked' ? 'danger' : 'warn') : stateTone(item.client_state);
   const reason = item.readiness.state === 'ready' ? undefined : readinessReasonText(item);
   const status = skillStatePresentation(item);
-  // 列表说明只够两行，悬停时把完整用途和不可用原因一起给出，避免为了看一句话反复点进详情。
+  // 列表说明只够两行，悬停时展示完整用途和不可用原因。
   const tooltip = [manifest.description || manifest.id, reason].filter(Boolean).join('\n\n');
   return <button className={`skill-browser-item ${selected ? 'selected' : ''}`} title={tooltip} onClick={() => onSelect(manifest.id)}><span className={`skill-state-rail ${railTone}`} /><span className="skill-browser-item-copy"><strong>{manifest.name}</strong><small>作者：{manifest.author || '未知作者'}{item.record.development ? ' · 开发直挂' : ''}</small><small>{manifest.description || manifest.id}</small></span>{status ? <span className={`skill-state-label ${status.tone}`}>{status.label}</span> : null}</button>;
 }

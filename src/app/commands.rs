@@ -203,14 +203,16 @@ pub(crate) fn list_expert_drafts() -> Result<Vec<crate::expert::ExpertAuthoringD
 fn require_candidate_sha256(expected: &str, actual: &str) -> Result<(), String> {
     let expected = expected.trim();
     if expected.len() != 64
-        || !expected
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || (b'A'..=b'F').contains(&byte))
+        || !expected.bytes().all(|byte| {
+            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || (b'A'..=b'F').contains(&byte)
+        })
     {
         return Err("candidate_sha256 must be a 64-character hexadecimal digest".into());
     }
     if !expected.eq_ignore_ascii_case(actual) {
-        return Err("candidate changed; test or confirm the exact returned candidate SHA again".into());
+        return Err(
+            "candidate changed; test or confirm the exact returned candidate SHA again".into(),
+        );
     }
     Ok(())
 }
@@ -222,10 +224,14 @@ pub(crate) fn test_expert_draft(
     version: String,
     candidate_sha256: String,
 ) -> Result<crate::expert::ExpertAuthoringDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
-    let before = crate::expert_authoring::read(&expert_id, &version).map_err(|error| error.to_string())?;
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
+    let before =
+        crate::expert_authoring::read(&expert_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
-    let tested = crate::expert_authoring::test(&expert_id, &version).map_err(|error| error.to_string())?;
+    let tested =
+        crate::expert_authoring::test(&expert_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &tested.candidate_sha256)?;
     Ok(tested)
 }
@@ -237,10 +243,14 @@ pub(crate) fn confirm_expert_draft(
     version: String,
     candidate_sha256: String,
 ) -> Result<crate::expert::ExpertAuthoringDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
-    let before = crate::expert_authoring::read(&expert_id, &version).map_err(|error| error.to_string())?;
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
+    let before =
+        crate::expert_authoring::read(&expert_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
-    let confirmed = crate::expert_authoring::confirm(&expert_id, &version).map_err(|error| error.to_string())?;
+    let confirmed = crate::expert_authoring::confirm(&expert_id, &version)
+        .map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &confirmed.candidate_sha256)?;
     Ok(confirmed)
 }
@@ -1000,7 +1010,9 @@ pub(crate) fn get_pending_approvals(
     window: tauri::Webview,
     state: State<'_, AgentState>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    if !super::plugin_view_host::trusted_approval_view(&window) { return Err("APPROVAL_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_approval_view(&window) {
+        return Err("APPROVAL_HOST_REQUIRED".into());
+    }
     let approvals = state.approval_manager.list_pending();
     Ok(approvals
         .iter()
@@ -1023,7 +1035,9 @@ pub(crate) fn get_approval_history(
     window: tauri::Webview,
     state: State<'_, AgentState>,
 ) -> Result<Vec<crate::approval::types::ApprovalFact>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("APPROVAL_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("APPROVAL_HOST_REQUIRED".into());
+    }
     Ok(state.approval_manager.list_recent_facts())
 }
 
@@ -1039,7 +1053,9 @@ pub(crate) fn respond_approval(
     id: String,
     approved: bool,
 ) -> Result<(), String> {
-    if !super::plugin_view_host::trusted_approval_view(&window) { return Err("APPROVAL_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_approval_view(&window) {
+        return Err("APPROVAL_HOST_REQUIRED".into());
+    }
     state.approval_manager.respond(&id, approved)
 }
 
@@ -1048,7 +1064,9 @@ pub(crate) async fn get_approval_settings(
     window: tauri::Webview,
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("APPROVAL_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("APPROVAL_HOST_REQUIRED".into());
+    }
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || approval_settings_snapshot(&state))
         .await
@@ -1112,7 +1130,9 @@ pub(crate) fn set_approval_profile(
     confirmed: bool,
     duration_seconds: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("APPROVAL_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("APPROVAL_HOST_REQUIRED".into());
+    }
     state
         .approval_manager
         .update_profile_with_duration(&profile, confirmed, duration_seconds)?;
@@ -1138,7 +1158,9 @@ pub(crate) fn set_approval_notification_mode(
     state: State<'_, AgentState>,
     mode: String,
 ) -> Result<serde_json::Value, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("APPROVAL_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("APPROVAL_HOST_REQUIRED".into());
+    }
     state.approval_manager.update_notification_mode(&mode)?;
     state
         .approval_manager
@@ -1254,7 +1276,9 @@ pub(crate) fn set_approval_timeout(
     state: State<'_, AgentState>,
     seconds: u64,
 ) -> Result<(), String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("APPROVAL_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("APPROVAL_HOST_REQUIRED".into());
+    }
     state.approval_manager.update_timeout(seconds)?;
     state
         .approval_manager
@@ -4010,7 +4034,9 @@ pub(crate) fn test_instruction_pack_draft(
     version: String,
     candidate_sha256: String,
 ) -> Result<crate::instruction_pack::InstructionPackTestResult, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let before = crate::instruction_pack::read(&id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
     let tested = crate::instruction_pack::test(&id, &version).map_err(|error| error.to_string())?;
@@ -4025,10 +4051,13 @@ pub(crate) fn confirm_instruction_pack_draft(
     version: String,
     candidate_sha256: String,
 ) -> Result<crate::instruction_pack::InstructionPackDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let before = crate::instruction_pack::read(&id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
-    let confirmed = crate::instruction_pack::confirm(&id, &version).map_err(|error| error.to_string())?;
+    let confirmed =
+        crate::instruction_pack::confirm(&id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &confirmed.candidate_sha256)?;
     Ok(confirmed)
 }
@@ -4045,7 +4074,9 @@ pub(crate) fn publish_instruction_pack_locally(
 pub(crate) async fn list_extension_projects(
     window: tauri::Webview,
 ) -> Result<Vec<crate::extension_projects::ExtensionProject>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     // 开发项目列表要扫描各工作区目录，同样下沉到阻塞线程池，
     // 免得占用 WebView 主线程。
     tauri::async_runtime::spawn_blocking(|| {
@@ -4056,8 +4087,12 @@ pub(crate) async fn list_extension_projects(
 }
 
 #[tauri::command]
-pub(crate) fn get_extension_workspace(window: tauri::Webview) -> Result<crate::extension_workspace::ExtensionWorkspaceSettings, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+pub(crate) fn get_extension_workspace(
+    window: tauri::Webview,
+) -> Result<crate::extension_workspace::ExtensionWorkspaceSettings, String> {
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     Ok(crate::extension_workspace::settings())
 }
 
@@ -4066,7 +4101,9 @@ pub(crate) fn set_extension_workspace(
     window: tauri::Webview,
     root: String,
 ) -> Result<crate::extension_workspace::ExtensionWorkspaceSettings, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     crate::extension_workspace::select(std::path::Path::new(root.trim()))
         .map_err(|error| error.to_string())
 }
@@ -4074,15 +4111,22 @@ pub(crate) fn set_extension_workspace(
 /// 界面里维护的开发目录清单。列表本身是权威数据，目录不可用时也要返回，
 /// 否则用户没法把失效登记移除。
 #[tauri::command]
-pub(crate) fn list_extension_workspaces(window: tauri::Webview) -> Result<Vec<crate::extension_workspace::ExtensionWorkspaceEntry>, String>
-{
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+pub(crate) fn list_extension_workspaces(
+    window: tauri::Webview,
+) -> Result<Vec<crate::extension_workspace::ExtensionWorkspaceEntry>, String> {
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     Ok(crate::extension_workspace::workspace_entries())
 }
 
 #[tauri::command]
-pub(crate) fn pick_extension_workspace_dir(window: tauri::Webview) -> Result<Option<String>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+pub(crate) fn pick_extension_workspace_dir(
+    window: tauri::Webview,
+) -> Result<Option<String>, String> {
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     Ok(rfd::FileDialog::new()
         .set_title("选择扩展开发目录")
         .pick_folder()
@@ -4091,7 +4135,9 @@ pub(crate) fn pick_extension_workspace_dir(window: tauri::Webview) -> Result<Opt
 
 #[tauri::command]
 pub(crate) fn pick_extension_icon_file(window: tauri::Webview) -> Result<Option<String>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     Ok(rfd::FileDialog::new()
         .add_filter("扩展图标", &["png", "webp"])
         .pick_file()
@@ -4105,13 +4151,21 @@ pub(crate) fn set_extension_icon_override(
     id: String,
     path: String,
 ) -> Result<crate::app::extension_icons::ExtensionIconInfo, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     crate::app::extension_icons::set_user_override(&kind, &id, std::path::Path::new(path.trim()))
 }
 
 #[tauri::command]
-pub(crate) fn clear_extension_icon_override(window: tauri::Webview, kind: String, id: String) -> Result<bool, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+pub(crate) fn clear_extension_icon_override(
+    window: tauri::Webview,
+    kind: String,
+    id: String,
+) -> Result<bool, String> {
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     crate::app::extension_icons::clear_user_override(&kind, &id)
 }
 
@@ -4140,7 +4194,9 @@ pub(crate) fn add_extension_workspace(
     window: tauri::Webview,
     root: String,
 ) -> Result<Vec<crate::extension_workspace::ExtensionWorkspaceEntry>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let path =
         crate::extension_workspace::register_root(&root).map_err(|error| error.to_string())?;
     let display = crate::extension_workspace::display_path(&path);
@@ -4165,7 +4221,9 @@ pub(crate) fn remove_extension_workspace(
     window: tauri::Webview,
     root: String,
 ) -> Result<Vec<crate::extension_workspace::ExtensionWorkspaceEntry>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     crate::extension_workspace::unregister_root(&root).map_err(|error| error.to_string())?;
     let _ = crate::extension_workspace::unbind(Some(std::path::Path::new(root.trim())));
     // 旧版"当前选中的聚合仓库"如果就是它，一并清掉，否则下次刷新会从配置里复活。
@@ -4202,7 +4260,9 @@ pub(crate) fn remove_extension_workspace(
 pub(crate) fn open_extension_projects(
     window: tauri::Webview,
 ) -> Result<Vec<crate::extension_projects::ExtensionProject>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let Some(path) = rfd::FileDialog::new()
         .set_title("选择 HiMind 项目或扩展聚合仓库")
         .pick_folder()
@@ -4225,7 +4285,9 @@ pub(crate) fn associate_extension_project(
     window: tauri::Webview,
     input: crate::extension_projects::AssociateExtensionProjectInput,
 ) -> Result<crate::extension_projects::ExtensionProject, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let Some(path) = rfd::FileDialog::new()
         .set_title("选择协作项目的本地目录")
         .pick_folder()
@@ -4242,7 +4304,9 @@ pub(crate) fn create_extension_project(
     parent_dir: Option<String>,
     state: State<'_, AgentState>,
 ) -> Result<crate::extension_projects::ExtensionProject, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let identity = crate::app::identity::authoring_identity(&state.options);
     // 指定了工作区就直接建进去：项目落在哪里是"这个扩展属于哪个仓库"的一部分，
     // 不该让用户在弹框里自己找路径。没指定才退回目录选择。
@@ -4531,7 +4595,9 @@ pub(crate) async fn build_extension_project(
     window: tauri::Webview,
     project_id: String,
 ) -> Result<crate::extension_projects::ExtensionCandidate, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         crate::extension_projects::build(&project_id).map_err(|error| error.to_string())
     })
@@ -4544,7 +4610,9 @@ pub(crate) async fn plan_extension_build(
     window: tauri::Webview,
     project_ids: Vec<String>,
 ) -> Result<crate::extension_build::ExtensionBuildPlan, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         crate::extension_build::plan(&project_ids).map_err(|error| error.to_string())
     })
@@ -4560,7 +4628,9 @@ pub(crate) fn set_extension_project_distribution_targets(
     extension_id: String,
     targets: Option<Vec<crate::extension_contracts::DistributionTarget>>,
 ) -> Result<crate::extension_projects::ExtensionProject, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let kind = crate::extension_projects::ExtensionProjectKind::parse(&kind)
         .map_err(|error| error.to_string())?;
     crate::extension_projects::set_distribution_targets(kind, &extension_id, targets.as_deref())
@@ -4574,7 +4644,9 @@ pub(crate) fn set_extension_unit_distribution_targets(
     unit_key: String,
     targets: Option<Vec<crate::extension_contracts::DistributionTarget>>,
 ) -> Result<crate::app::extension_source::ExtensionSourceSettings, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     crate::app::extension_source::set_unit_distribution_targets(&unit_key, targets.as_deref())
         .map_err(|error| error.to_string())
 }
@@ -4726,7 +4798,9 @@ pub(crate) fn preview_extension_distribution(
     extension_id: String,
     version: String,
 ) -> Result<serde_json::Value, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let kind = crate::extension_projects::ExtensionProjectKind::parse(&kind)
         .map_err(|error| error.to_string())?;
     let preview = crate::app::distribution_publish::preview(kind, &extension_id, &version)
@@ -4748,7 +4822,9 @@ pub(crate) async fn publish_extension_distribution(
     scope: Option<crate::api::distribution::WorkbenchSubmissionScope>,
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let kind = crate::extension_projects::ExtensionProjectKind::parse(&kind)
         .map_err(|error| error.to_string())?;
     let agent_id = local_worker_snapshot(&state.worker_status)
@@ -4787,7 +4863,9 @@ pub(crate) fn get_extension_distribution_state(
 
 #[tauri::command]
 pub(crate) async fn prepare_extension_authoring(window: tauri::Webview) -> Result<(), String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     tauri::async_runtime::spawn_blocking(|| {
         crate::app::extension_source::ensure_authoring_feature().map_err(|error| error.to_string())
     })
@@ -4796,8 +4874,13 @@ pub(crate) async fn prepare_extension_authoring(window: tauri::Webview) -> Resul
 }
 
 #[tauri::command]
-pub(crate) fn remove_extension_project(window: tauri::Webview, project_id: String) -> Result<(), String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+pub(crate) fn remove_extension_project(
+    window: tauri::Webview,
+    project_id: String,
+) -> Result<(), String> {
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     crate::extension_projects::remove(&project_id).map_err(|error| error.to_string())
 }
 
@@ -5037,12 +5120,16 @@ pub(crate) fn test_plugin_draft(
     version: String,
     candidate_sha256: String,
 ) -> Result<crate::plugin_authoring::PluginDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let _candidate = crate::app::extension_lifecycle::candidate_lock("plugin", &plugin_id)
         .map_err(|error| error.to_string())?;
-    let before = crate::plugin_authoring::read(&plugin_id, &version).map_err(|error| error.to_string())?;
+    let before =
+        crate::plugin_authoring::read(&plugin_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
-    let tested = crate::plugin_authoring::test(&plugin_id, &version).map_err(|error| error.to_string())?;
+    let tested =
+        crate::plugin_authoring::test(&plugin_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &tested.candidate_sha256)?;
     Ok(tested)
 }
@@ -5054,12 +5141,16 @@ pub(crate) fn confirm_plugin_draft(
     version: String,
     candidate_sha256: String,
 ) -> Result<crate::plugin_authoring::PluginDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let _candidate = crate::app::extension_lifecycle::candidate_lock("plugin", &plugin_id)
         .map_err(|error| error.to_string())?;
-    let before = crate::plugin_authoring::read(&plugin_id, &version).map_err(|error| error.to_string())?;
+    let before =
+        crate::plugin_authoring::read(&plugin_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
-    let confirmed = crate::plugin_authoring::confirm(&plugin_id, &version).map_err(|error| error.to_string())?;
+    let confirmed = crate::plugin_authoring::confirm(&plugin_id, &version)
+        .map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &confirmed.candidate_sha256)?;
     Ok(confirmed)
 }
@@ -5068,7 +5159,9 @@ pub(crate) fn confirm_plugin_draft(
 pub(crate) fn list_extension_activations(
     window: tauri::Webview,
 ) -> Result<Vec<crate::app::extension_activation::ActivationReceipt>, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let store = crate::app::extension_activation::ActivationStore::new(
         crate::store::paths::agent_home()
             .join("data")
@@ -5121,7 +5214,9 @@ pub(crate) async fn activate_extension_candidate(
     context.trusted_workspace_ref = candidate.workspace_root.to_string_lossy().into_owned();
     let gateway = state.capability_gateway.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        gateway.invoke(&context, capability, input).map_err(|error| error.to_string())
+        gateway
+            .invoke(&context, capability, input)
+            .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -5135,7 +5230,9 @@ pub(crate) fn rollback_extension_activation(
     workspace_root: String,
     state: State<'_, AgentState>,
 ) -> Result<crate::app::extension_activation::ActivationRollbackResult, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let workspace = crate::extension_workspace::validate_authoring_root(workspace_root.trim())?;
     match kind.trim() {
         "plugin" => crate::plugin_authoring::rollback(&extension_id, &workspace)
@@ -5171,7 +5268,9 @@ pub(crate) fn test_workflow_draft(
     candidate_sha256: String,
     state: State<'_, AgentState>,
 ) -> Result<crate::workflow::WorkflowDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let _candidate = crate::app::extension_lifecycle::candidate_lock("workflow", &workflow_id)
         .map_err(|error| error.to_string())?;
     let before = crate::workflow::read_authoring_draft(&workflow_id, &version)
@@ -5199,7 +5298,9 @@ pub(crate) fn confirm_workflow_draft(
     candidate_sha256: String,
     state: State<'_, AgentState>,
 ) -> Result<crate::workflow::WorkflowDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let _candidate = crate::app::extension_lifecycle::candidate_lock("workflow", &workflow_id)
         .map_err(|error| error.to_string())?;
     let before = crate::workflow::read_authoring_draft(&workflow_id, &version)
@@ -5407,11 +5508,13 @@ pub(crate) fn test_skill_draft(
     candidate_sha256: String,
     state: State<'_, AgentState>,
 ) -> Result<crate::skill::authoring::AuthoringTestResult, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let _candidate = crate::app::extension_lifecycle::candidate_lock("skill", &skill_id)
         .map_err(|error| error.to_string())?;
-    let before = crate::skill::authoring::read(&skill_id, &version)
-        .map_err(|error| error.to_string())?;
+    let before =
+        crate::skill::authoring::read(&skill_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
     let location = before
         .workspace_path
@@ -5433,11 +5536,13 @@ pub(crate) fn confirm_skill_draft(
     version: String,
     candidate_sha256: String,
 ) -> Result<crate::skill::authoring::AuthoringDraft, String> {
-    if !super::plugin_view_host::trusted_shell(&window) { return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into()); }
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("EXTENSION_AUTHORING_HOST_REQUIRED".into());
+    }
     let _candidate = crate::app::extension_lifecycle::candidate_lock("skill", &skill_id)
         .map_err(|error| error.to_string())?;
-    let before = crate::skill::authoring::read(&skill_id, &version)
-        .map_err(|error| error.to_string())?;
+    let before =
+        crate::skill::authoring::read(&skill_id, &version).map_err(|error| error.to_string())?;
     require_candidate_sha256(&candidate_sha256, &before.candidate_sha256)?;
     let location = before
         .workspace_path

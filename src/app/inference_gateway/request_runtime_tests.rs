@@ -1255,7 +1255,7 @@ fn wire_async_chunk_adapter_preserves_small_reads_status_headers_and_error_repla
         let mut response =
             send_request(upstream_client(&upstream.url).unwrap().post(&upstream.url)).unwrap();
         if status == 403 {
-            assert_eq!(response.failure_class(), Some(FailureClass::Authentication));
+            assert_eq!(response.failure_class(), Some(FailureClass::Forbidden));
         }
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(
@@ -1274,6 +1274,36 @@ fn wire_async_chunk_adapter_preserves_small_reads_status_headers_and_error_repla
         assert_eq!(actual, b"chunk-adapter");
         assert_eq!(upstream.count(), 1);
     }
+}
+
+#[test]
+fn forbidden_route_fails_over_without_opening_the_health_circuit() {
+    let primary = Upstream::start(vec![Reply::new(
+        403,
+        r#"{"error":{"code":"access_denied"}}"#,
+    )]);
+    let fallback = Upstream::start(vec![Reply::new(200, "fallback-response")]);
+    let primary_binding = binding(&primary.url, 6411);
+    let fallback_binding = binding(&fallback.url, 6412);
+    let primary_identity = super::super::route_health_identity(&primary_binding);
+    let _scope = RequestScope::enter(Instant::now(), Duration::from_secs(4), 8);
+    let active = std::cell::Cell::new(0);
+
+    let response = send_with_route_failover(
+        &[primary_binding, fallback_binding],
+        &active,
+        &mut |candidate| {
+            send_request(upstream_client(&candidate.base_url)?.post(&candidate.base_url))
+        },
+    )
+    .unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(active.get(), 1);
+    assert_eq!(primary.count(), 1);
+    assert_eq!(fallback.count(), 1);
+    assert!(crate::store::ai_route_health::is_healthy(&primary_identity));
+    drop(response);
 }
 
 #[test]

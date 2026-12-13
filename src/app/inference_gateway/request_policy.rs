@@ -18,6 +18,7 @@ const MAX_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 #[serde(rename_all = "snake_case")]
 pub(super) enum FailureClass {
     Authentication,
+    Forbidden,
     RateLimited,
     Quota,
     /// Set only when a known finite compatibility rewrite is available.
@@ -51,7 +52,7 @@ impl FailureClass {
                     .collect()
             })
             .unwrap_or_default();
-        if matches!(status, 401 | 403) {
+        if status == 401 {
             return Some(Self::Authentication);
         }
         if status == 402
@@ -66,6 +67,20 @@ impl FailureClass {
                 }))
         {
             return Some(Self::Quota);
+        }
+        if status == 403 {
+            return Some(
+                if codes.iter().any(|code| {
+                    matches!(
+                        *code,
+                        "invalid_api_key" | "invalid_credentials" | "authentication_error"
+                    )
+                }) {
+                    Self::Authentication
+                } else {
+                    Self::Forbidden
+                },
+            );
         }
         Some(match status {
             429 => Self::RateLimited,
@@ -84,6 +99,7 @@ impl FailureClass {
         matches!(
             self,
             Self::Authentication
+                | Self::Forbidden
                 | Self::RateLimited
                 | Self::Quota
                 | Self::Transient
@@ -99,6 +115,9 @@ impl FailureClass {
             Self::RateLimited => Duration::from_secs(30),
             Self::Transient | Self::Network => Duration::from_secs(2),
             Self::Timeout => Duration::from_secs(5),
+            // An application-level refusal proves the route answered. Keep it
+            // eligible so a denied request does not become a local 503 outage.
+            Self::Forbidden => return None,
             _ => return None,
         };
         Some(
@@ -106,6 +125,33 @@ impl FailureClass {
                 .min(MAX_COOLDOWN),
         )
     }
+}
+
+pub(super) fn diagnostic_error_code(body: &[u8]) -> Option<String> {
+    diagnostic_error_field(body, &["/error/code", "/code"])
+}
+
+pub(super) fn diagnostic_error_type(body: &[u8]) -> Option<String> {
+    diagnostic_error_field(body, &["/error/type", "/type"])
+}
+
+fn diagnostic_error_field(body: &[u8], fields: &[&str]) -> Option<String> {
+    if body.len() > ERROR_CLASSIFICATION_LIMIT {
+        return None;
+    }
+    let payload = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    fields
+        .iter()
+        .filter_map(|field| payload.pointer(field).and_then(serde_json::Value::as_str))
+        .find(|value| {
+            !value.is_empty()
+                && value.len() <= 96
+                && value.is_ascii()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        })
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -285,7 +331,7 @@ mod tests {
     fn statuses_have_distinct_recovery_semantics() {
         for (status, class) in [
             (401, FailureClass::Authentication),
-            (403, FailureClass::Authentication),
+            (403, FailureClass::Forbidden),
             (402, FailureClass::Quota),
             (429, FailureClass::RateLimited),
             (408, FailureClass::Timeout),
@@ -299,6 +345,22 @@ mod tests {
         ] {
             assert_eq!(FailureClass::from_http(status, b"{}"), Some(class));
         }
+        for code in [
+            "invalid_api_key",
+            "invalid_credentials",
+            "authentication_error",
+        ] {
+            let body = serde_json::json!({"error":{"code":code}}).to_string();
+            assert_eq!(
+                FailureClass::from_http(403, body.as_bytes()),
+                Some(FailureClass::Authentication)
+            );
+        }
+        let quota_body = br#"{"error":{"code":"insufficient_quota"}}"#;
+        assert_eq!(
+            FailureClass::from_http(403, quota_body),
+            Some(FailureClass::Quota)
+        );
     }
 
     #[test]
@@ -358,6 +420,7 @@ mod tests {
     fn auth_quota_compatibility_invalid_and_cancelled_are_not_same_route_retries() {
         for class in [
             FailureClass::Authentication,
+            FailureClass::Forbidden,
             FailureClass::Quota,
             FailureClass::Compatibility,
             FailureClass::InvalidRequest,
@@ -388,6 +451,7 @@ mod tests {
             FailureClass::Authentication.cooldown(None),
             Some(Duration::from_secs(300))
         );
+        assert_eq!(FailureClass::Forbidden.cooldown(None), None);
         assert_eq!(FailureClass::Quota.cooldown(None), Some(MAX_COOLDOWN));
         let long = Some(RetryAfter {
             delay: Duration::from_secs(u64::MAX),

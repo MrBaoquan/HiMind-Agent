@@ -598,6 +598,11 @@ pub(super) enum Event {
     UpstreamRejected {
         status: u16,
         bytes: usize,
+        classification: Option<super::request_policy::FailureClass>,
+        content_type: Option<String>,
+        upstream_request_id: Option<String>,
+        upstream_error_code: Option<String>,
+        upstream_error_type: Option<String>,
     },
     TransportOutcome {
         response_started: bool,
