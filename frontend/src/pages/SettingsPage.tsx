@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
+import { NotificationChannelsPanel, type NotificationChannelDraft } from '../components/NotificationChannelsPanel';
 import { PersonalImPanel } from '../components/PersonalImPanel';
 import { agentApi, type AgentBackupExportReport, type AgentBackupInspectReport, type AgentBackupRestoreReport, type AgentBackupScope, type AgentUpdateStatus, type ApprovalSettings, type ConnectorStateItem, type DashboardAuthorizationProgress, type DashboardIdentityStatus, type EngineInstallation, type GithubAccountStatus, type GithubAppAuthorization, type GithubAppInstallation, type LogItem, type LoginState, type RemoteClientOverview, type RemoteClientStatus, type RemoteClientVendor, type RemoteExecutionSettings, type SvnConnection, type SvnConnectionInput, type UnityEditorSettings, type WorkbenchConnection, type WorkbenchConnectionsSnapshot, type WorkbenchProbe } from '../services/agentApi';
 import { Bell, BellOff, Bot, Check, CheckCircle2, ChevronDown, Download, ExternalLink, FolderOpen, Github, Inbox, KeyRound, Link2, LockKeyhole, LogIn, Monitor, MoreHorizontal, PencilLine, PlugZap, Power, RefreshCw, RotateCcw, ScanSearch, Search, ShieldAlert, ShieldCheck, ShieldX, Trash2, UnlockKeyhole, Wrench, X } from 'lucide-react';
@@ -8,6 +8,7 @@ import { copyText } from '../lib/clipboard';
 import { useConfirm } from '../components/ConfirmDialog';
 import { IconButton, PageHeader, Pill } from '../components/Common';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
+import { ModalSurface } from '../components/ModalSurface';
 import { useModalFocus } from '../components/useModalFocus';
 import { WorkbenchConnectionsPanel, type WorkbenchConnectionDraft } from '../components/WorkbenchConnectionsPanel';
 import { CredentialCenterPanel } from '../components/CredentialCenterPanel';
@@ -178,6 +179,7 @@ export function SettingsPage({
   onNavigateSection?: (section: SettingsSection, tab?: SettingsTab) => void;
 }) {
   const confirm = useConfirm();
+  const [notificationDraft, setNotificationDraft] = useState<NotificationChannelDraft | null>(null);
   const route = settingsRoute({ section: requestedSection, tab: requestedTab });
   const section = route.section, tab = route.tab;
   const [connectorStates, setConnectorStates] = useState<ConnectorStateItem[]>([]);
@@ -349,6 +351,7 @@ export function SettingsPage({
   const [editorFeedback, setEditorFeedback] = useState('');
   const [editorSaving, setEditorSaving] = useState(false);
   const [pendingRemoteRuntimeUnrestricted, setPendingRemoteRuntimeUnrestricted] = useState<RemoteExecutionSettings | null>(null);
+  const [pendingFullAccess, setPendingFullAccess] = useState(false);
   const [remoteClientDrafts, setRemoteClientDrafts] = useState<Record<RemoteClientVendor, string>>({ sunlogin: '', todesk: '' });
   const remoteClientDraftsInitialized = useRef(false);
   const [remoteClientBusy, setRemoteClientBusy] = useState<RemoteClientVendor | 'detect' | null>(null);
@@ -642,7 +645,7 @@ export function SettingsPage({
   const fullyActive = approvalProfile === 'full_access' && settings.effective_full_access === true;
   const changeApprovalProfile = (next: string) => {
     if (next === 'full_access') {
-      onApprovalProfileChange('full_access', true, 0);
+      setPendingFullAccess(true);
       return;
     }
     onApprovalProfileChange(next, false);
@@ -697,7 +700,7 @@ export function SettingsPage({
               <div className="card-header">本机提醒</div>
               <div className="card-body"><ChoiceGroup className="approval-notification-options" label="审批提醒方式" value={settings?.notification_mode || 'popup'} options={APPROVAL_NOTIFICATION_OPTIONS} onChange={onApprovalNotificationModeChange} /><p className="field-hint">提醒方式不影响待处理数量。</p></div>
             </section>
-            <div data-setting="notification-subscriptions"><NotificationChannelsPanel mode="subscriptions" onOpenConnections={() => onNavigateSection?.('channels', 'outbound')} /></div>
+            <div data-setting="notification-subscriptions"><NotificationChannelsPanel mode="subscriptions" draft={notificationDraft} onDraftChange={setNotificationDraft} onOpenConnections={() => onNavigateSection?.('channels', 'outbound')} /></div>
           </> : null}
           {section === 'approval' ? <section className="card settings-section approval-settings-card">
             <div className="card-header"><span>当前策略</span><Pill kind={fullyActive ? 'warn' : 'success'}>{fullyActive ? '完全放行 · 生效中' : '标准 · 生效中'}</Pill></div>
@@ -871,7 +874,7 @@ export function SettingsPage({
           </section> : null}
 
           {section === 'channels' && activeTab === 'personal-im' ? <div data-setting="personal-im"><PersonalImPanel /></div> : null}
-          {section === 'channels' && activeTab === 'outbound' ? <div data-setting="outbound-channels"><NotificationChannelsPanel mode="connections" onOpenSubscriptions={() => onNavigateSection?.('notifications')} /></div> : null}
+          {section === 'channels' && activeTab === 'outbound' ? <div data-setting="outbound-channels"><NotificationChannelsPanel mode="connections" draft={notificationDraft} onDraftChange={setNotificationDraft} onOpenSubscriptions={() => onNavigateSection?.('notifications')} /></div> : null}
 
           {section === 'tooling' && activeTab === 'skills' ? <section className="card settings-section" data-setting="skill-sync">
             <div className="card-header">技能写入方式</div>
@@ -1059,6 +1062,14 @@ export function SettingsPage({
       {loginModalOpen ? <LoginModal configured={configured} username={loginUsername} password={loginPassword} onClose={onCloseLoginModal} onUsernameChange={onUsernameChange} onPasswordChange={onPasswordChange} onSave={onSaveLogin} onLogout={onLogoutLogin} onOpenInnerAdmin={onOpenInnerAdmin} /> : null}
       {svnModalOpen ? <SvnConnectionModal draft={svnDraft} exists={svnConnections.length > 0} onClose={onCloseSvnModal} onChange={onSvnDraftChange} onSave={onSaveSvnConnection} /> : null}
       {pendingRemoteRuntimeUnrestricted ? <RemoteRuntimeUnrestrictedConfirmation onClose={() => setPendingRemoteRuntimeUnrestricted(null)} onConfirm={() => { onRemoteExecutionChange(pendingRemoteRuntimeUnrestricted, true); setPendingRemoteRuntimeUnrestricted(null); }} /> : null}
+      {pendingFullAccess ? <FullAccessApprovalConfirmation
+        instanceId={settings.instance_id}
+        onClose={() => setPendingFullAccess(false)}
+        onConfirm={durationSeconds => {
+          setPendingFullAccess(false);
+          onApprovalProfileChange('full_access', true, durationSeconds);
+        }}
+      /> : null}
       {pendingBackupRestore ? <BackupRestoreConfirmation onClose={() => setPendingBackupRestore(false)} onConfirm={() => void restoreBackup()} /> : null}
     </>
   );
@@ -1158,15 +1169,13 @@ function formatBackupTime(value: string): string {
 
 function BackupRestoreConfirmation({ onClose, onConfirm }: { onClose: () => void; onConfirm: () => void }) {
   return (
-    <div className="modal-backdrop" onClick={onClose} role="presentation">
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="backup-restore-title" onClick={event => event.stopPropagation()}>
-        <div className="modal-header"><div><h3 id="backup-restore-title">从备份包恢复？</h3><p>会覆盖本机账号、凭据与已装能力。<br />恢复前自动快照，包外文件不受影响。</p></div><IconButton icon={X} label="关闭" onClick={onClose} /></div>
-        <div className="modal-body">
-          <div className="full-access-warning"><LockKeyhole size={20} /><div><strong>凭据按当前 Windows 账号重新加密</strong><span>包内凭据会用你填的口令改写成只对本机生效。<br />口令不对时不覆盖任何文件。</span></div></div>
-          <div className="modal-actions"><span /><div className="actions-row"><button className="btn" onClick={onClose}>取消</button><button className="btn btn-danger" onClick={onConfirm}><RotateCcw size={15} />选择备份包并恢复</button></div></div>
-        </div>
+    <ModalSurface className="modal confirm-modal" titleId="backup-restore-title" onClose={onClose} dismissOnBackdrop>
+      <div className="modal-header"><div><h3 id="backup-restore-title">从备份包恢复？</h3><p>会覆盖本机账号、凭据与已装能力。<br />恢复前自动快照，包外文件不受影响。</p></div><IconButton icon={X} label="关闭" onClick={onClose} /></div>
+      <div className="modal-body">
+        <div className="full-access-warning"><LockKeyhole size={20} /><div><strong>凭据按当前 Windows 账号重新加密</strong><span>包内凭据会用你填的口令改写成只对本机生效。<br />口令不对时不覆盖任何文件。</span></div></div>
+        <div className="modal-actions"><span /><div className="actions-row"><button className="btn" data-initial-focus onClick={onClose}>取消</button><button className="btn btn-danger" onClick={onConfirm}><RotateCcw size={15} />选择备份包并恢复</button></div></div>
       </div>
-    </div>
+    </ModalSurface>
   );
 }
 
@@ -1181,6 +1190,50 @@ function RemoteRuntimeUnrestrictedConfirmation({ onClose, onConfirm }: { onClose
         </div>
       </div>
     </div>
+  );
+}
+
+function FullAccessApprovalConfirmation({ instanceId, onClose, onConfirm }: {
+  instanceId?: string;
+  onClose: () => void;
+  onConfirm: (durationSeconds: number) => void;
+}) {
+  const [durationSeconds, setDurationSeconds] = useState(3_600);
+  return (
+    <ModalSurface className="modal confirm-modal" titleId="full-access-approval-title" onClose={onClose}>
+      <div className="modal-header">
+        <div>
+          <h3 id="full-access-approval-title">启用完全放行？</h3>
+          <p>确认后，所选时限内本机审批会自动通过。</p>
+        </div>
+        <button type="button" className="btn btn-icon" title="关闭" aria-label="关闭" onClick={onClose}><X size={16} /></button>
+      </div>
+      <div className="modal-body">
+        <div className="full-access-warning">
+          <ShieldAlert size={20} />
+          <div>
+            <strong>仅对当前 Agent 实例的本机审批生效</strong>
+            <span>来源审核、安装激活、工作流和定时任务会自动通过。</span>
+            <span>其他执行器、业务系统和业务签批仍独立校验。</span>
+            {instanceId ? <span>当前实例：{instanceId}</span> : null}
+          </div>
+        </div>
+        <div className="field-group">
+          <label className="field-label" htmlFor="full-access-approval-duration">授权时长</label>
+          <select id="full-access-approval-duration" value={durationSeconds} onChange={event => setDurationSeconds(Number(event.target.value))}>
+            <option value={3_600}>1 小时</option>
+            <option value={10_800}>3 小时</option>
+            <option value={86_400}>24 小时</option>
+            <option value={0}>永久，直到撤销</option>
+          </select>
+        </div>
+        <p className="field-hint">不会提升 Windows 权限，也不会绕过文件、签名和实际权限校验。</p>
+        <div className="modal-actions">
+          <button type="button" className="btn" data-initial-focus onClick={onClose}>取消</button>
+          <button type="button" className="btn btn-danger" onClick={() => onConfirm(durationSeconds)}>确认启用</button>
+        </div>
+      </div>
+    </ModalSurface>
   );
 }
 

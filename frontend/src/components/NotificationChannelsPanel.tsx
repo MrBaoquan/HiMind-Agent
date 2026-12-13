@@ -33,7 +33,7 @@ const RISK_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'R4', label: '仅 R4' },
 ];
 
-type Draft = {
+export type NotificationChannelDraft = {
   id: string;
   kind: string;
   label: string;
@@ -42,6 +42,8 @@ type Draft = {
   min_risk: string;
   webhook: string;
 };
+
+type Draft = NotificationChannelDraft;
 
 const EMPTY_DRAFT: Draft = {
   id: '',
@@ -53,13 +55,16 @@ const EMPTY_DRAFT: Draft = {
   webhook: '',
 };
 
-export function NotificationChannelsPanel({ mode = 'all', onOpenConnections, onOpenSubscriptions }: {
+export function NotificationChannelsPanel({ mode = 'all', onOpenConnections, onOpenSubscriptions, draft: retainedDraft, onDraftChange }: {
   mode?: 'all' | 'connections' | 'subscriptions'; onOpenConnections?: () => void; onOpenSubscriptions?: () => void;
+  draft?: NotificationChannelDraft | null; onDraftChange?: (draft: NotificationChannelDraft | null) => void;
 } = {}) {
   const [channels, setChannels] = useState<NotificationChannelView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [localDraft, setLocalDraft] = useState<Draft | null>(null);
+  const draft = retainedDraft === undefined ? localDraft : retainedDraft;
+  const setDraft = onDraftChange ?? setLocalDraft;
   const [busy, setBusy] = useState('');
 
   async function load() {
@@ -127,6 +132,7 @@ export function NotificationChannelsPanel({ mode = 'all', onOpenConnections, onO
           <strong>{mode === 'connections' ? '外部通知连接' : mode === 'subscriptions' ? '通知订阅' : '外部通知'}</strong>
           {/* 只写后果，不介绍功能：这里最需要讲清的是「发出去的是什么、收不到的后果」。 */}
           <span>{mode === 'connections' ? '管理通道地址与连接凭据；事件选择在通知订阅中设置。' : '接收审批、运行失败和定时协作结果。只推摘要，不含代码、产物路径或凭据。'}</span>
+          {draft ? <span className="field-hint" role="status">未保存草稿已保留，可在「外部通知连接」或「通知订阅」继续编辑。</span> : null}
         </div>
         {mode !== 'subscriptions' ? <button type="button" className="btn" onClick={() => setDraft({ ...EMPTY_DRAFT, enabled: mode !== 'connections', id: `channel-${Date.now().toString(36)}` })}>
           <Plus size={14} />添加通道

@@ -64,14 +64,31 @@ function displayName(key: string, mcp: McpTargetDescriptor | null, exec: AcpRunt
 
 export function toolState(item: ToolConnection): ToolState {
   if (isBindingStoreUnavailable(item.model)) return 'attention';
-  if (item.model?.state === 'imported' && ['needs_update', 'failed', 'conflict'].includes(item.model.sync_state ?? '')) return 'attention';
+  if (item.model && ['needs_update', 'blocked', 'failed', 'conflict'].includes(item.model.sync_state ?? '')) return 'attention';
+  if (item.model?.state === 'imported'
+    && (item.model.restart_required || item.model.verification_status !== 'client_load_verified')) return 'attention';
   if (item.builtin) return 'ready';
   const mcp = item.mcp;
   if (mcp && (mcp.state === 'needs_repair' || mcp.state === 'invalid_config')) return 'attention';
+  if (mcp?.restart_required) return 'attention';
   const hasActiveConnection = mcp?.state === 'configured'
     || item.model?.state === 'imported'
     || Boolean(item.exec?.enabled);
   return hasActiveConnection ? 'ready' : 'idle';
+}
+
+export function modelReadinessLabel(status?: AIProviderImportStatus | null): string | null {
+  if (!status) return null;
+  if (isBindingStoreUnavailable(status)) return '绑定记录不可用';
+  if (status.sync_state === 'blocked') return '客户端同步受阻';
+  if (status.sync_state === 'needs_update') return '客户端配置待同步';
+  if (status.sync_state === 'failed') return '客户端同步失败';
+  if (status.sync_state === 'conflict') return '客户端配置存在外部修改';
+  if (status.state !== 'imported') return null;
+  if (status.restart_required) return '配置已写入，重启客户端后生效';
+  if (status.verification_status === 'client_load_verified') return '客户端加载已验证';
+  if (status.verification_status === 'file_verified') return '配置文件已验证，客户端加载未验证';
+  return '配置已写入，客户端加载未验证';
 }
 
 // 排序与状态解耦：内置置顶，其余按展示名（同名再按稳定 key）排。

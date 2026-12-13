@@ -351,6 +351,15 @@ fn require_compatible_bundled_tool_mode(
     model: &str,
     cancel: &dyn Fn() -> Result<bool, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
+    let bytes = read_bundled_catalog(executable, cancel)?;
+    Ok(check_bundled_tool_mode(&bytes, model)?)
+}
+
+/// Shared with registration: the general diagnostic capture truncates large catalogs.
+pub(crate) fn read_bundled_catalog(
+    executable: &OsStr,
+    cancel: &dyn Fn() -> Result<bool, Box<dyn Error>>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     const UNAVAILABLE: &str = "CODEX_CANDIDATE_BUNDLED_MODE_UNAVAILABLE";
     if cancel()? {
         return Err("CODEX_CANDIDATE_CANCELED".into());
@@ -367,7 +376,6 @@ fn require_compatible_bundled_tool_mode(
     process::remove_himind_secret_environment(&mut command);
     let (mut child, tree) = OwnedTree::spawn(&mut command).map_err(|_| UNAVAILABLE)?;
     let reader = child.stdout.take().ok_or(UNAVAILABLE)?;
-    let model = model.to_owned();
     let payload = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         reader
@@ -377,7 +385,7 @@ fn require_compatible_bundled_tool_mode(
         if bytes.len() as u64 > MAX_BUNDLED_CATALOG {
             return Err(UNAVAILABLE);
         }
-        check_bundled_tool_mode(&bytes, &model)
+        Ok(bytes)
     });
     let start = Instant::now();
     let ready = loop {
@@ -406,8 +414,7 @@ fn require_compatible_bundled_tool_mode(
             .map_err(|_| "CODEX_CANDIDATE_BUNDLED_PROBE_STOP_FAILED")?;
         return Err(error);
     }
-    payload.join().map_err(|_| UNAVAILABLE)??;
-    Ok(())
+    Ok(payload.join().map_err(|_| UNAVAILABLE)??)
 }
 
 struct TempFiles([PathBuf; 2]);

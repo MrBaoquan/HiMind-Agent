@@ -10,12 +10,14 @@ import { inferBalanceProfile } from './balanceProfileMatching';
 import { clientLabel } from '../utils/clientLabels';
 import { agentApi } from '../services/agentApi';
 import { AiModelCatalogEditor } from './AiModelCatalogEditor';
+import { updateAIClient } from './aiClientSync';
 import { emptyModelSetup, modelsFromPreset, modelsFromService, modelSetupError, modelConfiguration, mergeDiscoveredModels, configuredOperations } from './aiServiceOnboarding';
-import type { AIProviderImportStatus, AIServiceBalanceSnapshot, AIServiceListResult, AIServiceProtocol, AIServiceTemplateListResult, CustomAIService, ManagedAIServiceSummary, MediaProviderCatalogResult } from '../services/agentApi';
+import type { AIProviderImportStatus, AIServiceBalanceSnapshot, AIServiceListResult, AIServiceModelListResult, AIServiceProtocol, AIServiceTemplateListResult, CustomAIService, ManagedAIServiceSummary, MediaProviderCatalogResult } from '../services/agentApi';
 import {
   AI_SERVICE_CAPABILITIES,
   AI_SERVICE_CAPABILITY_LABELS,
   MEDIA_CAPABILITIES,
+  aiServiceMatchesSearch,
   capabilityModel,
   primaryRouteServiceId,
   serviceCapabilities,
@@ -96,10 +98,12 @@ function balanceProfileForPreset(baseUrl: string): string {
 
 type AiProvidersPanelProps = {
   addServiceRequest?: number;
+  onAddServiceRequestConsumed?: (revision: number) => void;
   aiServices: AIServiceListResult | null;
   loadError?: string;
   templates: AIServiceTemplateListResult | null;
   onRefresh: () => void;
+  onRefreshServices?: () => Promise<void>;
   onSaveAIService: (input: {
     id: string;
     display_name: string;
@@ -109,6 +113,7 @@ type AiProvidersPanelProps = {
     endpoints?: Array<{ protocol: AIServiceProtocol; base_url: string }>;
     model: string;
     models: string[];
+    model_metadata?: CustomAIService['model_metadata'];
     image_model: string;
     image_adapter: string;
     image_edit_model: string;
@@ -130,13 +135,14 @@ type AiProvidersPanelProps = {
     api_key: string;
     /** 新增时目标 ID 已存在：只有显式确认后才允许覆盖。 */
     allow_overwrite?: boolean;
-  }) => Promise<void>;
+  }) => Promise<void | { refreshError?: string }>;
   onRemoveAIService: (id: string) => Promise<void>;
   onCloneAIService: (id: string) => Promise<CustomAIService>;
   onOpenAccount: () => void;
   onOpenRoutes?: () => void;
-  onFetchModels: (input: { base_url: string; api_key: string; protocol: AIServiceProtocol }) => Promise<string[]>;
-  onFetchSavedModels: (id: string, base_url: string) => Promise<string[]>;
+  onOpenTools?: (target?: string) => void;
+  onFetchModels: (input: { base_url: string; api_key: string; protocol: AIServiceProtocol }) => Promise<AIServiceModelListResult>;
+  onFetchSavedModels: (id: string, base_url: string) => Promise<AIServiceModelListResult>;
   onFetchBalance: (id: string) => Promise<AIServiceBalanceSnapshot>;
 };
 
@@ -166,15 +172,18 @@ function serviceHealthLabel(provider: MediaProviderCatalogResult['providers'][nu
 
 export function AiProvidersPanel({
   addServiceRequest,
+  onAddServiceRequestConsumed,
   aiServices,
   loadError = '',
   templates,
   onRefresh,
+  onRefreshServices,
   onSaveAIService,
   onRemoveAIService,
   onCloneAIService,
   onOpenAccount,
   onOpenRoutes,
+  onOpenTools,
   onFetchModels,
   onFetchSavedModels,
   onFetchBalance,
@@ -185,7 +194,12 @@ export function AiProvidersPanel({
   const [draft, setDraft] = useState(emptyDraft);
   const [modelSetup, setModelSetup] = useState(emptyModelSetup);
   const discoveryRevision = useRef(0);
-  const [savedNotice, setSavedNotice] = useState('');
+  const consumedAddServiceRequest = useRef<number | undefined>(undefined);
+  const [savedServiceId, setSavedServiceId] = useState<string | null>(null);
+  const [saveRefreshError, setSaveRefreshError] = useState('');
+  const [savedClientUpdate, setSavedClientUpdate] = useState<{ message: string; blocked?: boolean; done?: boolean }>();
+  const [updatingSavedClient, setUpdatingSavedClient] = useState(false);
+  const savedClientUpdateLock = useRef(false);
   const [saving, setSaving] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [formError, setFormError] = useState('');
@@ -214,6 +228,12 @@ export function AiProvidersPanel({
   const activeServiceId = primaryRouteServiceId(routeTable, 'chat');
   const managed = aiServices?.managed ?? { available: false };
   const clientStatuses = [...new Map((aiServices?.clients?.targets ?? []).map(client => [client.target, client])).values()];
+  const clientsToReview = savedServiceId ? clientStatuses.filter(client =>
+    client.service === 'custom:' + savedServiceId
+    && ['needs_update', 'conflict', 'failed', 'blocked'].includes(client.sync_state ?? '')
+  ) : [];
+  const pendingCodex = clientsToReview.length === 1 && clientsToReview[0].target === 'codex' ? clientsToReview[0] : undefined;
+  const codexBlocked = savedClientUpdate?.blocked || pendingCodex?.sync_state === 'blocked';
   const serviceCount = customServices.length;
   const servicesLoading = !aiServices && !loadError;
   const editing = editingServiceId !== null;
@@ -267,17 +287,7 @@ export function AiProvidersPanel({
 
   const filteredServices = customServices.filter(service => {
     if (capabilityFilter !== 'all' && !serviceSupportsCapability(service, capabilityFilter)) return false;
-    const query = searchQuery.trim().toLowerCase();
-    if (!query) return true;
-    const haystack = [
-      service.display_name,
-      service.id,
-      service.base_url,
-      service.protocol,
-      service.model,
-      ...serviceCapabilities(service).map(capability => AI_SERVICE_CAPABILITY_LABELS[capability]),
-    ].join(' ').toLowerCase();
-    return haystack.includes(query);
+    return aiServiceMatchesSearch(service, searchQuery);
   });
   const workbenchPresets = templates?.items ?? [];
   const usingFallbackPresets = workbenchPresets.length === 0;
@@ -318,10 +328,14 @@ export function AiProvidersPanel({
     setFetchingModels(false);
     setFormError('');
     setDraft(current => ({ ...current, [field]: value }));
-    if (field === 'api_key') {
+    if (field === 'api_key' || editing) {
       setModelSetup(current => ({ ...current, entries: current.entries.filter(entry => entry.source !== 'discovered' || entry.selected)
-        .map(entry => entry.source === 'discovered' ? { ...entry, source: 'retained' as const } : entry) }));
-      setFormNotice('凭据已修改；请重新获取目录。已选模型保留，仍需实际调用验证。');
+        .map(entry => ({
+          ...entry,
+          source: entry.source === 'discovered' ? 'retained' as const : entry.source,
+          discoveredMetadata: undefined,
+        })) }));
+      setFormNotice(editing ? '保存连接后，可在「管理模型」刷新模型目录。' : '凭据已修改，请重新获取目录。已选模型仍可编辑。');
     } else {
       setSelectedPreset('');
       setModelSetup(emptyModelSetup());
@@ -452,7 +466,7 @@ export function AiProvidersPanel({
     setFormError('');
     setSaving(true);
     try {
-      await onSaveAIService({
+      const result = await onSaveAIService({
         id: targetId,
         display_name: serviceName(),
         base_url: draft.base_url.trim(),
@@ -472,9 +486,11 @@ export function AiProvidersPanel({
         api_key: draft.api_key.trim(),
         allow_overwrite: allowOverwrite,
       });
+      setSaveRefreshError(result?.refreshError ?? '');
+      setSavedClientUpdate(undefined);
       setDraft(emptyDraft);
       setModelSetup(emptyModelSetup());
-      setSavedNotice('服务已保存，模型尚未全部验证。默认路由未更改。');
+      setSavedServiceId(targetId);
       discoveryRevision.current++;
       setFormStep(0);
       setEditingServiceId(null);
@@ -488,6 +504,29 @@ export function AiProvidersPanel({
       else { setFieldError(null); setFormError(message); }
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function syncSavedCodex() {
+    if (savedClientUpdateLock.current || !savedServiceId) return;
+    savedClientUpdateLock.current = true;
+    setUpdatingSavedClient(true);
+    setSavedClientUpdate(undefined);
+    try {
+      const outcome = await updateAIClient('codex', confirm, 'custom:' + savedServiceId);
+      if (!outcome) return;
+      if (outcome.blocked) {
+        setSavedClientUpdate({ message: outcome.message, blocked: true });
+        return;
+      }
+      setSavedClientUpdate({ done: true, message: outcome.result.restart_required
+        ? 'Codex 配置已写入。退出并重新打开 Codex 后生效。' : 'Codex 配置已更新。' });
+      onRefresh();
+    } catch (error) {
+      setSavedClientUpdate({ message: formatAIServiceError(error, '更新 Codex 配置失败') });
+    } finally {
+      savedClientUpdateLock.current = false;
+      setUpdatingSavedClient(false);
     }
   }
 
@@ -523,12 +562,12 @@ export function AiProvidersPanel({
     }
     setFetchingModels(true);
     try {
-      const models = draft.api_key.trim()
+      const catalog = draft.api_key.trim()
         ? await onFetchModels({ base_url: draft.base_url.trim(), api_key: draft.api_key.trim(), protocol: draft.protocol })
         : await onFetchSavedModels(editingServiceId!, draft.base_url.trim());
       if (turn !== discoveryRevision.current) return;
-      setModelSetup(current => mergeDiscoveredModels(current, models));
-      setFormNotice(`已获取 ${models.length} 个目录模型。`);
+      setModelSetup(current => mergeDiscoveredModels(current, catalog.models, catalog.model_metadata));
+      setFormNotice(`已获取 ${catalog.models.length} 个目录模型。`);
     } catch (error) {
       if (turn !== discoveryRevision.current) return;
       setFormNotice(formatAIServiceError(error, '无法获取模型目录。可重试，或按供应商说明手动添加模型。') + ' 可重试或手动添加。');
@@ -540,7 +579,7 @@ export function AiProvidersPanel({
   async function checkServiceConnection(service: CustomAIService) {
     setConnectionChecks(current => ({ ...current, [service.id]: { state: 'busy', message: '检查中…' } }));
     try {
-      const models = await onFetchSavedModels(service.id, service.base_url);
+      const { models } = await onFetchSavedModels(service.id, service.base_url);
       setConnectionChecks(current => ({
         ...current,
         [service.id]: {
@@ -577,7 +616,7 @@ export function AiProvidersPanel({
         ...current,
         [service.id]: { state: 'ok', message: `AI 服务已复制为 ${cloned.display_name}` },
       }));
-      openEditService(cloned);
+      openEditService(cloned, 1);
       setFormNotice('已复制连接、模型、用途和加密凭据，可另存为新服务。');
     } catch (error) {
       setConnectionChecks(current => ({
@@ -593,15 +632,18 @@ export function AiProvidersPanel({
   }
 
   useEffect(() => {
-    if (addServiceRequest !== undefined) openNewService();
-  }, [addServiceRequest]);
+    if (addServiceRequest === undefined || consumedAddServiceRequest.current === addServiceRequest) return;
+    consumedAddServiceRequest.current = addServiceRequest;
+    openNewService();
+    onAddServiceRequestConsumed?.(addServiceRequest);
+  }, [addServiceRequest, onAddServiceRequestConsumed]);
 
   function openNewService() {
     setSelectedPreset('');
     setEditingServiceId(null);
     setDraft(emptyDraft);
     setModelSetup(emptyModelSetup());
-    setSavedNotice('');
+    setSavedServiceId(null);
     discoveryRevision.current++;
     setFetchingModels(false);
     setFormStep(0);
@@ -610,7 +652,7 @@ export function AiProvidersPanel({
     setFormOpen(true);
   }
 
-  function openEditService(service: CustomAIService) {
+  function openEditService(service: CustomAIService, step: FormStep) {
     setSelectedPreset('');
     setEditingServiceId(service.id);
     setDraft({
@@ -637,7 +679,7 @@ export function AiProvidersPanel({
     setModelSetup(modelsFromService(service));
     discoveryRevision.current++;
     setFetchingModels(false);
-    setFormStep(0);
+    setFormStep(step);
     setFormError('');
     setFormNotice('');
     setFormOpen(true);
@@ -661,7 +703,24 @@ export function AiProvidersPanel({
     : '';
   return (
     <div className="ai-providers-view">
-      {savedNotice ? <div className="ai-save-result" role="status"><span>{savedNotice}</span>{onOpenRoutes ? <button type="button" className="btn" onClick={onOpenRoutes}>设置默认与备用</button> : null}<button type="button" className="btn" onClick={() => setSavedNotice('')}>知道了</button></div> : null}
+      {savedServiceId ? <div className="ai-save-result" role="status">
+        <span>服务已保存。{savedClientUpdate?.message || (codexBlocked
+          ? 'Codex 暂无法同步。' + (pendingCodex?.last_error || pendingCodex?.drift_detail || pendingCodex?.detail || '请检查绑定状态。')
+          : clientsToReview.length ? clientsToReview.map(client => clientLabel(client.target)).join('、') + ' 配置待更新。' : '')}</span>
+        {saveRefreshError ? <><span>服务列表刷新失败。{saveRefreshError}</span><button type="button" className="btn" onClick={() => {
+          if (!onRefreshServices) return onRefresh();
+          void onRefreshServices().then(() => { setSaveRefreshError(''); setSavedClientUpdate(undefined); })
+            .catch(error => setSaveRefreshError(formatAIServiceError(error, '刷新服务列表失败')));
+        }}>刷新服务列表</button></> : null}
+        {pendingCodex && !codexBlocked && !savedClientUpdate?.done ? <button type="button" className="btn btn-primary"
+          disabled={updatingSavedClient || Boolean(saveRefreshError)} onClick={() => void syncSavedCodex()}>
+          {updatingSavedClient ? '正在更新 Codex…' : '更新 Codex 配置'}
+        </button> : null}
+        {onOpenTools && (codexBlocked || clientsToReview.length > 0 && !pendingCodex) ? <button type="button" className="btn"
+          onClick={() => onOpenTools(codexBlocked ? 'codex' : clientsToReview.length === 1 ? clientsToReview[0].target : undefined)}>查看客户端配置</button> : null}
+        {onOpenRoutes ? <button type="button" className="btn" onClick={onOpenRoutes}>设置默认与备用</button> : null}
+        <button type="button" className="btn" onClick={() => setSavedServiceId(null)}>知道了</button>
+      </div> : null}
       {showCatalogBanner ? (
         <div className="ai-catalog-state" role={catalogState === 'error' || catalogState === 'denied' ? 'alert' : 'status'} aria-busy={catalogState === 'loading'}>
           {catalogState === 'loading' ? '正在读取健康目录，AI 服务配置仍可操作。' : catalogState === 'denied' ? '无权限读取健康目录；请联系管理员授权，配置列表不受影响。' : catalogState === 'error' ? '健康目录读取失败；健康状态未知，配置列表不受影响。' : '健康目录已更新，部分 AI 服务不可用；请检查对应连接。'}
@@ -727,7 +786,8 @@ export function AiProvidersPanel({
               onCheckConnection={() => void checkServiceConnection(service)}
               onRefreshBalance={() => void refreshBalance(service.id)}
               onClone={() => void cloneService(service)}
-              onEdit={() => openEditService(service)}
+              onManageModels={() => openEditService(service, 1)}
+              onEdit={() => openEditService(service, 0)}
               onRemove={() => void onRemoveAIService(service.id)}
             />
           ))}
@@ -741,30 +801,32 @@ export function AiProvidersPanel({
           <div aria-busy={saving}>
             <div className="modal-header">
               <div>
-                <h3 id="ai-service-modal-title" ref={stepTitleRef} tabIndex={-1} data-initial-focus>{editing ? '编辑 AI 服务' : '新增 AI 服务'} · {['连接服务', '选择模型'][formStep]}</h3>
-                <p>连接信息和密钥只保存在本机。</p>
+                <h3 id="ai-service-modal-title" ref={stepTitleRef} tabIndex={-1} data-initial-focus>{editing
+                  ? (formStep === 1 ? '管理模型' : '编辑连接') + ' · ' + serviceName()
+                  : '新增 AI 服务 · ' + ['连接服务', '选择模型'][formStep]}</h3>
+                {formStep === 0 ? <p>连接信息和密钥只保存在本机。</p> : null}
               </div>
               <button className="btn btn-icon" title="关闭" aria-label="关闭" disabled={saving} onClick={closeForm}><X size={16} /></button>
             </div>
             <div className="modal-body ai-service-modal-body">
               {formError ? <div className="ai-service-form-error" role="alert"><CircleX size={15} /><span id="ai-service-field-error">{formError}{fieldError ? <a id="ai-service-error-link" href={`#ai-service-${fieldError.field}`} onClick={event => { event.preventDefault(); locateError(); }}>定位并修正字段</a> : null}</span></div> : null}
               {formNotice ? <div className="ai-service-form-notice" role="status"><Info size={15} /><span>{formNotice}</span></div> : null}
-              <div className="ai-service-steps" aria-label="配置步骤">
+              {!editing ? <div className="ai-service-steps" aria-label="配置步骤">
                 {['连接服务', '选择模型'].map((label, index) => (
                   <span key={label} aria-current={formStep === index ? 'step' : undefined} className={`ai-service-step${formStep === index ? ' active' : ''}${formStep > index ? ' complete' : ''}`}>
                     <b>{formStep > index ? <Check size={12} /> : index + 1}</b>{label}
                   </span>
                 ))}
-              </div>
+              </div> : null}
 
               {formStep === 0 ? <>
-                <div className="ai-service-form-group">
+                {!editing ? <div className="ai-service-form-group">
                   <label className="field-label ai-service-field"><span>服务供应商</span><select value={selectedPreset} onChange={event => {
                     if (event.target.value) applyPreset(event.target.value);
                     else { discoveryRevision.current++; setFetchingModels(false); setSelectedPreset(''); setDraft({ ...emptyDraft, id: editingServiceId ?? '', display_name: draft.display_name }); setModelSetup(emptyModelSetup()); setFormNotice(''); }
                   }}><option value="">自定义 / OpenAI 兼容服务</option>{[...new Set(presetEntries.map(item => item.category))].map(category => <optgroup key={category} label={category}>{presetEntries.filter(item => item.category === category).map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</optgroup>)}</select></label>
                   <small className="ai-service-hint">同一个服务可提供对话、图像、视频和音频模型。</small>
-                </div>
+                </div> : null}
                 <div className="ai-service-form-group">
                   <div className="ai-service-group-label">连接</div>
                   <div className="ai-service-form-grid">
@@ -776,7 +838,7 @@ export function AiProvidersPanel({
                     <label className="field-label ai-service-field"><span>接口类型</span><select aria-label="接口类型" value={draft.protocol} onChange={event => updateConnection('protocol', event.target.value)}>{protocolOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
                     </details>
                   </div>
-                  <small className="ai-service-hint">按供应商说明配置接口。获取目录不发起推理。</small>
+                  <small className="ai-service-hint">按供应商说明配置接口。</small>
                 </div>
 
                 <details className="ai-onboarding-details">
@@ -790,8 +852,8 @@ export function AiProvidersPanel({
               </> : null}
 
               {formStep === 1 ? <>
-                <div className="ai-model-catalog-heading"><div><strong>选择此服务的模型</strong><p className="ai-service-hint">目录只表示模型已列出；用途是配置选择，实际可用性需调用验证。</p></div>
-                  <button type="button" className="btn" disabled={fetchingModels || saving} onClick={() => void fetchModels()}>{fetchingModels ? <><BusyIndicator size={14} />正在获取目录…</> : '从服务获取模型'}</button>
+                <div className="ai-model-catalog-heading"><p className="ai-service-hint">目录和手动设置均需以实际调用验证。</p>
+                  <button type="button" className="btn" disabled={fetchingModels || saving} onClick={() => void fetchModels()}>{fetchingModels ? <><BusyIndicator size={14} />正在获取目录…</> : '刷新供应商目录'}</button>
                 </div>
                 <AiModelCatalogEditor value={modelSetup} onChange={setModelSetup} disabled={saving} />
                 <details className="ai-onboarding-details"><summary>高级：调用方式与账户用量</summary>
@@ -821,10 +883,10 @@ export function AiProvidersPanel({
                 </details>
               </> : null}
 
-              <div className="modal-actions">
-                <button className="btn" disabled={saving} onClick={formStep === 0 ? closeForm : goBack}>{formStep === 0 ? '取消' : <><ChevronLeft size={14} />上一步</>}</button>
-                {formStep === 0 ? <button className="btn btn-primary" disabled={saving} onClick={goNext}>选择模型<ChevronRight size={14} /></button> : <button className="btn btn-primary" disabled={saving} onClick={() => void saveService()}>{saving ? '保存中...' : editing ? '保存修改' : '保存服务'}</button>}
-              </div>
+            </div>
+            <div className="ai-service-form-actions">
+              <button className="btn" disabled={saving} onClick={!editing && formStep === 1 ? goBack : closeForm}>{!editing && formStep === 1 ? <><ChevronLeft size={14} />上一步</> : '取消'}</button>
+              {!editing && formStep === 0 ? <button className="btn btn-primary" disabled={saving} onClick={goNext}>选择模型<ChevronRight size={14} /></button> : <button className="btn btn-primary" disabled={saving} onClick={() => void saveService()}>{saving ? '保存中…' : editing ? '保存修改' : '保存服务'}</button>}
             </div>
           </div>
         </ModalSurface>
@@ -856,7 +918,7 @@ function balanceComponentLabel(key: string) {
   };
   return labels[key] ?? key;
 }
-function CustomSourceRow({ service, active, capabilities, routeBadges, health, connectionCheck, clientStatuses, balanceSnapshot, balanceLoading, balanceBusy, balanceError, cloneBusy, onCheckConnection, onRefreshBalance, onClone, onEdit, onRemove }: {
+function CustomSourceRow({ service, active, capabilities, routeBadges, health, connectionCheck, clientStatuses, balanceSnapshot, balanceLoading, balanceBusy, balanceError, cloneBusy, onCheckConnection, onRefreshBalance, onClone, onManageModels, onEdit, onRemove }: {
   service: CustomAIService;
   active: boolean;
   capabilities: AIServiceCapability[];
@@ -872,6 +934,7 @@ function CustomSourceRow({ service, active, capabilities, routeBadges, health, c
   onCheckConnection: () => void;
   onRefreshBalance: () => void;
   onClone: () => void;
+  onManageModels: () => void;
   onEdit: () => void;
   onRemove: () => void;
 }) {
@@ -925,11 +988,12 @@ function CustomSourceRow({ service, active, capabilities, routeBadges, health, c
         ) : null}
       </div>
       <div className="ai-client-registration-actions ai-service-row-actions" role="group" aria-label={`${service.display_name} 操作`}>
+        <button type="button" className="btn" aria-label={`管理模型 ${service.display_name}`} onClick={onManageModels}>管理模型</button>
         <button type="button" className="btn btn-icon ai-service-icon-btn" disabled={connectionCheck?.state === 'busy'} title="检查服务模型目录；不代表全部模型已验证" aria-label={`检查 ${service.display_name}`} onClick={onCheckConnection}>
           {connectionCheck?.state === 'busy' ? <BusyIndicator size={12} /> : <RefreshCw size={14} />}
         </button>
         <button type="button" className="btn btn-icon ai-service-icon-btn" disabled={cloneBusy} title="复制连接、模型、能力和加密凭据，创建独立 AI 服务" aria-label={`复制 AI 服务 ${service.display_name}`} onClick={onClone}>{cloneBusy ? <BusyIndicator size={12} /> : <Copy size={14} />}</button>
-        <button type="button" className="btn btn-icon ai-service-icon-btn" title="编辑 AI 服务连接、模型与能力" aria-label={`编辑 AI 服务 ${service.display_name}`} onClick={onEdit}><Pencil size={14} /></button>
+        <button type="button" className="btn btn-icon ai-service-icon-btn" title="编辑连接" aria-label={`编辑连接 ${service.display_name}`} onClick={onEdit}><Pencil size={14} /></button>
         <button type="button" className="btn btn-icon ai-service-icon-btn" disabled={!canDelete} title={canDelete ? '删除这个 AI 服务' : '有 AI 工具正在使用该 AI 服务，请先取消分发'} aria-label={`删除 AI 服务 ${service.display_name}`} onClick={() => { void confirm({ title: `删除 AI 服务「${service.display_name}」？`, description: '删除后需要重新填写连接信息和密钥才能再使用。', confirmText: '删除' }).then((accepted) => { if (accepted) onRemove(); }); }}><Trash2 size={14} /></button>
       </div>
     </article>

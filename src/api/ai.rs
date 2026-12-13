@@ -1,6 +1,6 @@
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -319,6 +319,11 @@ pub(crate) struct AIModelMetadata {
     pub input_modalities: Vec<String>,
     pub reasoning_efforts: Vec<String>,
     pub default_reasoning_effort: String,
+    /// A local guess must not narrow a newer client's bundled model contract.
+    #[serde(skip)]
+    pub reasoning_inferred: bool,
+    #[serde(skip)]
+    pub upstream_model: Option<String>,
 }
 
 impl AIModelMetadata {
@@ -382,6 +387,294 @@ pub(crate) fn normalize_model_reasoning_metadata(mut metadata: AIModelMetadata) 
         &metadata.default_reasoning_effort,
     );
     metadata
+}
+
+pub(crate) fn parse_provider_model_metadata(payload: &Value) -> BTreeMap<String, AIModelMetadata> {
+    let items = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| payload.get("models").and_then(Value::as_array))
+        .or_else(|| payload.as_array());
+    let mut result = BTreeMap::new();
+    let Some(items) = items else {
+        return result;
+    };
+    for item in items {
+        let Some(id) = ["id", "model", "slug", "model_name"]
+            .iter()
+            .find_map(|key| item.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let metadata = normalize_model_reasoning_metadata(AIModelMetadata {
+            context_window: parse_model_context_window(item),
+            max_output_tokens: parse_model_output_tokens(item),
+            input_modalities: parse_model_input_modalities(item),
+            reasoning_efforts: parse_model_reasoning_efforts(item),
+            default_reasoning_effort: parse_model_default_reasoning_effort(item),
+            ..Default::default()
+        });
+        result.insert(id.to_string(), metadata);
+    }
+    result
+}
+
+fn reasoning_values(value: &Value) -> Vec<String> {
+    if let Some(text) = value.as_str() {
+        return vec![text.to_string()];
+    }
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for item in items {
+        if let Some(text) = item.as_str() {
+            result.push(text.to_string());
+            continue;
+        }
+        for key in [
+            "effort",
+            "reasoning_effort",
+            "reasoningEffort",
+            "id",
+            "name",
+        ] {
+            if let Some(text) = item.get(key).and_then(Value::as_str) {
+                result.push(text.to_string());
+                break;
+            }
+        }
+    }
+    result
+}
+
+fn parse_model_reasoning_efforts(item: &Value) -> Vec<String> {
+    let mut result = Vec::new();
+    for container in [Some(item), item.get("capabilities"), item.get("reasoning")]
+        .into_iter()
+        .flatten()
+    {
+        for key in [
+            "reasoning_efforts",
+            "reasoningEfforts",
+            "supported_reasoning_efforts",
+            "supportedReasoningEfforts",
+            "supported_reasoning_levels",
+            "supportedReasoningLevels",
+        ] {
+            if let Some(value) = container.get(key) {
+                result.extend(reasoning_values(value));
+            }
+        }
+        if let Some(value) = container.get("efforts") {
+            result.extend(reasoning_values(value));
+        }
+    }
+    // A scalar selection is not an additional supported level when a list exists.
+    if result.is_empty() {
+        for container in [Some(item), item.get("capabilities"), item.get("reasoning")]
+            .into_iter()
+            .flatten()
+        {
+            for key in ["reasoning_effort", "reasoningEffort"] {
+                if let Some(value) = container.get(key) {
+                    result.extend(reasoning_values(value));
+                }
+            }
+        }
+    }
+    normalize_reasoning_efforts(&result)
+}
+
+fn parse_model_default_reasoning_effort(item: &Value) -> String {
+    for container in [Some(item), item.get("capabilities"), item.get("reasoning")]
+        .into_iter()
+        .flatten()
+    {
+        for key in [
+            "default_reasoning_effort",
+            "defaultReasoningEffort",
+            "default_reasoning_level",
+            "defaultReasoningLevel",
+        ] {
+            if let Some(value) = container.get(key).and_then(Value::as_str) {
+                return value.trim().to_ascii_lowercase();
+            }
+        }
+        if let Some(value) = container.get("effort").and_then(Value::as_str) {
+            return value.trim().to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+fn model_number(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(number) = value.as_u64() {
+        return (number > 0).then_some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return (number > 0).then_some(number as u64);
+    }
+    if let Some(number) = value.as_f64() {
+        return (number.is_finite() && number > 0.0).then_some(number as u64);
+    }
+    value
+        .as_str()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|number| *number > 0)
+}
+
+fn first_model_number(item: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| model_number(item.get(*key)))
+}
+
+fn parse_model_context_window(item: &Value) -> Option<u64> {
+    if let Some(value) = first_model_number(
+        item,
+        &[
+            "context_window",
+            "max_context_window",
+            "context_length",
+            "max_input_tokens",
+            "input_token_limit",
+            "contextWindow",
+        ],
+    ) {
+        return Some(value);
+    }
+    if let Some(limit) = item.get("limit") {
+        if let Some(value) = model_number(limit.get("context")) {
+            return Some(value);
+        }
+    }
+    if let Some(metadata) = item.get("metadata") {
+        if let Some(value) = first_model_number(
+            metadata,
+            &["context_window", "max_context_window", "max_input_tokens"],
+        ) {
+            return Some(value);
+        }
+    }
+    if let Some(sizes) = item.get("contextSize").and_then(Value::as_array) {
+        if let Some(max) = sizes
+            .iter()
+            .filter_map(|value| model_number(Some(value)))
+            .max()
+        {
+            return Some(max);
+        }
+    }
+    if item.get("supports_1m").and_then(Value::as_bool) == Some(true) {
+        return Some(1_000_000);
+    }
+    None
+}
+
+fn parse_model_output_tokens(item: &Value) -> Option<u64> {
+    first_model_number(
+        item,
+        &[
+            "max_output_tokens",
+            "max_completion_tokens",
+            "output_token_limit",
+        ],
+    )
+    .or_else(|| {
+        item.get("limit")
+            .and_then(|limit| model_number(limit.get("output")))
+    })
+}
+
+fn parse_model_input_modalities(item: &Value) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for path in [
+        &["input_modalities"][..],
+        &["architecture", "input_modalities"][..],
+        &["modalities", "input"][..],
+    ] {
+        let mut current = item;
+        let mut found = true;
+        for segment in path {
+            let Some(next) = current.get(*segment) else {
+                found = false;
+                break;
+            };
+            current = next;
+        }
+        if found {
+            if let Some(array) = current.as_array() {
+                for value in array {
+                    if let Some(value) = value.as_str() {
+                        values.push(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(capabilities) = item.get("capabilities") {
+        match capabilities {
+            Value::Array(items) => {
+                for value in items {
+                    if let Some(value) = value.as_str() {
+                        values.push(value.to_string());
+                    }
+                }
+            }
+            Value::Object(object) => {
+                for (key, value) in object {
+                    if value.as_bool() == Some(true)
+                        && matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "imageinput" | "image_input" | "vision" | "supports_vision"
+                        )
+                    {
+                        values.push("image".to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for key in [
+        "supports_vision",
+        "supports_image_input",
+        "image_input",
+        "vision",
+    ] {
+        if item.get(key).and_then(Value::as_bool) == Some(true) {
+            values.push("image".to_string());
+        }
+    }
+    normalize_input_modalities(&values)
+}
+
+fn normalize_input_modalities(values: &[String]) -> Vec<String> {
+    let mut text = false;
+    let mut image = false;
+    let mut audio = false;
+    for value in values {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "text" => text = true,
+            "image" | "vision" | "image_input" | "image.input" | "supports_vision" => image = true,
+            "audio" => audio = true,
+            _ => {}
+        }
+    }
+    if image || audio || text {
+        let mut result = vec!["text".to_string()];
+        if image {
+            result.push("image".to_string());
+        }
+        if audio {
+            result.push("audio".to_string());
+        }
+        result
+    } else {
+        Vec::new()
+    }
 }
 
 fn normalized_model_key(model: &str) -> String {
@@ -470,6 +763,7 @@ pub(crate) fn merge_known_model_metadata(model: &str, metadata: &mut AIModelMeta
     }
     if metadata.reasoning_efforts.is_empty() {
         if let Some((efforts, default_effort)) = known_model_reasoning(model) {
+            metadata.reasoning_inferred = true;
             metadata.reasoning_efforts = efforts.iter().map(|value| (*value).to_string()).collect();
             metadata.default_reasoning_effort = default_effort.to_string();
         }

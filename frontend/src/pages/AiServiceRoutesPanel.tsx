@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Activity, Layers, Plus, Route, Settings2, ShieldCheck, X } from 'lucide-react';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
 import { BusyIndicator } from '../components/BusyIndicator';
+import { useConfirm } from '../components/ConfirmDialog';
 import {
   agentApi,
   type AIServiceListResult,
@@ -42,6 +43,7 @@ const CAPABILITY_HINTS: Record<AIServiceCapability, string> = {
 
 type TestView = {
   busy: boolean;
+  inputSnapshot: string;
   result?: AICapabilityTestResult;
   needsConfirmation?: boolean;
 };
@@ -98,6 +100,7 @@ export function AiServiceRoutesPanel({
   onOpenServices,
   onSetCapabilityRoutes,
 }: AiServiceRoutesPanelProps) {
+  const confirm = useConfirm();
   const [savingKey, setSavingKey] = useState('');
   const [catalog, setCatalog] = useState<MediaProviderCatalogResult | null>(null);
   const [catalogError, setCatalogError] = useState('');
@@ -111,6 +114,32 @@ export function AiServiceRoutesPanel({
   /** 该能力的有序路由表：下标 0 是主选，其余是备用。 */
   const entriesFor = (capability: AIServiceCapability): CapabilityRouteEntry[] => routeTable[capability] ?? [];
   const serviceById = (id: string) => customServices.find(service => service.id === id);
+  const testSnapshotFor = (capability: AIServiceCapability) => JSON.stringify({
+    routes: entriesFor(capability),
+    services: customServices.map(service => ({
+      id: service.id,
+      updated_at: service.updated_at,
+      base_url: service.base_url,
+      endpoints: service.endpoints,
+      protocol: service.protocol,
+      model: service.model,
+      models: service.models,
+      image_model: service.image_model,
+      image_adapter: service.image_adapter,
+      media: service.media,
+      enabled_capabilities: service.enabled_capabilities,
+    })),
+    managed: {
+      available: managed.available,
+      active_source: managed.active_source,
+      active_entitlement_id: managed.active_entitlement_id,
+      active_personal_connection_id: managed.active_personal_connection_id,
+      base_url: managed.base_url,
+      model: managed.model,
+      models: managed.models,
+      status: managed.status,
+    },
+  });
 
   async function refreshCatalog() {
     try {
@@ -138,11 +167,22 @@ export function AiServiceRoutesPanel({
   }
 
   /** 换主选服务：该能力的模型重置为空（跟随新服务的默认绑定），备用顺序原样保留。 */
-  function changePrimaryService(capability: AIServiceCapability, serviceId: string) {
+  async function changePrimaryService(capability: AIServiceCapability, serviceId: string) {
     const entries = entriesFor(capability);
     if (!serviceId) {
-      // 清空主选等于清空整条路由：没有主选的备用顺序没有意义。
-      void writeRoutes(capability, []);
+      if (!entries.length) return;
+      const primary = entries[0];
+      const primaryLabel = entryLabel(serviceById(primary.service_id), capability, primary.model, primary.service_id);
+      const accepted = await confirm({
+        title: `恢复${AI_SERVICE_CAPABILITY_LABELS[capability]}自动选择？`,
+        description: '这会清除该能力的显式主选和全部有序备用，之后由全局路由自动解析。',
+        details: <ul>{entries.map((entry, index) => <li key={`${entry.service_id}-${entry.model}-${index}`}>
+          {index === 0 ? '主选：' : `备用 ${index}：`}{index === 0 ? primaryLabel : entryLabel(serviceById(entry.service_id), capability, entry.model, entry.service_id)}
+        </li>)}</ul>,
+        confirmText: '清除路由并恢复自动选择',
+        danger: false,
+      });
+      if (accepted) await writeRoutes(capability, []);
       return;
     }
     const rest = entries
@@ -171,7 +211,8 @@ export function AiServiceRoutesPanel({
   }
 
   async function runTest(capability: AIServiceCapability, serviceId: string, model: string, confirmCost: boolean) {
-    setTests(current => ({ ...current, [capability]: { ...current[capability], busy: true } }));
+    const inputSnapshot = testSnapshotFor(capability);
+    setTests(current => ({ ...current, [capability]: { ...current[capability], busy: true, inputSnapshot } }));
     try {
       const result = await agentApi.testAICapability({
         capability,
@@ -184,6 +225,7 @@ export function AiServiceRoutesPanel({
         ...current,
         [capability]: {
           busy: false,
+          inputSnapshot,
           result,
           needsConfirmation: result.state === 'confirmation_required',
         },
@@ -193,6 +235,7 @@ export function AiServiceRoutesPanel({
         ...current,
         [capability]: {
           busy: false,
+          inputSnapshot,
           result: {
             state: 'failed',
             capability,
@@ -250,7 +293,8 @@ export function AiServiceRoutesPanel({
             })
             .filter(group => group.options.length > 0);
           const status = planStatus(plan);
-          const test = tests[capability];
+          const savedTest = tests[capability];
+          const test = savedTest?.inputSnapshot === testSnapshotFor(capability) ? savedTest : undefined;
           const testText = test?.result?.message || (test?.result?.state === 'healthy' ? '连接正常' : '');
           const resolvedModel = plan?.selected?.model ?? (primaryService ? capabilityModel(primaryService, capability) : '');
           const modelUnavailable = Boolean(primaryEntry) && plan?.state !== 'resolved' && plan?.reason === 'model_unavailable';
@@ -282,7 +326,7 @@ export function AiServiceRoutesPanel({
                   title={primaryTitle}
                   value={primaryEntry?.service_id ?? ''}
                   disabled={busy}
-                  onChange={event => changePrimaryService(capability, event.target.value)}
+                  onChange={event => void changePrimaryService(capability, event.target.value)}
                 >
                   <option value="">自动选择</option>
                   {candidates.map(service => <option key={service.id} value={service.id}>{service.display_name}</option>)}

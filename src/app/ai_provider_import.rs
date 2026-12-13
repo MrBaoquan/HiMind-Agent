@@ -27,6 +27,7 @@ mod bindings_store;
 pub(crate) mod client_source;
 mod client_sqlite;
 mod client_transaction;
+mod codex_catalog;
 pub(crate) mod deepseek_harness;
 pub(crate) mod deepseek_harness_native;
 mod gateway_access;
@@ -167,6 +168,15 @@ pub(crate) trait AIClientAdapter {
         service: &str,
     ) -> Result<AIProviderImportResult, Box<dyn Error>>;
 
+    fn refresh(
+        &self,
+        options: &Options,
+        user_id: &str,
+        service: &str,
+    ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+        self.import(options, user_id, service)
+    }
+
     /// 导入前，对「本次会被覆盖、且属于用户既有配置」的键做快照，随簿记一起落盘。
     ///
     /// 取消导入时按同一份快照精确还原用户原值；只做新增式合并、不会覆盖用户既有值
@@ -290,7 +300,15 @@ impl AIClientAdapter for CodexAdapter {
         user_id: &str,
         service: &str,
     ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-        import_codex(options, user_id, service)
+        import_codex(options, user_id, service, false)
+    }
+    fn refresh(
+        &self,
+        options: &Options,
+        user_id: &str,
+        service: &str,
+    ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+        import_codex(options, user_id, service, true)
     }
     fn owned_snapshot(&self, _options: &Options) -> Option<Value> {
         codex_owned_snapshot()
@@ -731,6 +749,7 @@ fn compare_managed_fields(applied: &ManagedFields, current: &ManagedFields) -> D
 struct DriftReport {
     verdict: DriftVerdict,
     detail: String,
+    revision: String,
 }
 
 impl DriftReport {
@@ -759,26 +778,33 @@ fn managed_field_drift(
     let Some(applied) = binding.applied_fields.as_ref() else {
         return DriftReport::unknown();
     };
-    let Ok(applied) = serde_json::from_value::<ManagedFields>(applied.clone()) else {
+    let Ok(mut applied) = serde_json::from_value::<ManagedFields>(applied.clone()) else {
         return DriftReport::unknown();
     };
+    // Older Codex bindings included the user's selected model in the applied snapshot.
+    if adapter.id() == "codex" {
+        applied.keys.remove("model");
+    }
     match adapter.current_managed_fields(options) {
         Ok(Some(current)) => {
             let verdict = compare_managed_fields(&applied, &current);
             DriftReport {
                 detail: describe_drift(&applied, &current, verdict),
                 verdict,
+                revision: projection_digest(&serde_json::to_value(&current).unwrap_or_default()),
             }
         }
         // 文件整个不见了：托管段当然也消失。
         Ok(None) => DriftReport {
             verdict: DriftVerdict::Drifted(DriftKind::SegmentRemoved),
             detail: "客户端配置文件已不存在".to_string(),
+            revision: String::new(),
         },
         Err(ManagedFieldsError::Unsupported) => DriftReport::unknown(),
         Err(ManagedFieldsError::Unparseable(error)) => DriftReport {
             verdict: DriftVerdict::Drifted(DriftKind::Unparseable),
             detail: format!("客户端配置文件无法解析：{error}"),
+            revision: String::new(),
         },
     }
 }
@@ -1033,6 +1059,8 @@ pub(crate) struct AIProviderSyncPlan {
     pub applied_revision: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reason_codes: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub drift_detail: String,
     pub blocked: bool,
     pub restart_required: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1337,6 +1365,7 @@ pub(crate) fn import(
         }
         // 快照在写入前采集，且排在「切换来源」的还原之后：此时客户端已是用户原始配置。
         // 同一来源重复导入时沿用首次快照（见上），否则重新采集。
+        let same_binding = prior_binding_restore.is_some();
         let snapshot = match prior_binding_restore {
             Some(restore) => restore,
             None => adapter.owned_snapshot(options),
@@ -1344,7 +1373,11 @@ pub(crate) fn import(
         if target == "antigravity" && snapshot.is_none() {
             return Err("Antigravity 原配置快照不可用，未写入".into());
         }
-        let mut result = adapter.import(options, expected_user_id, service_source)?;
+        let mut result = if same_binding {
+            adapter.refresh(options, expected_user_id, service_source)?
+        } else {
+            adapter.import(options, expected_user_id, service_source)?
+        };
         // ADR 0114 §2：写入后按内容判定 `file_written` / `file_unchanged`（重复导入同一
         // 来源时客户端配置逐字节不变，应报「已是最新」而不是又写了一次）。
         result.sync_status = if import_was_noop(&result) {
@@ -1373,7 +1406,7 @@ pub(crate) fn import(
             service_revision: resolve_service_revision(options, expected_user_id, service_source),
             ..Default::default()
         };
-        if target == "antigravity" {
+        if matches!(target, "antigravity" | "codex") {
             record_applied_fields(options, target, &mut binding);
         }
         let desired = desired_state_for_binding(options, target, &binding);
@@ -1511,7 +1544,8 @@ fn adapter_projection_schema(target: &str) -> String {
     // 适配器投影规则变化时提升这里，让已有绑定进入待更新，而不是静默沿用旧文件布局。
     // Codex v2 引入模型级推理档位；v3 收紧档位枚举（移除 max/ultra，它们会让
     // 0.150 的目录解析器整份失败）。旧绑定的 himind-models.json 必须重建。
-    let schema_version = if target.trim() == "codex" { 3 } else { 1 };
+    // v4 projects the installed client's native definitions and per-service restrictions.
+    let schema_version = if target.trim() == "codex" { 4 } else { 1 };
     format!("{}:{schema_version}", target.trim())
 }
 
@@ -1523,6 +1557,7 @@ fn profile_projection_revision(
     profile: &crate::store::gateway_profiles::GatewayProfile,
     entry: &crate::store::ai_services::AIServiceProtocol,
     service_protocols: &BTreeMap<String, crate::store::ai_services::AIServiceProtocol>,
+    services: &[CustomAIService],
 ) -> (String, Vec<String>, String) {
     let routes = enabled_profile_routes_for_entry(profile, entry, service_protocols);
     let models = routes
@@ -1537,7 +1572,7 @@ fn profile_projection_revision(
     let route_signature = routes
         .iter()
         .map(|route| {
-            json!({
+            let mut signature = json!({
                 "exposed_model": route.exposed_model,
                 "service_id": route.service_id,
                 "upstream_model": route.upstream_model,
@@ -1545,7 +1580,15 @@ fn profile_projection_revision(
                     .get(&route.service_id)
                     .map(|protocol| protocol.as_str())
                     .unwrap_or(""),
-            })
+            });
+            if let Some(info) = services
+                .iter()
+                .find(|s| s.id == route.service_id)
+                .and_then(|s| s.model_metadata.get(&route.upstream_model))
+            {
+                signature["model_metadata"] = json!(info);
+            }
+            signature
         })
         .collect::<Vec<_>>();
     let revision = projection_digest(&json!({
@@ -1569,7 +1612,7 @@ fn custom_service_projection_revision(service_id: &str) -> String {
     else {
         return String::new();
     };
-    projection_digest(&json!({
+    let mut source = json!({
         "schema": BINDING_PROJECTION_SCHEMA_VERSION,
         "service_id": service.id,
         "endpoints": service
@@ -1584,7 +1627,11 @@ fn custom_service_projection_revision(service_id: &str) -> String {
         "protocol": service.protocol.as_str(),
         "model": service.model,
         "models": service.models,
-    }))
+    });
+    if !service.model_metadata.is_empty() {
+        source["model_metadata"] = json!(service.model_metadata);
+    }
+    projection_digest(&source)
 }
 
 fn desired_state_for_binding(
@@ -1633,7 +1680,10 @@ fn desired_state_for_binding(
         result.desired_revision = projection_digest(&json!({
             "schema": BINDING_PROJECTION_SCHEMA_VERSION,
             "target": target,
+            "service": binding.service,
+            "applied_revision": binding.applied_revision,
             "drift": format!("{kind:?}"),
+            "observed": drift_report.revision,
         }));
         return result;
     }
@@ -1692,13 +1742,13 @@ fn desired_state_for_binding(
                 let entry = crate::store::ai_services::AIServiceProtocol::parse(&gateway.protocol)
                     .unwrap_or_else(|_| profile.entry_protocol.clone());
                 protocol = entry.as_str().to_string();
-                let service_protocols = crate::store::ai_services::list()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|service| (service.id, service.protocol))
+                let services = crate::store::ai_services::list().unwrap_or_default();
+                let service_protocols = services
+                    .iter()
+                    .map(|service| (service.id.clone(), service.protocol.clone()))
                     .collect::<BTreeMap<_, _>>();
                 let (revision, projected_models, projected_default) =
-                    profile_projection_revision(&profile, &entry, &service_protocols);
+                    profile_projection_revision(&profile, &entry, &service_protocols, &services);
                 profile_revision = revision.clone();
                 models = projected_models;
                 default_model = projected_default;
@@ -2262,6 +2312,33 @@ fn enabled_profile_routes_for_entry<'a>(
         .collect()
 }
 
+// Match both service and upstream ID: two providers can expose the same slug
+// with different restrictions. Do not probe unrelated accounts during sync.
+fn profile_model_metadata(
+    routes: &[&crate::store::gateway_profiles::GatewayModelRoute],
+    services: &[CustomAIService],
+    source: &str,
+    credential: &AIClientCredential,
+) -> BTreeMap<String, crate::api::ai::AIModelMetadata> {
+    let mut result = BTreeMap::new();
+    for route in routes {
+        let mut info = if source.strip_prefix("custom:") == Some(&route.service_id) {
+            credential_model_metadata(credential, &route.upstream_model).cloned()
+        } else {
+            services
+                .iter()
+                .find(|s| s.id == route.service_id)
+                .and_then(|s| s.model_metadata.get(&route.upstream_model))
+                .cloned()
+        }
+        .unwrap_or_default();
+        crate::api::ai::merge_known_model_metadata(&route.upstream_model, &mut info);
+        info.upstream_model = Some(route.upstream_model.clone());
+        result.insert(route.exposed_model.clone(), info);
+    }
+    result
+}
+
 /// 把客户端绑定到聚合 Profile。
 ///
 /// `service` 参数保留客户端原本的直连来源，切回直连时沿用现有还原路径；
@@ -2295,9 +2372,10 @@ pub(crate) fn enable_gateway_profile_binding(
             return Err(format!("聚合入口已停用：{}", profile.name).into());
         }
         let entry_protocol = profile_client_entry_protocol(adapter.id(), &profile)?;
-        let service_protocols = crate::store::ai_services::list()?
-            .into_iter()
-            .map(|service| (service.id, service.protocol))
+        let services = crate::store::ai_services::list()?;
+        let service_protocols = services
+            .iter()
+            .map(|service| (service.id.clone(), service.protocol.clone()))
             .collect::<BTreeMap<_, _>>();
         let routes =
             enabled_profile_routes_for_entry(&profile, &entry_protocol, &service_protocols);
@@ -2336,19 +2414,8 @@ pub(crate) fn enable_gateway_profile_binding(
         client_access.protocol = entry_protocol.as_str().to_string();
         client_access.model = default_model.clone();
         client_access.models = models.clone();
-        let mut model_metadata = BTreeMap::new();
-        for route in &routes {
-            let mut metadata = credential
-                .model_metadata
-                .get(&route.upstream_model)
-                .cloned()
-                .unwrap_or_default();
-            crate::api::ai::merge_known_model_metadata(&route.upstream_model, &mut metadata);
-            model_metadata.insert(
-                route.exposed_model.clone(),
-                crate::api::ai::normalize_model_reasoning_metadata(metadata),
-            );
-        }
+        let model_metadata =
+            profile_model_metadata(&routes, &services, &service_source, &credential);
         let client_credential = AIClientCredential {
             access: client_access,
             api_key: token.clone(),
@@ -2370,7 +2437,9 @@ pub(crate) fn enable_gateway_profile_binding(
                 },
             )?
         };
-        result.model = default_model.clone();
+        if target != "codex" {
+            result.model = default_model.clone();
+        }
         result.model_count = models.len();
         // 探针排在绑定落盘之后（见 confirm_gateway_binding）：这里先沿用 import 的
         // 文件级结论，网关真的认这枚令牌时再升级。
@@ -2487,9 +2556,10 @@ fn build_profile_binding_projection(
         return Err(format!("聚合入口已停用：{}", profile.name).into());
     }
     let entry_protocol = profile_client_entry_protocol(adapter.id(), &profile)?;
-    let service_protocols = crate::store::ai_services::list()?
-        .into_iter()
-        .map(|service| (service.id, service.protocol))
+    let services = crate::store::ai_services::list()?;
+    let service_protocols = services
+        .iter()
+        .map(|service| (service.id.clone(), service.protocol.clone()))
         .collect::<BTreeMap<_, _>>();
     let routes = enabled_profile_routes_for_entry(&profile, &entry_protocol, &service_protocols);
     if routes.is_empty() {
@@ -2526,13 +2596,9 @@ fn build_profile_binding_projection(
     client_access.protocol = entry_protocol.as_str().to_string();
     client_access.model = default_model.clone();
     client_access.models = models.clone();
-    let mut model_metadata = BTreeMap::new();
-    for route in &routes {
-        if let Some(metadata) = credential.model_metadata.get(&route.upstream_model) {
-            model_metadata.insert(route.exposed_model.clone(), metadata.clone());
-        }
-    }
-    let revision = profile_projection_revision(&profile, &entry_protocol, &service_protocols).0;
+    let model_metadata = profile_model_metadata(&routes, &services, &service_source, &credential);
+    let revision =
+        profile_projection_revision(&profile, &entry_protocol, &service_protocols, &services).0;
     Ok(ProfileBindingProjection {
         service_source,
         client_credential: AIClientCredential {
@@ -3264,6 +3330,7 @@ pub(crate) fn sync_plan(
         desired_revision: desired.desired_revision,
         applied_revision: binding.applied_revision.clone(),
         reason_codes,
+        drift_detail: desired.drift_detail,
         blocked,
         restart_required: desired.restart_required,
         will_write: import_plan.will_write,
@@ -3295,7 +3362,7 @@ fn sync_profile_binding(
         token,
         gateway_url,
     )?;
-    let mut result = {
+    let result = {
         let _guard = set_gateway_override(&projection.service_source, projection.client_credential);
         import(
             options,
@@ -3311,8 +3378,6 @@ fn sync_profile_binding(
             },
         )?
     };
-    result.model = projection.default_model.clone();
-    result.model_count = projection.models.len();
     let mut bindings = load_import_bindings(options)?;
     let binding = bindings
         .clients
@@ -3342,7 +3407,11 @@ fn sync_profile_binding(
         target: target.to_string(),
         status: "configured".to_string(),
         model_count: projection.models.len(),
-        model: projection.default_model,
+        model: if target == "codex" {
+            result.model
+        } else {
+            projection.default_model
+        },
         config_path: result.config_path,
         backup_path: result.backup_path,
         sync_status: result.sync_status,
@@ -3428,7 +3497,9 @@ fn sync_legacy_gateway_binding(
     let desired = desired_state_for_binding(options, target, binding);
     mark_binding_applied(binding, &desired);
     save_import_bindings(options, &bindings)?;
-    result.model = preferred;
+    if target != "codex" {
+        result.model = preferred;
+    }
     result.model_count = models.len();
     Ok(result)
 }
@@ -3752,7 +3823,7 @@ fn resolve_credential(
             model: custom.model.clone(),
             models: custom.models.clone(),
             protocol: custom.protocol.as_str().to_string(),
-            model_metadata: BTreeMap::new(),
+            model_metadata: custom.model_metadata.clone(),
         };
         let credential = AIClientCredential {
             access,
@@ -3795,8 +3866,40 @@ fn attach_model_metadata(credential: &mut AIClientCredential) {
     // contract. Live provider discovery only fills fields the control plane did
     // not know, and the built-in fallback only fills what neither supplied.
     let mut metadata = credential.access.model_metadata.clone();
-    for (model, discovered) in fetch_provider_model_metadata(credential) {
-        let entry = metadata.entry(model).or_default();
+    let mut declared = credential.access.models.clone();
+    let default_model = credential.access.model.trim();
+    if !default_model.is_empty() {
+        declared.push(default_model.to_string());
+    }
+    merge_discovered_metadata(
+        &declared,
+        &mut metadata,
+        fetch_provider_model_metadata(credential),
+    );
+    declared
+        .iter_mut()
+        .for_each(|model| *model = model.trim().to_owned());
+    declared.retain(|model| !model.is_empty());
+    fill_known_model_metadata(&declared, &mut metadata);
+    credential.model_metadata = metadata;
+}
+
+fn merge_discovered_metadata(
+    declared: &[String],
+    metadata: &mut BTreeMap<String, crate::api::ai::AIModelMetadata>,
+    discovered_metadata: BTreeMap<String, crate::api::ai::AIModelMetadata>,
+) {
+    for (model, discovered) in discovered_metadata {
+        let key = if declared.iter().any(|id| id.trim() == model) {
+            model
+        } else {
+            declared
+                .iter()
+                .find(|id| id.trim().eq_ignore_ascii_case(&model))
+                .map(|id| id.trim().to_owned())
+                .unwrap_or(model)
+        };
+        let entry = metadata.entry(key).or_default();
         if entry.context_window.is_none() {
             entry.context_window = discovered.context_window;
         }
@@ -3808,26 +3911,24 @@ fn attach_model_metadata(credential: &mut AIClientCredential) {
         }
         if entry.reasoning_efforts.is_empty() {
             entry.reasoning_efforts = discovered.reasoning_efforts;
-        }
-        if entry.default_reasoning_effort.trim().is_empty() {
-            entry.default_reasoning_effort = discovered.default_reasoning_effort;
+            if entry.default_reasoning_effort.trim().is_empty() {
+                entry.default_reasoning_effort = discovered.default_reasoning_effort;
+            }
         }
     }
-    let mut declared = credential.access.models.clone();
-    let default_model = credential.access.model.trim();
-    if !default_model.is_empty() {
-        declared.push(default_model.to_string());
-    }
-    for model in declared {
-        let model = model.trim();
-        if model.is_empty() {
-            continue;
-        }
-        let entry = metadata.entry(model.to_string()).or_default();
-        crate::api::ai::merge_known_model_metadata(model, entry);
-        *entry = crate::api::ai::normalize_model_reasoning_metadata(entry.clone());
-    }
-    credential.model_metadata = metadata;
+}
+
+pub(crate) fn codex_reasoning_preview(
+    models: Vec<String>,
+    configured: BTreeMap<String, crate::api::ai::AIModelMetadata>,
+    discovered: BTreeMap<String, crate::api::ai::AIModelMetadata>,
+) -> Result<Value, Box<dyn Error>> {
+    codex_catalog::reasoning_preview(
+        &codex_catalog::installed_bundle(),
+        &models,
+        &configured,
+        &discovered,
+    )
 }
 
 fn credential_model_metadata<'a>(
@@ -3895,7 +3996,7 @@ fn fetch_provider_model_metadata(
     let Ok(payload) = response.json::<Value>() else {
         return BTreeMap::new();
     };
-    parse_provider_model_metadata(&payload)
+    crate::api::ai::parse_provider_model_metadata(&payload)
 }
 
 #[cfg(test)]
@@ -3903,277 +4004,6 @@ fn fetch_provider_model_metadata(
     _credential: &AIClientCredential,
 ) -> BTreeMap<String, crate::api::ai::AIModelMetadata> {
     BTreeMap::new()
-}
-
-fn parse_provider_model_metadata(
-    payload: &Value,
-) -> BTreeMap<String, crate::api::ai::AIModelMetadata> {
-    let items = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .or_else(|| payload.get("models").and_then(Value::as_array))
-        .or_else(|| payload.as_array());
-    let mut result = BTreeMap::new();
-    let Some(items) = items else {
-        return result;
-    };
-    for item in items {
-        let Some(id) = ["id", "model", "slug", "model_name"]
-            .iter()
-            .find_map(|key| item.get(*key).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            continue;
-        };
-        let metadata =
-            crate::api::ai::normalize_model_reasoning_metadata(crate::api::ai::AIModelMetadata {
-                context_window: parse_model_context_window(item),
-                max_output_tokens: parse_model_output_tokens(item),
-                input_modalities: parse_model_input_modalities(item),
-                reasoning_efforts: parse_model_reasoning_efforts(item),
-                default_reasoning_effort: parse_model_default_reasoning_effort(item),
-            });
-        result.insert(id.to_string(), metadata);
-    }
-    result
-}
-
-fn reasoning_values(value: &Value) -> Vec<String> {
-    if let Some(text) = value.as_str() {
-        return vec![text.to_string()];
-    }
-    let Some(items) = value.as_array() else {
-        return Vec::new();
-    };
-    let mut result = Vec::new();
-    for item in items {
-        if let Some(text) = item.as_str() {
-            result.push(text.to_string());
-            continue;
-        }
-        for key in ["effort", "id", "name", "reasoning_effort"] {
-            if let Some(text) = item.get(key).and_then(Value::as_str) {
-                result.push(text.to_string());
-                break;
-            }
-        }
-    }
-    result
-}
-
-fn parse_model_reasoning_efforts(item: &Value) -> Vec<String> {
-    let mut result = Vec::new();
-    for container in [Some(item), item.get("capabilities"), item.get("reasoning")]
-        .into_iter()
-        .flatten()
-    {
-        for key in [
-            "reasoning_efforts",
-            "reasoningEfforts",
-            "reasoning_effort",
-            "reasoningEffort",
-            "supported_reasoning_levels",
-            "supportedReasoningLevels",
-        ] {
-            if let Some(value) = container.get(key) {
-                result.extend(reasoning_values(value));
-            }
-        }
-        if let Some(value) = container.get("efforts") {
-            result.extend(reasoning_values(value));
-        }
-    }
-    crate::api::ai::normalize_reasoning_efforts(&result)
-}
-
-fn parse_model_default_reasoning_effort(item: &Value) -> String {
-    for container in [Some(item), item.get("capabilities"), item.get("reasoning")]
-        .into_iter()
-        .flatten()
-    {
-        for key in [
-            "default_reasoning_effort",
-            "defaultReasoningEffort",
-            "default_reasoning_level",
-            "defaultReasoningLevel",
-        ] {
-            if let Some(value) = container.get(key).and_then(Value::as_str) {
-                return value.trim().to_ascii_lowercase();
-            }
-        }
-        if let Some(value) = container.get("effort").and_then(Value::as_str) {
-            return value.trim().to_ascii_lowercase();
-        }
-    }
-    String::new()
-}
-
-fn model_number(value: Option<&Value>) -> Option<u64> {
-    let value = value?;
-    if let Some(number) = value.as_u64() {
-        return (number > 0).then_some(number);
-    }
-    if let Some(number) = value.as_i64() {
-        return (number > 0).then_some(number as u64);
-    }
-    if let Some(number) = value.as_f64() {
-        return (number.is_finite() && number > 0.0).then_some(number as u64);
-    }
-    value
-        .as_str()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .filter(|number| *number > 0)
-}
-
-fn first_model_number(item: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|key| model_number(item.get(*key)))
-}
-
-fn parse_model_context_window(item: &Value) -> Option<u64> {
-    if let Some(value) = first_model_number(
-        item,
-        &[
-            "context_window",
-            "max_context_window",
-            "context_length",
-            "max_input_tokens",
-            "input_token_limit",
-            "contextWindow",
-        ],
-    ) {
-        return Some(value);
-    }
-    if let Some(limit) = item.get("limit") {
-        if let Some(value) = model_number(limit.get("context")) {
-            return Some(value);
-        }
-    }
-    if let Some(metadata) = item.get("metadata") {
-        if let Some(value) = first_model_number(
-            metadata,
-            &["context_window", "max_context_window", "max_input_tokens"],
-        ) {
-            return Some(value);
-        }
-    }
-    if let Some(sizes) = item.get("contextSize").and_then(Value::as_array) {
-        if let Some(max) = sizes
-            .iter()
-            .filter_map(|value| model_number(Some(value)))
-            .max()
-        {
-            return Some(max);
-        }
-    }
-    if item.get("supports_1m").and_then(Value::as_bool) == Some(true) {
-        return Some(1_000_000);
-    }
-    None
-}
-
-fn parse_model_output_tokens(item: &Value) -> Option<u64> {
-    first_model_number(
-        item,
-        &[
-            "max_output_tokens",
-            "max_completion_tokens",
-            "output_token_limit",
-        ],
-    )
-    .or_else(|| {
-        item.get("limit")
-            .and_then(|limit| model_number(limit.get("output")))
-    })
-}
-
-fn parse_model_input_modalities(item: &Value) -> Vec<String> {
-    let mut values: Vec<String> = Vec::new();
-    for path in [
-        &["input_modalities"][..],
-        &["architecture", "input_modalities"][..],
-        &["modalities", "input"][..],
-    ] {
-        let mut current = item;
-        let mut found = true;
-        for segment in path {
-            let Some(next) = current.get(*segment) else {
-                found = false;
-                break;
-            };
-            current = next;
-        }
-        if found {
-            if let Some(array) = current.as_array() {
-                for value in array {
-                    if let Some(value) = value.as_str() {
-                        values.push(value.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Some(capabilities) = item.get("capabilities") {
-        match capabilities {
-            Value::Array(items) => {
-                for value in items {
-                    if let Some(value) = value.as_str() {
-                        values.push(value.to_string());
-                    }
-                }
-            }
-            Value::Object(object) => {
-                for (key, value) in object {
-                    if value.as_bool() == Some(true)
-                        && matches!(
-                            key.to_ascii_lowercase().as_str(),
-                            "imageinput" | "image_input" | "vision" | "supports_vision"
-                        )
-                    {
-                        values.push("image".to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for key in [
-        "supports_vision",
-        "supports_image_input",
-        "image_input",
-        "vision",
-    ] {
-        if item.get(key).and_then(Value::as_bool) == Some(true) {
-            values.push("image".to_string());
-        }
-    }
-    normalize_input_modalities(&values)
-}
-
-fn normalize_input_modalities(values: &[String]) -> Vec<String> {
-    let mut text = false;
-    let mut image = false;
-    let mut audio = false;
-    for value in values {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "text" => text = true,
-            "image" | "vision" | "image_input" | "image.input" | "supports_vision" => image = true,
-            "audio" => audio = true,
-            _ => {}
-        }
-    }
-    if image || audio || text {
-        let mut result = vec!["text".to_string()];
-        if image {
-            result.push("image".to_string());
-        }
-        if audio {
-            result.push("audio".to_string());
-        }
-        result
-    } else {
-        Vec::new()
-    }
 }
 
 /// ADR 0118：解析服务源当前的修订号，供工作台判断客户端持有的凭据是否已过期。
@@ -4192,7 +4022,7 @@ fn resolve_service_revision(options: &Options, expected_user_id: &str, service: 
     };
     crate::store::ai_services::load_secret(custom_id)
         .map(|(custom, api_key)| {
-            projection_digest(&json!({
+            let mut source = json!({
                 "service_id": custom.id,
                 // 端点列表进入修订号：给服务补一条 anthropic 端点后，原先
                 // 因此失败或走网关的绑定必须被判定为「需要同步」。
@@ -4210,7 +4040,11 @@ fn resolve_service_revision(options: &Options, expected_user_id: &str, service: 
                 "models": custom.models,
                 "updated_at": custom.updated_at,
                 "credential": projection_digest(&json!({ "api_key": api_key })),
-            }))
+            });
+            if !custom.model_metadata.is_empty() {
+                source["model_metadata"] = json!(custom.model_metadata);
+            }
+            projection_digest(&source)
         })
         .unwrap_or_default()
 }
@@ -4451,16 +4285,7 @@ fn codex_himind_models_path() -> PathBuf {
     codex_config_path().join(CODEX_HIMIND_MODELS_FILE)
 }
 
-/// Codex 内置模型目录已收录的官方模型族。
-///
-/// `model_catalog_json` 是**整体替换**语义：一旦写入，Codex 只认目录里的模型，内置
-/// 定义对所有同名 slug 让位。用自建模板覆盖官方 slug 会连带丢掉内置能力元数据 ——
-/// 图像输入（Computer Use / Browser 需要截图）、`tool_mode: "code_mode_only"`、
-/// `node_repl_*`、`web_search_tool_type`，以及 medium/xhigh/ultra 推理档位与思考
-/// 摘要。因此官方 slug 必须交给 Codex 内置目录，绝不写进自建目录。
-///
-/// 这正是 cc-switch 的做法：面向官方模型的供应商（云渡）不生成目录，只有自定义
-/// 模型的供应商（DeepSeek 等）才生成，从而避免遮蔽内置定义。
+/// Legacy fallback only when the installed CLI cannot report its bundle.
 fn is_codex_native_model(model: &str) -> bool {
     let slug = model.trim();
     // 带命名空间的别名（聚合入口默认 `<service_id>/<upstream_model>`）是按字面量
@@ -4469,32 +4294,39 @@ fn is_codex_native_model(model: &str) -> bool {
     if slug.contains('/') {
         return false;
     }
-    if slug.starts_with("gpt-") || slug.starts_with("codex-") {
-        return true;
-    }
-    // o 系列（o1/o3/o4 及 -mini/-pro 变体）。
-    let bytes = slug.as_bytes();
-    bytes.len() > 1 && bytes[0] == b'o' && bytes[1].is_ascii_digit()
+    // 只将已确认存在于 Codex 内置目录的精确 slug 交给 Codex；不可用家族前缀推断。
+    // 第三方服务也可以提供 `gpt-*` / `codex-*` 名称，自定义模型必须进入 HiMind 目录。
+    matches!(
+        slug,
+        "gpt-5"
+            | "gpt-5-codex"
+            | "gpt-5.1"
+            | "gpt-5.1-codex"
+            | "gpt-5.2"
+            | "gpt-5.2-codex"
+            | "gpt-5.3"
+            | "gpt-5.3-codex"
+            | "gpt-6.1-sol"
+            | "gpt-5.5"
+            | "gpt-daybreak-blue-latest"
+            | "codex-auto-review"
+            | "codex-mini-latest"
+            | "o1"
+            | "o1-mini"
+            | "o1-pro"
+            | "o3"
+            | "o3-mini"
+            | "o3-pro"
+            | "o4-mini"
+    )
 }
 
-/// 需要自建目录条目的模型 = Codex 内置目录不认识的第三方模型。
-///
-/// 返回空表示整份目录都不必生成（沿用 Codex 内置目录，官方能力保持完整）。
-fn codex_catalog_models(models: &[String]) -> Vec<String> {
-    models
-        .iter()
-        .filter(|model| !is_codex_native_model(model))
-        .cloned()
-        .collect()
-}
-
-// Codex 直连只接管必要字段：provider 端点、默认模型、登录方式，以及**按需**生成的
-// 模型目录。官方模型沿用 Codex 内置目录（对齐 cc-switch），只有第三方模型才写
-// model_catalog_json；key 按官方做法明文写入 experimental_bearer_token（仅本机 config.toml）。
+// A replacement catalog must include every declared model, including native ones.
 fn import_codex(
     options: &Options,
     expected_user_id: &str,
     service: &str,
+    preserve_selection: bool,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
     let config_path = codex_config_path();
     let models_path = codex_himind_models_path();
@@ -4513,34 +4345,23 @@ fn import_codex(
     }
     let models = available_models(&credential)?;
     let preferred = preferred_model(&credential)?;
-    // 只为 Codex 不认识的模型生成目录；官方模型沿用内置定义（见 is_codex_native_model）。
-    let catalog_models = codex_catalog_models(&models);
-    let catalog = if catalog_models.is_empty() {
-        None
-    } else {
-        Some(build_codex_models_json(
-            &catalog_models,
-            &credential.model_metadata,
-        )?)
-    };
-    // 写了目录就整体替换，默认模型必须落在目录内。
-    let default_model =
-        if catalog.is_none() || catalog_models.iter().any(|model| model == &preferred) {
-            preferred.clone()
-        } else {
-            catalog_models[0].clone()
-        };
+    let bundle = codex_catalog::installed_bundle();
+    let projection = bundle.project(&models, &credential.model_metadata)?;
+    let catalog = projection.catalog;
     let config_file = config_path.join("config.toml");
     let original_config = if config_file.is_file() {
         fs::read_to_string(&config_file)?
     } else {
         String::new()
     };
+    let default_model =
+        codex_selected_model(&original_config, &models, &preferred, preserve_selection);
     let config = build_codex_config_toml(
         &original_config,
         &credential,
         catalog.as_ref().map(|_| models_path.as_path()),
         &default_model,
+        projection.contracts.get(&default_model),
     )?;
     let catalog_backup = match &catalog {
         Some(catalog) => backup_and_write(&models_path, catalog.as_bytes())?,
@@ -4572,9 +4393,31 @@ fn import_codex(
     })
 }
 
-// 生成 Codex 直连（wire_api="responses"）的模型目录。调用方必须先用
-// `codex_catalog_models` 过滤掉 Codex 内置模型 —— 目录是整体替换语义，混入官方
-// slug 会遮蔽内置能力定义。条目形状对齐 cc-switch 的
+fn codex_selected_model(
+    original: &str,
+    models: &[String],
+    preferred: &str,
+    preserve_selection: bool,
+) -> String {
+    if preserve_selection {
+        if let Ok(document) = original.parse::<DocumentMut>() {
+            let provider = document.get("model_provider").and_then(Item::as_str);
+            let model = document.get("model").and_then(Item::as_str);
+            if provider == Some(CODEX_PROVIDER_ID) {
+                if let Some(model) = model.filter(|model| models.iter().any(|id| id == *model)) {
+                    return model.to_owned();
+                }
+            }
+        }
+    }
+    models
+        .iter()
+        .find(|model| model.as_str() == preferred)
+        .unwrap_or(&models[0])
+        .to_owned()
+}
+
+// 仅用于没有原生定义的模型。条目形状对齐 cc-switch 的
 // `codex_native_responses_template.json`（其把 /responses 第三方网关归为
 // NativeResponses 档，用的就是这份中性模板）：
 //  * 每行必带 `base_instructions`（中性身份指令）。Codex 0.150 起目录解析器把
@@ -4588,7 +4431,7 @@ fn import_codex(
 //    `shell_type="shell_command"` 承担。这些结论与 cc-switch 完全一致。
 fn codex_reasoning_description(effort: &str) -> &'static str {
     match effort {
-        "none" => "Disable reasoning for the fastest responses",
+        "none" => "Use the model's default behavior without configurable reasoning",
         "minimal" => "Minimal reasoning for straightforward tasks",
         "low" => "Fast responses with lighter reasoning",
         "medium" => "Balances speed and reasoning depth for everyday tasks",
@@ -4600,102 +4443,60 @@ fn codex_reasoning_description(effort: &str) -> &'static str {
     }
 }
 
-fn codex_reasoning_contract(
-    metadata: Option<&crate::api::ai::AIModelMetadata>,
-) -> (Vec<String>, String) {
-    let fallback = vec!["low".to_string(), "high".to_string()];
-    let mut efforts = metadata
-        .map(|value| &value.reasoning_efforts)
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .unwrap_or(fallback);
-    efforts = crate::api::ai::normalize_reasoning_efforts(&efforts);
-    // 只保留 Codex 目录解析器**认识的**档位。
-    //
-    // 这里曾经把 `max` / `ultra` 一并放行，理由是「服务目录可能声明了更新的档位」。
-    // 但 Codex 对 `supported_reasoning_levels[].effort` 是严格枚举：0.150.1 只接受
-    // none/minimal/low/medium/high/xhigh，遇到 `max` 会整份目录解析失败、客户端起不来
-    // （表现为 `unknown variant max`）。一个档位换来整份目录不可用，代价完全不对等。
-    //
-    // 上游若声明了更高的档位，降级到 `xhigh` 表达「最高推理」，而不是让目录失效。
-    efforts.retain(|effort| {
-        matches!(
-            effort.as_str(),
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-        )
-    });
-    if efforts.is_empty() {
-        efforts = vec!["low".to_string(), "high".to_string()];
-    }
-    let requested = metadata
-        .map(|value| value.default_reasoning_effort.as_str())
-        .unwrap_or("");
-    let default = crate::api::ai::choose_default_reasoning_effort(&efforts, requested);
-    (efforts, default)
-}
-
-fn build_codex_models_json(
-    models: &[String],
-    metadata: &BTreeMap<String, crate::api::ai::AIModelMetadata>,
-) -> Result<String, Box<dyn Error>> {
-    let mut catalog = Vec::new();
-    for (index, model) in models.iter().enumerate() {
-        let display = model
-            .split('-')
-            .map(capitalize)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let model_metadata = metadata.get(model).or_else(|| {
-            metadata
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(model))
-                .map(|(_, value)| value)
-        });
-        let image_input = model_metadata.is_some_and(|value| value.supports_image());
-        let (reasoning_levels, default_reasoning_level) = codex_reasoning_contract(model_metadata);
-        let supported_reasoning_levels = reasoning_levels
-            .iter()
-            .map(|effort| {
-                json!({
-                    "effort": effort,
-                    "description": codex_reasoning_description(effort),
-                })
+fn custom_codex_model(
+    model: &str,
+    index: usize,
+    model_metadata: Option<&crate::api::ai::AIModelMetadata>,
+    contract: &codex_catalog::Contract,
+) -> Value {
+    let display = model
+        .split('-')
+        .map(capitalize)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let image_input = model_metadata.is_some_and(|value| value.supports_image());
+    let supported_reasoning_levels = contract
+        .efforts
+        .iter()
+        .map(|effort| {
+            json!({
+                "effort": effort,
+                "description": codex_reasoning_description(effort),
             })
-            .collect::<Vec<_>>();
-        let mut entry = json!({
-            "slug": model,
-            "display_name": display,
-            "description": "HiMind 网关模型",
-            "base_instructions": CODEX_NATIVE_BASE_INSTRUCTIONS,
-            "default_reasoning_level": default_reasoning_level,
-            "supported_reasoning_levels": supported_reasoning_levels,
-            "shell_type": "shell_command",
-            "visibility": "list",
-            "supported_in_api": true,
-            "priority": (index + 1) as i64,
-            "supports_reasoning_summaries": true,
-            "default_reasoning_summary": "none",
-            "support_verbosity": false,
-            "truncation_policy": {"mode": "bytes", "limit": 10000},
-            "supports_parallel_tool_calls": false,
-            "supports_image_detail_original": image_input,
-            "effective_context_window_percent": 95,
-            // Codex 0.150 的目录解析器要求该字段存在（空数组即可）。
-            "experimental_supported_tools": [],
-            // Codex 按 input_modalities 决定能否附加图片：只有 "text" 时输入框
-            // 会直接拒绝图片，网关模型普遍支持识图，故声明 text+image。
-            "input_modalities": ["text", "image"],
-            "supports_search_tool": false
-        });
-        // 上下文窗口是可选字段。供应商没有声明时宁可不写，让 Codex 使用自己的
-        // 保守缺省，也不要像旧实现那样把所有模型统一伪装成 1,048,576。
-        if let Some(context_window) = model_metadata.and_then(|value| value.context_window) {
-            entry["context_window"] = json!(context_window);
-            entry["max_context_window"] = json!(context_window);
-        }
-        catalog.push(entry);
+        })
+        .collect::<Vec<_>>();
+    let mut entry = json!({
+        "slug": model,
+        "display_name": display,
+        "description": "HiMind 网关模型",
+        "base_instructions": CODEX_NATIVE_BASE_INSTRUCTIONS,
+        "default_reasoning_level": contract.default,
+        "supported_reasoning_levels": supported_reasoning_levels,
+        "shell_type": "shell_command",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": (index + 1) as i64,
+        "supports_reasoning_summaries": true,
+        "default_reasoning_summary": "none",
+        "support_verbosity": false,
+        "truncation_policy": {"mode": "bytes", "limit": 10000},
+        "supports_parallel_tool_calls": false,
+        "supports_image_detail_original": image_input,
+        "effective_context_window_percent": 95,
+        // Codex 0.150 的目录解析器要求该字段存在（空数组即可）。
+        "experimental_supported_tools": [],
+        // Codex 按 input_modalities 决定能否附加图片：只有 "text" 时输入框
+        // 会直接拒绝图片，网关模型普遍支持识图，故声明 text+image。
+        "input_modalities": ["text", "image"],
+        "supports_search_tool": false
+    });
+    // 上下文窗口是可选字段。供应商没有声明时宁可不写，让 Codex 使用自己的
+    // 保守缺省，也不要像旧实现那样把所有模型统一伪装成 1,048,576。
+    if let Some(context_window) = model_metadata.and_then(|value| value.context_window) {
+        entry["context_window"] = json!(context_window);
+        entry["max_context_window"] = json!(context_window);
     }
-    Ok(serde_json::to_string_pretty(&json!({ "models": catalog }))?)
+    entry
 }
 
 fn capitalize(value: &str) -> String {
@@ -4710,26 +4511,8 @@ fn capitalize(value: &str) -> String {
 // [model_providers.himind]，mcp_servers、notify、marketplaces、plugins、[projects]
 // 等用户配置原样保留。
 //
-// `model_reasoning_effort` 只在缺失时补默认值：用户（或 cc-switch，如云渡的 xhigh）
-// 已选好的档位必须保留，不能被固定值改写。
+// Preserve a supported selection; use the projected default if it is incompatible.
 // `catalog_path` 为 None 表示沿用 Codex 内置模型目录，此时要移除自建目录引用。
-fn codex_default_reasoning_effort(credential: &AIClientCredential, model: &str) -> String {
-    credential
-        .model_metadata
-        .get(model)
-        .map(|metadata| metadata.default_reasoning_effort.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            credential
-                .model_metadata
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(model))
-                .map(|(_, metadata)| metadata.default_reasoning_effort.trim().to_string())
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or_else(|| "high".to_string())
-}
-
 /// 清掉旧版 HiMind 写入的登录方式键。
 ///
 /// `preferred_auth_method` 在 Codex 0.171 已不被识别；`forced_login_method = "api"`
@@ -4749,6 +4532,7 @@ fn build_codex_config_toml(
     credential: &AIClientCredential,
     catalog_path: Option<&Path>,
     model: &str,
+    contract: Option<&codex_catalog::Contract>,
 ) -> Result<String, Box<dyn Error>> {
     let endpoint = normalized_base_url(&credential.access.base_url)?;
     let mut document = original
@@ -4757,9 +4541,13 @@ fn build_codex_config_toml(
     document["model"] = value(model);
     document["model_provider"] = value(CODEX_PROVIDER_ID);
     strip_codex_legacy_login_fields(&mut document);
-    if document.get("model_reasoning_effort").is_none() {
-        document["model_reasoning_effort"] =
-            value(codex_default_reasoning_effort(credential, model).as_str());
+    if let Some(contract) = contract {
+        let selected = document
+            .get("model_reasoning_effort")
+            .and_then(Item::as_str);
+        if !selected.is_some_and(|choice| contract.efforts.iter().any(|level| level == choice)) {
+            document["model_reasoning_effort"] = value(contract.default.as_str());
+        }
     }
     match catalog_path {
         Some(path) => {
@@ -4809,9 +4597,22 @@ fn codex_managed_fields() -> Option<ManagedFields> {
 
 fn codex_managed_fields_from_document(document: &DocumentMut) -> ManagedFields {
     let mut fields = ManagedFields::default().with_segment("model_providers.himind");
-    for key in ["model", "model_provider", "model_catalog_json"] {
+    for key in ["model_provider", "model_catalog_json"] {
         if let Some(value) = document.get(key).and_then(toml_scalar_text) {
             fields = fields.with_key(key, value);
+        }
+    }
+    let managed = codex_himind_models_path();
+    if document
+        .get("model_catalog_json")
+        .and_then(Item::as_str)
+        .is_some_and(|path| Path::new(path) == managed)
+    {
+        if let Ok(bytes) = fs::read(managed) {
+            fields = fields.with_key(
+                "himind_catalog_sha256",
+                format!("{:x}", Sha256::digest(bytes)),
+            );
         }
     }
     if let Some(provider) = document
@@ -10942,23 +10743,23 @@ mod tests {
     use super::{
         adapter_for, aider_himind_models, anthropic_base_url, build_aider_config,
         build_cc_switch_provider_settings, build_claude_settings, build_codex_config_toml,
-        build_codex_models_json, build_continue_config, build_crush_config, build_kimi_code_config,
-        build_opencode_config, build_qoder_config, build_qwen_code_settings,
-        build_vscode_enrollment_url, build_zcode_config, build_zcode_provider_rules,
-        bundled_vscode_vsix_candidates, chat_completions_url, classify_anthropic_probe,
-        classify_openai_probe, codex_catalog_models, codex_managed_catalog_configured,
-        compare_extension_versions, consume_vscode_enrollment, continue_himind_models,
-        create_vscode_enrollment, crush_himind_models, ensure_anthropic_compatible,
-        ensure_openai_compatible, ensure_vscode_chat_provider_allowlist,
-        find_vscode_extension_version, is_codex_native_model, known_adapters,
-        label_satisfies_protocol, legacy_workbuddy_model_id, managed_workbuddy_model_ids,
-        merge_workbuddy_models, migrate_workbuddy_sessions, opencode_anthropic_base_url,
-        opencode_npm_for_protocol, parse_vscode_cli_version, parse_vscode_extension_version,
-        parse_vscode_import_status, protocol_gate, push_vscode_registry_value, qoder_himind_models,
-        read_cc_switch_managed_models, read_cc_switch_managed_settings, read_codex_model_catalog,
-        remove_workbuddy_models, strip_aider_himind, strip_claude_himind, strip_codex_himind,
-        strip_continue_himind, strip_crush_himind, strip_kimi_code_himind, strip_opencode_himind,
-        strip_qoder_himind, strip_qwen_code_himind, strip_zcode_himind, strip_zcode_rules_himind,
+        build_continue_config, build_crush_config, build_kimi_code_config, build_opencode_config,
+        build_qoder_config, build_qwen_code_settings, build_vscode_enrollment_url,
+        build_zcode_config, build_zcode_provider_rules, bundled_vscode_vsix_candidates,
+        chat_completions_url, classify_anthropic_probe, classify_openai_probe,
+        codex_managed_catalog_configured, compare_extension_versions, consume_vscode_enrollment,
+        continue_himind_models, create_vscode_enrollment, crush_himind_models,
+        ensure_anthropic_compatible, ensure_openai_compatible,
+        ensure_vscode_chat_provider_allowlist, find_vscode_extension_version,
+        is_codex_native_model, known_adapters, label_satisfies_protocol, legacy_workbuddy_model_id,
+        managed_workbuddy_model_ids, merge_workbuddy_models, migrate_workbuddy_sessions,
+        opencode_anthropic_base_url, opencode_npm_for_protocol, parse_vscode_cli_version,
+        parse_vscode_extension_version, parse_vscode_import_status, protocol_gate,
+        push_vscode_registry_value, qoder_himind_models, read_cc_switch_managed_models,
+        read_cc_switch_managed_settings, read_codex_model_catalog, remove_workbuddy_models,
+        strip_aider_himind, strip_claude_himind, strip_codex_himind, strip_continue_himind,
+        strip_crush_himind, strip_kimi_code_himind, strip_opencode_himind, strip_qoder_himind,
+        strip_qwen_code_himind, strip_zcode_himind, strip_zcode_rules_himind,
         vscode_extension_install_required, workbuddy_model_id, workbuddy_models_path_in,
         write_cc_switch_provider, zcode_himind_models, AIClientCredential, AIProviderImportRequest,
         ProbeVerdict, ProviderConfigFormat, CLAUDE_BASE_URL_ENV, CLAUDE_CONTEXT_TOKENS_ENV,
@@ -11265,6 +11066,7 @@ mod tests {
             &profile,
             &AIServiceProtocol::OpenaiResponses,
             &services,
+            &[],
         )
         .0;
         profile.name = "改名不触发同步".to_string();
@@ -11272,6 +11074,7 @@ mod tests {
             &profile,
             &AIServiceProtocol::OpenaiResponses,
             &services,
+            &[],
         )
         .0;
         assert_eq!(first, renamed);
@@ -11280,9 +11083,43 @@ mod tests {
             &profile,
             &AIServiceProtocol::OpenaiResponses,
             &services,
+            &[],
         )
         .0;
         assert_ne!(first, changed);
+    }
+
+    #[test]
+    fn profile_keeps_same_slug_reasoning_separate_by_service() {
+        use crate::store::ai_services::{test_service_with_endpoints, AIServiceProtocol};
+        use crate::store::gateway_profiles::GatewayModelRoute;
+        let route = |service: &str| GatewayModelRoute {
+            service_id: service.into(),
+            upstream_model: "same".into(),
+            exposed_model: format!("{service}/same"),
+            enabled: true,
+        };
+        let mut first = credential(&["same"]);
+        let info = |level: &str| AIModelMetadata {
+            reasoning_efforts: vec![level.into()],
+            ..Default::default()
+        };
+        first.model_metadata.insert("same".into(), info("low"));
+        let mut second = test_service_with_endpoints(
+            "second",
+            vec![],
+            "https://example.test",
+            AIServiceProtocol::OpenaiResponses,
+        );
+        second.model_metadata.insert("same".into(), info("max"));
+        let rows = super::profile_model_metadata(
+            &[&route("first"), &route("second")],
+            &[second],
+            "custom:first",
+            &first,
+        );
+        assert_eq!(rows["first/same"].reasoning_efforts, ["low"]);
+        assert_eq!(rows["second/same"].reasoning_efforts, ["max"]);
     }
 
     #[test]
@@ -12410,6 +12247,7 @@ mod tests {
                     "max".to_string(),
                 ],
                 default_reasoning_effort: "medium".to_string(),
+                ..Default::default()
             },
         );
         metadata.insert(
@@ -12421,14 +12259,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        let catalog = build_codex_models_json(
-            &[
-                "deepseek-v4.1-flash".to_string(),
-                "deepseek-v4-pro".to_string(),
-            ],
-            &metadata,
-        )
-        .unwrap();
+        let catalog = super::codex_catalog::Bundle::default()
+            .project(
+                &[
+                    "deepseek-v4.1-flash".to_string(),
+                    "deepseek-v4-pro".to_string(),
+                ],
+                &metadata,
+            )
+            .unwrap()
+            .catalog
+            .unwrap();
         let root: Value = serde_json::from_str(&catalog).unwrap();
         let models = root.get("models").and_then(Value::as_array).unwrap();
         assert_eq!(models.len(), 2);
@@ -12478,8 +12319,7 @@ mod tests {
                 .and_then(Value::as_str),
             Some("medium")
         );
-        // 上游声明了 max，但 Codex 目录解析器只认到 xhigh；写进去会让整份目录失效，
-        // 所以契约把它滤掉，保留 xhigh 作为「最高推理」。
+        // No bundle evidence: keep the 0.150-compatible enum set.
         assert_eq!(
             models[0]["supported_reasoning_levels"]
                 .as_array()
@@ -12493,7 +12333,7 @@ mod tests {
             models[1]
                 .get("default_reasoning_level")
                 .and_then(Value::as_str),
-            Some("high")
+            Some("none")
         );
         assert_eq!(
             models[1]["supported_reasoning_levels"]
@@ -12502,7 +12342,7 @@ mod tests {
                 .iter()
                 .filter_map(|level| level.get("effort").and_then(Value::as_str))
                 .collect::<Vec<_>>(),
-            vec!["low", "high"]
+            vec!["none"]
         );
         // cc-switch 原生 /responses 模板的必需品：缺 `base_instructions` 或
         // `experimental_supported_tools` 会让 Codex 0.150 拒绝整份目录、客户端起不来。
@@ -12561,6 +12401,8 @@ mod tests {
             "glm-5.3",
             "qwen3.5-397b-a17b",
             "kimi-k3",
+            "gpt-6.3-astra",
+            "gpt-6.4-custom",
         ] {
             assert!(
                 !is_codex_native_model(slug),
@@ -12576,33 +12418,37 @@ mod tests {
         }
     }
 
-    /// 目录是整体替换语义：官方 slug 一旦进入自建目录，内置能力（图像输入、xhigh/ultra
-    /// 档位、思考摘要等）就会被遮蔽，因此必须过滤掉。
     #[test]
-    fn codex_catalog_models_excludes_native_models() {
+    fn codex_legacy_mixed_catalog_keeps_all_declared_models() {
         let models = vec![
             "gpt-6.1-sol".to_string(),
             "deepseek-v4-flash".to_string(),
             "gpt-5.5".to_string(),
             "glm-5.3".to_string(),
+            "gpt-6.3-astra".to_string(),
         ];
+        let bundle = super::codex_catalog::Bundle::default();
+        let projected = bundle.project(&models, &Default::default()).unwrap();
+        let root: Value = serde_json::from_str(&projected.catalog.unwrap()).unwrap();
         assert_eq!(
-            codex_catalog_models(&models),
-            vec!["deepseek-v4-flash".to_string(), "glm-5.3".to_string()]
+            root["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["slug"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            models
         );
-        // 全为官方模型时不生成目录。
-        assert!(codex_catalog_models(&["gpt-6.1-sol".to_string()]).is_empty());
-        // 命名空间别名的模型族前缀不代表内置模型，必须进目录，否则 picker 里看不到。
-        assert_eq!(
-            codex_catalog_models(&[
-                "himind_hd/deepseek-v4.1-flash".to_string(),
-                "gpt-yundu/gpt-6.1-sol".to_string(),
-            ]),
-            vec![
-                "himind_hd/deepseek-v4.1-flash".to_string(),
-                "gpt-yundu/gpt-6.1-sol".to_string()
-            ]
-        );
+        assert!(bundle
+            .project(&["gpt-6.1-sol".into()], &Default::default())
+            .unwrap()
+            .catalog
+            .is_none());
+        assert!(bundle
+            .project(&["gpt-yundu/gpt-6.1-sol".into()], &Default::default())
+            .unwrap()
+            .catalog
+            .is_some());
     }
 
     /// 官方模型供应商（如云渡）沿用 Codex 内置目录：不写 model_catalog_json，
@@ -12612,15 +12458,78 @@ mod tests {
         let original = r#"model_catalog_json = "C:/Users/Admin/.codex/himind-models.json"
 model_reasoning_effort = "xhigh"
 "#;
-        let config =
-            build_codex_config_toml(original, &credential(&["gpt-6.1-sol"]), None, "gpt-6.1-sol")
-                .unwrap();
+        let config = build_codex_config_toml(
+            original,
+            &credential(&["gpt-6.1-sol"]),
+            None,
+            "gpt-6.1-sol",
+            None,
+        )
+        .unwrap();
         assert!(config.contains("model = \"gpt-6.1-sol\""));
         assert!(config.contains("model_provider = \"himind\""));
         assert!(config.contains("model_reasoning_effort = \"xhigh\""));
         assert!(
             !config.contains("model_catalog_json"),
             "内置模型不得携带自建目录引用：{config}"
+        );
+    }
+
+    #[test]
+    fn codex_config_remaps_incompatible_selection_only() {
+        let contract = super::codex_catalog::Contract {
+            efforts: vec!["low".into(), "medium".into()],
+            default: "medium".into(),
+        };
+        for (chosen, expected) in [("max", "medium"), ("low", "low")] {
+            let config = build_codex_config_toml(
+                &format!("model_reasoning_effort = \"{chosen}\"\n"),
+                &credential(&["a"]),
+                None,
+                "a",
+                Some(&contract),
+            )
+            .unwrap();
+            assert!(config.contains(&format!("model_reasoning_effort = \"{expected}\"")));
+        }
+    }
+
+    #[test]
+    fn codex_refresh_keeps_available_model_and_its_reasoning_effort() {
+        let models = ["gpt-6.2-sol".to_owned(), "gpt-6.3-astra".to_owned()];
+        let preferred = &models[0];
+        let original = "model_provider = \"himind\"\nmodel = \"gpt-6.3-astra\"\nmodel_reasoning_effort = \"high\"\n";
+        let contract = super::codex_catalog::Contract {
+            efforts: vec!["medium".into(), "high".into()],
+            default: "medium".into(),
+        };
+        let selected = super::codex_selected_model(original, &models, preferred, true);
+        let config = build_codex_config_toml(
+            original,
+            &credential(&["gpt-6.2-sol", "gpt-6.3-astra"]),
+            None,
+            &selected,
+            Some(&contract),
+        )
+        .unwrap();
+        assert!(config.contains("model = \"gpt-6.3-astra\""));
+        assert!(config.contains("model_reasoning_effort = \"high\""));
+        assert_eq!(
+            super::codex_selected_model(original, &models, preferred, false),
+            *preferred
+        );
+        assert_eq!(
+            super::codex_selected_model(original, &models[..1], preferred, true),
+            *preferred
+        );
+        assert_eq!(
+            super::codex_selected_model(
+                &original.replace("\"himind\"", "\"openai\""),
+                &models,
+                preferred,
+                true,
+            ),
+            *preferred
         );
     }
 
@@ -12678,6 +12587,7 @@ wire_api = "responses"
             &credential(&["deepseek-v4-flash"]),
             Some(Path::new(r"C:\Users\Admin\.codex\himind-models.json")),
             "deepseek-v4-flash",
+            None,
         )
         .unwrap();
         assert!(config.contains("model_provider = \"himind\""));
@@ -12711,6 +12621,7 @@ forced_login_method = "api"
             &credential(&["deepseek-v4-flash"]),
             None,
             "deepseek-v4-flash",
+            None,
         )
         .unwrap();
         assert!(!cleaned.contains("preferred_auth_method"));
@@ -12725,6 +12636,7 @@ preferred_auth_method = "chatgpt"
             &credential(&["deepseek-v4-flash"]),
             None,
             "deepseek-v4-flash",
+            None,
         )
         .unwrap();
         assert!(kept.contains("forced_login_method = \"chatgpt\""));
@@ -12776,6 +12688,7 @@ forced_login_method = "api"
             &credential(&["deepseek-v4-flash"]),
             Some(Path::new(r"C:\Users\Admin\.codex\himind-models.json")),
             "deepseek-v4-flash",
+            None,
         )
         .unwrap_err();
         assert!(error.to_string().contains("Codex config.toml 格式无效"));
@@ -12790,6 +12703,7 @@ forced_login_method = "api"
             &chat,
             Some(Path::new(r"C:\Users\Admin\.codex\himind-models.json")),
             "model-a",
+            None,
         )
         .unwrap();
         assert!(codex.contains("wire_api = \"chat\""));
@@ -12982,7 +12896,7 @@ command = "uvx.exe"
 
     #[test]
     fn parses_provider_model_metadata_without_guessing_context() {
-        let parsed = super::parse_provider_model_metadata(&json!({
+        let parsed = crate::api::ai::parse_provider_model_metadata(&json!({
             "data": [
                 {
                     "id": "deepseek-v4.1-flash",
@@ -13035,7 +12949,7 @@ command = "uvx.exe"
 
     #[test]
     fn codex_projection_schema_forces_catalog_rebuild() {
-        assert_eq!(super::adapter_projection_schema("codex"), "codex:3");
+        assert_eq!(super::adapter_projection_schema("codex"), "codex:4");
         assert_eq!(super::adapter_projection_schema("claude"), "claude:1");
     }
 
@@ -15123,10 +15037,9 @@ command = "uvx.exe"
         assert!(binding.applied_fields.is_none());
     }
 
-    /// Codex 的托管字段清单必须覆盖 `build_codex_config_toml` 写的每一个键，
-    /// 否则那些字段被外部改动也检测不到。
+    /// Codex 的漂移检测覆盖目录和连接配置，允许用户更换当前模型。
     #[test]
-    fn codex_managed_fields_cover_every_written_key() {
+    fn codex_managed_fields_cover_catalog_and_connection() {
         use toml_edit::DocumentMut;
         let document: DocumentMut = r#"
 model = "himind/deepseek-v4"
@@ -15143,7 +15056,6 @@ experimental_bearer_token = "tok"
         .expect("valid toml");
         let fields = super::codex_managed_fields_from_document(&document);
         for key in [
-            "model",
             "model_provider",
             "model_catalog_json",
             "model_providers.himind.name",
@@ -15153,6 +15065,7 @@ experimental_bearer_token = "tok"
         ] {
             assert!(fields.keys.contains_key(key), "missing managed key: {key}");
         }
+        assert!(!fields.keys.contains_key("model"));
         assert_eq!(
             fields
                 .keys
@@ -15275,6 +15188,19 @@ experimental_bearer_token = "tok"
             before,
             "a blocked sync must not touch the client config"
         );
+
+        let reselected = r#"model = "gpt-6.3-astra"
+model_provider = "himind"
+[model_providers.himind]
+name = "HiMind"
+"#;
+        std::fs::write(&config_file, reselected).unwrap();
+        let report = super::managed_field_drift(
+            super::adapter_for("codex").unwrap(),
+            &options,
+            &bindings.clients["codex"],
+        );
+        assert_eq!(report.verdict, super::DriftVerdict::Intact);
 
         let _ = std::fs::remove_dir_all(&root);
         match previous_home {

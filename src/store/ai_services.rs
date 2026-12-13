@@ -281,6 +281,8 @@ pub(crate) struct CustomAIService {
     pub endpoints: Vec<AIServiceEndpoint>,
     pub model: String,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_metadata: BTreeMap<String, crate::api::ai::AIModelMetadata>,
     /// 生图模型。留空表示该服务不用于生图。
     pub image_model: String,
     /// 生图适配器：`openai-images`（默认）或 `ark-images`（火山方舟/豆包）。
@@ -316,6 +318,8 @@ struct PersistedCustomAIService {
     endpoints: Vec<AIServiceEndpoint>,
     model: String,
     models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_metadata: BTreeMap<String, crate::api::ai::AIModelMetadata>,
     #[serde(default)]
     image_model: String,
     #[serde(default)]
@@ -388,6 +392,7 @@ impl From<PersistedCustomAIService> for CustomAIService {
             endpoints,
             model: value.model,
             models: value.models,
+            model_metadata: value.model_metadata,
             image_model: value.image_model,
             image_adapter: value.image_adapter,
             media: value.media,
@@ -412,6 +417,7 @@ impl From<&CustomAIService> for PersistedCustomAIService {
             endpoints: value.endpoints.clone(),
             model: value.model.clone(),
             models: value.models.clone(),
+            model_metadata: value.model_metadata.clone(),
             image_model: value.image_model.clone(),
             image_adapter: value.image_adapter.clone(),
             media: value.media.clone(),
@@ -512,6 +518,7 @@ impl CustomAIService {
             "endpoints": self.endpoints,
             "model": self.model,
             "models": self.models,
+            "model_metadata": self.model_metadata,
             "image_model": self.image_model,
             "image_adapter": self.image_adapter,
             "media": self.media,
@@ -548,6 +555,7 @@ pub(crate) fn test_service_with_endpoints(
         endpoints,
         model: "test-model".to_string(),
         models: vec!["test-model".to_string()],
+        model_metadata: Default::default(),
         image_model: String::new(),
         image_adapter: String::new(),
         media: Default::default(),
@@ -1182,7 +1190,7 @@ pub(crate) fn media_provider_catalog() -> Result<serde_json::Value, Box<dyn Erro
     }))
 }
 pub(crate) fn upsert(input: CustomAIServiceInput) -> Result<CustomAIService, Box<dyn Error>> {
-    upsert_internal(input, None, None, None, None)
+    upsert_internal(input, None, None, None, None, None)
 }
 
 /// Upserts a service while explicitly selecting or clearing its balance-query profile.
@@ -1211,6 +1219,24 @@ pub(crate) fn upsert_with_settings(
     balance_user_id: Option<&str>,
     enabled_capabilities: Option<Vec<String>>,
 ) -> Result<CustomAIService, Box<dyn Error>> {
+    upsert_with_model_metadata(
+        input,
+        balance_profile_id,
+        balance_access_token,
+        balance_user_id,
+        enabled_capabilities,
+        None,
+    )
+}
+
+pub(crate) fn upsert_with_model_metadata(
+    input: CustomAIServiceInput,
+    balance_profile_id: Option<&str>,
+    balance_access_token: Option<&str>,
+    balance_user_id: Option<&str>,
+    enabled_capabilities: Option<Vec<String>>,
+    model_metadata: Option<BTreeMap<String, crate::api::ai::AIModelMetadata>>,
+) -> Result<CustomAIService, Box<dyn Error>> {
     let profile = balance_profile_id
         .map(|value| {
             if value.trim().is_empty() {
@@ -1231,6 +1257,7 @@ pub(crate) fn upsert_with_settings(
             .filter(|value| !value.is_empty())
             .map(str::to_string),
         enabled_capabilities,
+        model_metadata,
     )
 }
 
@@ -1240,6 +1267,7 @@ fn upsert_internal(
     balance_access_token: Option<&str>,
     balance_user_id: Option<String>,
     enabled_override: Option<Vec<String>>,
+    metadata_override: Option<BTreeMap<String, crate::api::ai::AIModelMetadata>>,
 ) -> Result<CustomAIService, Box<dyn Error>> {
     let id = normalize_id(&input.id)?;
     validate_base_url_for_save(&input.base_url, &input.protocol)?;
@@ -1390,6 +1418,7 @@ fn upsert_internal(
         protocol: primary_endpoint.protocol.clone(),
         endpoints,
         model: input.model.trim().to_string(),
+        model_metadata: BTreeMap::new(),
         models: input
             .models
             .iter()
@@ -1437,6 +1466,40 @@ fn upsert_internal(
                 return Err(format!("模型用途 {operation} 缺少模型").into());
             }
         }
+    }
+    let declared = |model: &String| {
+        !model.is_empty() && (model == &service.model || service.models.contains(model))
+    };
+    if let Some(entries) = metadata_override {
+        for (model, info) in entries {
+            let mut normalized = crate::api::ai::normalize_model_reasoning_metadata(info.clone());
+            if !declared(&model)
+                || info.context_window == Some(0)
+                || info.max_output_tokens == Some(0)
+                || (!info.reasoning_efforts.is_empty() && normalized.reasoning_efforts.is_empty())
+                || normalized.reasoning_efforts.iter().any(|v| {
+                    !matches!(
+                        v.as_str(),
+                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                    )
+                })
+                || (!info.default_reasoning_effort.trim().is_empty()
+                    && !normalized
+                        .default_reasoning_effort
+                        .eq_ignore_ascii_case(info.default_reasoning_effort.trim()))
+            {
+                return Err("请检查已选对话模型的思考强度和默认档位。".into());
+            }
+            if info.default_reasoning_effort.trim().is_empty() {
+                normalized.default_reasoning_effort.clear();
+            }
+            service.model_metadata.insert(model, normalized);
+        }
+    } else if let Some(previous) =
+        existing.filter(|previous| previous.endpoints == service.endpoints)
+    {
+        service.model_metadata = previous.model_metadata.clone();
+        service.model_metadata.retain(|model, _| declared(model));
     }
     services.insert(id.clone(), service.clone());
     save_all(&services)?;
@@ -2643,16 +2706,22 @@ pub(crate) fn supports_model_discovery(base_url: &str) -> bool {
     !is_volcengine_agent_plan(base_url)
 }
 
-/// 拉取服务可用模型列表。
+#[derive(Serialize)]
+pub(crate) struct AIServiceModelCatalog {
+    pub models: Vec<String>,
+    pub model_metadata: BTreeMap<String, crate::api::ai::AIModelMetadata>,
+}
+
+/// 拉取服务可用模型与目录声明的能力。
 ///
 /// `openai-chat`/`openai-responses` 走 OpenAI 兼容 `GET {base_url}/models`（Bearer 认证）；
 /// `anthropic` 走 Anthropic 原生 `GET {base_url}/v1/models`（`x-api-key` + `anthropic-version`）。
 /// 两者响应都是 `data[].id`，因此共用同一份解析逻辑。
-pub(crate) fn fetch_models(
+pub(crate) fn fetch_model_catalog(
     base_url: &str,
     api_key: &str,
     protocol: AIServiceProtocol,
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<AIServiceModelCatalog, Box<dyn Error>> {
     validate_base_url(base_url)?;
     let base_url = normalize_api_base_url(base_url, &protocol);
     if is_volcengine_agent_plan(&base_url) {
@@ -2706,7 +2775,10 @@ pub(crate) fn fetch_models(
     if models.is_empty() {
         return Err("模型列表接口未返回任何模型".into());
     }
-    Ok(models)
+    Ok(AIServiceModelCatalog {
+        models,
+        model_metadata: crate::api::ai::parse_provider_model_metadata(&payload),
+    })
 }
 
 /// 对不支持 `/models` 的协议入口做最小 Messages 推理探测。
@@ -2789,6 +2861,10 @@ pub(crate) fn probe_chat_connection(
 /// 常规供应商走 `GET /models`。火山方舟 Agent Plan 没有该接口，因此改为一次
 /// 最小推理探测；探测成功后返回目录或用户保存的模型，而不是伪造一个列表响应。
 pub(crate) fn list_models(id: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(list_model_catalog(id)?.models)
+}
+
+pub(crate) fn list_model_catalog(id: &str) -> Result<AIServiceModelCatalog, Box<dyn Error>> {
     let (service, api_key) = load_secret(id)?;
     if is_volcengine_agent_plan(&service.base_url) {
         probe_chat_connection(
@@ -2797,12 +2873,16 @@ pub(crate) fn list_models(id: &str) -> Result<Vec<String>, Box<dyn Error>> {
             service.protocol.clone(),
             &service.model,
         )?;
-        if service.models.is_empty() {
-            return Ok(vec![service.model.trim().to_string()]);
-        }
-        return Ok(service.models.clone());
+        return Ok(AIServiceModelCatalog {
+            models: if service.models.is_empty() {
+                vec![service.model.trim().to_string()]
+            } else {
+                service.models
+            },
+            model_metadata: BTreeMap::new(),
+        });
     }
-    fetch_models(&service.base_url, &api_key, service.protocol)
+    fetch_model_catalog(&service.base_url, &api_key, service.protocol)
 }
 
 #[cfg(test)]
@@ -2898,6 +2978,42 @@ mod tests {
         let mut input = balance_test_service("sk-fictional-remediation");
         input.id = id.into();
         input
+    }
+
+    #[test]
+    fn model_metadata_roundtrips_and_rejects_invalid_updates() {
+        with_isolated_home(|| {
+            let mut input = remediation_input("reasoning");
+            let save = |model: &str, default: &str| {
+                let info = crate::api::ai::AIModelMetadata {
+                    reasoning_efforts: vec!["High".into(), "low".into(), "high".into()],
+                    default_reasoning_effort: default.into(),
+                    ..Default::default()
+                };
+                super::upsert_with_model_metadata(
+                    input.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some([(model.into(), info)].into()),
+                )
+            };
+            let saved = save("deepseek-chat", "low").unwrap();
+            assert_eq!(
+                saved.model_metadata["deepseek-chat"].reasoning_efforts,
+                ["low", "high"]
+            );
+            assert!(save("other", "low").is_err());
+            assert!(save("deepseek-chat", "max").is_err());
+            assert_eq!(
+                super::upsert(input.clone()).unwrap().model_metadata,
+                saved.model_metadata
+            );
+            input.model = "new-model".into();
+            input.models = vec![input.model.clone()];
+            assert!(super::upsert(input).unwrap().model_metadata.is_empty());
+        });
     }
 
     #[test]
@@ -4132,7 +4248,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut buffer = [0u8; 4096];
             let _ = stream.read(&mut buffer);
-            let body = r#"{"object":"list","data":[{"id":"model-a"},{"id":"model-b"}]}"#;
+            let body = r#"{"object":"list","data":[{"id":"model-a"},{"id":"model-b","supported_reasoning_efforts":["low","high"],"default_reasoning_effort":"high"}]}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -4140,13 +4256,24 @@ mod tests {
             );
             let _ = stream.write_all(response.as_bytes());
         });
-        let models = super::fetch_models(
+        let catalog = super::fetch_model_catalog(
             &format!("http://{addr}/v1"),
             "sk-test",
             AIServiceProtocol::OpenaiResponses,
         )
         .expect("fetch models");
-        assert_eq!(models, vec!["model-a".to_string(), "model-b".to_string()]);
+        assert_eq!(catalog.models, ["model-a", "model-b"]);
+        assert!(catalog.model_metadata["model-a"]
+            .reasoning_efforts
+            .is_empty());
+        assert_eq!(
+            catalog.model_metadata["model-b"].reasoning_efforts,
+            ["low", "high"]
+        );
+        assert_eq!(
+            catalog.model_metadata["model-b"].default_reasoning_effort,
+            "high"
+        );
     }
 
     #[test]
@@ -4169,13 +4296,13 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
         // 不带 `/v1` 的 API 根地址也要落到同一端点。
-        let models = super::fetch_models(
+        let catalog = super::fetch_model_catalog(
             &format!("http://{addr}/anthropic"),
             "sk-anthropic",
             AIServiceProtocol::Anthropic,
         )
         .expect("fetch anthropic models");
-        assert_eq!(models, vec!["claude-sonnet-4-5".to_string()]);
+        assert_eq!(catalog.models, ["claude-sonnet-4-5"]);
         let request = received.lock().unwrap().clone();
         // 头字段名大小写由 HTTP 客户端决定（reqwest 发 Title-Case），断言只看语义。
         let normalized = request.to_ascii_lowercase();
@@ -4217,13 +4344,13 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
         // 用户误把完整 Messages 端点填进 Base URL：模型列表必须回到 `/v1/models`。
-        let models = super::fetch_models(
+        let catalog = super::fetch_model_catalog(
             &format!("http://{addr}/v1/messages"),
             "sk-test",
             AIServiceProtocol::Anthropic,
         )
         .expect("fetch models");
-        assert_eq!(models, vec!["deepseek-v4.1-flash-1017".to_string()]);
+        assert_eq!(catalog.models, ["deepseek-v4.1-flash-1017"]);
         let request = received.lock().unwrap().clone();
         assert!(
             request.starts_with("GET /v1/models "),
@@ -4345,7 +4472,7 @@ mod tests {
             );
             let _ = stream.write_all(response.as_bytes());
         });
-        let err = super::fetch_models(
+        let err = super::fetch_model_catalog(
             &format!("http://{addr}/v1"),
             "sk-bad",
             AIServiceProtocol::OpenaiChat,

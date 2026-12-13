@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { AI_CONNECTIONS_TAB_LABELS, AI_CONNECTIONS_TAB_ORDER } from '../src/pages/aiConnectionsTabs.ts';
 import {
+  aiServiceMatchesSearch,
   capabilityModel,
   capabilityModels,
   inferPresetCapabilities,
@@ -11,7 +12,7 @@ import {
   serviceSupportsCapability,
   suggestedServiceId,
 } from '../src/pages/aiServiceCapabilities.ts';
-import { buildToolConnections, isBindingStoreUnavailable } from '../src/pages/aiToolConnections.ts';
+import { buildToolConnections, isBindingStoreUnavailable, modelReadinessLabel } from '../src/pages/aiToolConnections.ts';
 import type { AIProviderImportStatus, CustomAIService, McpTargetDescriptor } from '../src/services/agentApi.ts';
 
 function service(
@@ -66,6 +67,21 @@ const multiImage = service('multi-image', '', {
 });
 assert.deepEqual(capabilityModels(multiImage, 'image.generate'), ['seedream-a', 'seedream-b']);
 assert.equal(capabilityModel(multiImage, 'image.generate'), 'seedream-a');
+
+const searchableService = {
+  ...service('searchable-service', 'chat-primary', {
+    'image.generate': { adapter: 'openai-images', model: 'image-primary', models: ['image-secondary'] },
+    'video.generate': { adapter: 'ark-video', model: 'video-primary', models: ['video-secondary'] },
+  }, ['chat-primary', 'chat-secondary']),
+  endpoints: [{ protocol: 'anthropic', base_url: 'https://secondary.example/v1' }],
+  image_model: 'image-primary',
+  model_metadata: { 'metadata-only-model': {} },
+} as CustomAIService;
+for (const query of ['chat-secondary', 'image-secondary', 'video-secondary', 'metadata-only-model', 'secondary.example']) {
+  assert.equal(aiServiceMatchesSearch(searchableService, query), true, `service search must include ${query}`);
+}
+assert.equal(aiServiceMatchesSearch(searchableService, 'no-such-model'), false);
+assert.equal(aiServiceMatchesSearch(searchableService, 'chat secondary'), true, 'service search matches separate query tokens');
 
 // vision 没有显式绑定时跟随对话模型；显式绑定时以绑定为准。
 assert.deepEqual(capabilityModels(multiChat, 'vision.describe'), ['chat-a', 'chat-b', 'chat-c']);
@@ -141,8 +157,8 @@ assert.match(suggestedServiceId('语音服务'), /^service-[a-z0-9]+$/);
 
 // 工具列表的顺序只由身份（内置优先 + 展示名）决定，探测/同步/修复改变状态后
 // 整张表不能重排——用户会以为列表是乱序的。
-function target(id: string, name: string, state: string): McpTargetDescriptor {
-  return { id, name, state, detected: true, supports_auto_configure: false } as unknown as McpTargetDescriptor;
+function target(id: string, name: string, state: string, restartRequired = false): McpTargetDescriptor {
+  return { id, name, state, detected: true, supports_auto_configure: false, restart_required: restartRequired } as unknown as McpTargetDescriptor;
 }
 
 const beforeRepair = buildToolConnections({
@@ -187,6 +203,13 @@ const partialConnected = buildToolConnections({
 });
 assert.equal(partialConnected[0].state, 'ready', '已接入 MCP 且使用原生账号的工具应为已就绪');
 assert.equal(partialConnected[0].ready, true);
+const mcpRestartPending = buildToolConnections({
+  targets: [target('codex', 'Codex', 'configured', true)],
+  clients: [],
+  acp: null,
+});
+assert.equal(mcpRestartPending[0].state, 'attention', 'MCP 配置需要重启时不能归为已就绪');
+assert.equal(mcpRestartPending[0].ready, false);
 
 const driftedTool = buildToolConnections({
   targets: [target('codex', 'Codex', 'configured')],
@@ -195,6 +218,39 @@ const driftedTool = buildToolConnections({
 });
 assert.equal(driftedTool[0].state, 'attention', '配置漂移的工具必须归入待处理');
 assert.equal(driftedTool[0].ready, false, '待处理工具不得同时计入已就绪');
+
+
+const fileWrittenModel = buildToolConnections({
+  targets: [target('codex', 'Codex', 'configured')],
+  clients: [{ target: 'codex', state: 'imported', client_detected: true, sync_state: 'synced', verification_status: 'file_verified' } as AIProviderImportStatus],
+  acp: null,
+});
+assert.equal(fileWrittenModel[0].state, 'attention', '文件已验证但客户端未验证时不能把工具归为就绪');
+assert.equal(modelReadinessLabel(fileWrittenModel[0].model), '配置文件已验证，客户端加载未验证');
+
+const restartRequiredModel = buildToolConnections({
+  targets: [],
+  clients: [{ target: 'codex', state: 'imported', client_detected: true, sync_state: 'synced', verification_status: 'client_load_verified', restart_required: true } as AIProviderImportStatus],
+  acp: null,
+});
+assert.equal(restartRequiredModel[0].state, 'attention', '客户端要求重启时不能计为就绪');
+assert.equal(modelReadinessLabel(restartRequiredModel[0].model), '配置已写入，重启客户端后生效');
+
+const blockedSyncModel = buildToolConnections({
+  targets: [target('codex', 'Codex', 'configured')],
+  clients: [{ target: 'codex', state: 'imported', client_detected: true, sync_state: 'blocked', verification_status: 'client_load_verified' } as AIProviderImportStatus],
+  acp: null,
+});
+assert.equal(blockedSyncModel[0].state, 'attention', '同步受阻不能被其他已接入接线掩盖');
+assert.equal(modelReadinessLabel(blockedSyncModel[0].model), '客户端同步受阻');
+
+const verifiedModel = buildToolConnections({
+  targets: [target('codex', 'Codex', 'configured')],
+  clients: [{ target: 'codex', state: 'imported', client_detected: true, sync_state: 'synced', verification_status: 'client_load_verified' } as AIProviderImportStatus],
+  acp: null,
+});
+assert.equal(verifiedModel[0].state, 'ready', '仅已验证加载且同步完成的模型接线可归为就绪');
+assert.equal(modelReadinessLabel(verifiedModel[0].model), '客户端加载已验证');
 
 const idleTool = buildToolConnections({
   targets: [target('codex', 'Codex', 'not_configured')],

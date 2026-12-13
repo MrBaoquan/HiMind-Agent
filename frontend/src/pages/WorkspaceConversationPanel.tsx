@@ -4869,6 +4869,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       </section>
     </ModalSurface> : null}
     {active && historyDirectory ? <ConversationHistoryDirectory onClose={() => setHistoryDirectory(false)} onSelect={selection => openHistorySession(selection)}
+      fallbackFocus={() => listToggle.current}
       search={projectNavigation && !sidePane ? {
         project: projectId,
         session: !retired && !selectedDeleted && historyReady ? selectedId || undefined : undefined,

@@ -12,6 +12,8 @@ const cases = [
   ['模型', 'model-services', undefined], ['范围授权', 'approval', undefined], ['纸感', 'appearance', undefined],
   ['密度', 'appearance', undefined], ['Webhook', 'channels', 'outbound'],
   ['运行环境', 'diagnostics', 'environment'], ['环境存储', 'diagnostics', 'environment'],
+  ['API密钥', 'model-services', undefined], ['模型中转', 'model-services', undefined],
+  ['推送订阅', 'notifications', undefined], ['自动通过', 'approval', undefined],
 ] as const;
 for (const [query, key, tab] of cases) {
   const first = settingsFieldMatches(query)[0];

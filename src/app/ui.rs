@@ -597,6 +597,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::sync_ai_client,
             super::commands::sync_ai_clients,
             super::commands::fetch_ai_service_models,
+            super::commands::preview_codex_reasoning,
             super::commands::fetch_saved_ai_service_models,
             super::commands::fetch_saved_ai_service_balance,
             super::commands::get_skill_catalog,

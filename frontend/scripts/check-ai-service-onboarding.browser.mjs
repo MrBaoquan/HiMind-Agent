@@ -12,14 +12,28 @@ mkdirSync(evidence, { recursive: true });
 const fixture = `
 import React from 'react';import{createRoot}from'react-dom/client';
 import{AiConnectionsPage}from'/src/pages/AiConnectionsPage';import{ConfirmProvider}from'/src/components/ConfirmDialog';import{agentApi}from'/src/services/agentApi';import'/styles.css';
-window.saves=[];window.fetches=[];window.savedFetches=[];window.routeWrites=[];window.invokes=[];window.catalog=['gpt-4.1','gpt-image-1'];window.fetchMode='ready';
-const service={id:'existing',display_name:'已存服务',base_url:'https://saved.test/v1',protocol:'openai-chat',model:'shared',models:['shared'],image_model:'',image_adapter:'',enabled_capabilities:['chat'],media:{}};
+window.saves=[];window.fetches=[];window.savedFetches=[];window.routeWrites=[];window.invokes=[];window.catalog=['gpt-4.1','gpt-image-1','gpt-6.3-astra'];window.fetchMode='ready';
+const scenario=new URLSearchParams(location.search).get('case') || '';
+const linkedClient={target:'codex',state:'imported',client_detected:true,service:'custom:existing',models:['gpt-6.2-sol','gpt-6.3-astra'],sync_state:'needs_update',sync_reason_codes:['source_changed']};
+const clients={targets:scenario ? [linkedClient] : []};
+const service={id:'existing',display_name:scenario?'Lucen':'已存服务',base_url:'https://saved.test/v1',protocol:'openai-responses',model:'gpt-6.2-sol',models:linkedClient.models,image_model:'',image_adapter:'',enabled_capabilities:['chat'],media:{},model_metadata:{'gpt-6.2-sol':{reasoning_efforts:['minimal','low','medium','high','xhigh','max','ultra']}}};
 agentApi.getMediaProviderCatalog=async()=>({providers:[]});
+agentApi.previewCodexReasoning=async(models,configured,discovered)=>({models:Object.fromEntries(models.map(id=>{
+  const declared=configured[id] || discovered[id];
+  const efforts=(declared?.reasoning_efforts || []).filter(level=>level!=='minimal');
+  return [id,{source:configured[id]?'manual':discovered[id]?'provider':'undeclared',efforts:efforts.length?efforts:['none'],default:efforts[0]||'none'}];
+}))});
+agentApi.planAIClientSync=async(target)=>{window.invokes.push({command:'plan',target});return {
+  service:linkedClient.service, desired_revision:'draft-revision', sync_state:scenario==='conflict'?'conflict':'needs_update',
+  drift_detail:'模型目录已被外部修改', blocked:scenario==='blocked', detail:'Codex 配置文件无法解析',
+}};
+agentApi.syncAIClient=async(...args)=>{window.invokes.push({command:'sync',args});return {ok:true,restart_required:true}};
 window.checkSaveBridge=input=>{window.__TAURI_INTERNALS__={invoke:async(command,args)=>{window.invokes.push({command,args});return service}};return agentApi.saveAIService(input)};
 const noop=async()=>{};
-async function fetchModels(input){window.fetches.push(input);if(window.fetchMode==='pending')return new Promise(resolve=>{window.resolveCatalog=resolve});if(window.fetchMode==='error')throw Error('目录接口未提供');return window.catalog}
-async function save(input){window.saves.push(input);await new Promise(resolve=>setTimeout(resolve,150));if(window.saveError)throw Error(window.saveError)}
-createRoot(document.getElementById('root')).render(<ConfirmProvider><main style={{padding:16}}><AiConnectionsPage initialTab="services" aiServices={{managed:{available:false,reason:'not_authorized'},custom:{services:[service],capability_routes:{chat:[{service_id:'existing',model:''}]},balances:{}},clients:{targets:[]}}} aiServiceTemplates={null} targets={[]} acpProfiles={{profiles:[],local_providers:[]}} gatewayStatus={null} gatewayProfiles={[]} dashboardEnabled={false} identity={null} busyAction={null} testResult={null} onRefresh={noop} onSaveAIService={save} onFetchModels={fetchModels} onFetchSavedModels={async(id,base_url)=>{window.savedFetches.push({id,base_url});return ['shared']}} onFetchBalance={noop} onRemoveAIService={noop} onCloneAIService={async()=>service} onSetCapabilityRoutes={async(...args)=>window.routeWrites.push(args)} onOpenAccount={noop} onApplyTarget={noop} onApplyAll={noop} onRemoveAll={noop} onRemoveTarget={noop} onOpenDirectory={noop} onTest={noop} onImportAIClient={noop} onRemoveAIClient={noop} onSetBindingMode={noop} onRestartGateway={noop} onStopGateway={noop} onSetGatewayPort={noop} onSaveAcpProfile={noop} onSetAcpProfileEnabled={noop} onRemoveAcpProfile={noop}/></main></ConfirmProvider>);
+async function fetchModels(input){window.fetches.push(input);if(window.fetchMode==='pending')return new Promise(resolve=>{window.resolveCatalog=models=>resolve({models})});if(window.fetchMode==='error')throw Error('目录接口未提供');return {models:window.catalog,model_metadata:{'gpt-4.1':{reasoning_efforts:['low','medium']}}}}
+async function save(input){window.saves.push(input);await new Promise(resolve=>setTimeout(resolve,150));if(window.saveError)throw Error(window.saveError);if(scenario==='refresh-error')return {refreshError:'读取失败'}}
+async function fetchSavedModels(id,base_url){window.savedFetches.push({id,base_url});if(window.fetchMode==='error')throw Error('目录接口未提供');return {models:service.models}}
+createRoot(document.getElementById('root')).render(<ConfirmProvider><main style={{padding:16}}><AiConnectionsPage initialTab="services" aiServices={{managed:{available:false,reason:'not_authorized'},custom:{services:[service],capability_routes:{chat:[{service_id:'existing',model:''}]},balances:{}},clients}} aiServiceTemplates={null} targets={[]} acpProfiles={{profiles:[],local_providers:[]}} gatewayStatus={null} gatewayProfiles={[]} dashboardEnabled={false} identity={null} busyAction={null} testResult={null} onRefresh={noop} onRefreshServices={async()=>{window.refreshed=true}} onSaveAIService={save} onFetchModels={fetchModels} onFetchSavedModels={fetchSavedModels} onFetchBalance={noop} onRemoveAIService={noop} onCloneAIService={async()=>service} onSetCapabilityRoutes={async(...args)=>window.routeWrites.push(args)} onOpenAccount={noop} onApplyTarget={noop} onApplyAll={noop} onRemoveAll={noop} onRemoveTarget={noop} onOpenDirectory={noop} onTest={noop} onImportAIClient={noop} onRemoveAIClient={noop} onSetBindingMode={noop} onRestartGateway={noop} onStopGateway={noop} onSetGatewayPort={noop} onSaveAcpProfile={noop} onSetAcpProfileEnabled={noop} onRemoveAcpProfile={noop}/></main></ConfirmProvider>);
 `;
 const virtual = resolve(root, '__onboarding-fixture.tsx').replaceAll('\\', '/');
 const server = await createServer({ root, configFile: false, cacheDir: resolve(evidence, 'vite-cache'), plugins: [react(), {
@@ -52,6 +66,42 @@ try {
   await dialog().getByLabel('API Key', { exact: true }).fill('fake-test-key');
   await page.screenshot({ path: resolve(evidence, 'connection.png'), fullPage: true });
   await next(); await row('gpt-image-1').waitFor(); await selected('gpt-image-1');
+  assert.equal(await row('gpt-image-1').locator('.ai-reasoning').count(), 0);
+  await selected('gpt-6.3-astra');
+  await row('gpt-6.3-astra').getByRole('combobox').selectOption('chat');
+  const reasoning = id => row(id).locator('.ai-reasoning');
+  const astra = reasoning('gpt-6.3-astra');
+  const original = reasoning('gpt-4.1');
+  await astra.getByText('无可选档位', { exact: true }).waitFor();
+  assert.match(await astra.locator('summary').innerText(), /供应商未声明/);
+  await astra.locator('summary').click();
+  await astra.getByRole('checkbox', { name: 'high', exact: true }).check();
+  await astra.getByLabel('默认思考强度').selectOption('high');
+  await astra.locator('summary').click();
+  await astra.getByText('high', { exact: true }).first().waitFor();
+  assert.match(await original.locator('summary').innerText(), /供应商声明/);
+  await original.locator('summary').click();
+  const effort = level => original.getByRole('checkbox', { name: level, exact: true });
+  const preferred = original.getByLabel('默认思考强度', { exact: true });
+  assert.ok(await preferred.isDisabled());
+  await effort('low').check(); await effort('high').check();
+  await preferred.selectOption('high'); await effort('high').uncheck();
+  assert.equal(await preferred.inputValue(), '');
+  await original.getByRole('button', { name: '恢复自动识别' }).click();
+  assert.ok(await preferred.isDisabled());
+  await original.locator('summary').getByText('low · medium', { exact: true }).waitFor();
+  for (const level of ['low','medium','high','xhigh','max','ultra']) await effort(level).check();
+  await preferred.selectOption('xhigh');
+  await preferred.scrollIntoViewIfNeeded();
+  for (const width of [390, 1000]) {
+    await page.setViewportSize({ width, height: 1000 });
+    const metrics = await original.evaluate(node => ({width:node.clientWidth, content:node.scrollWidth, options:[...node.querySelectorAll('.ai-effort-options label')].map(el => el.getBoundingClientRect().toJSON())}));
+    assert.ok(metrics.content <= metrics.width + 1, JSON.stringify(metrics));
+    assert.ok(metrics.options.every(rect => rect.height >= 32));
+    writeFileSync(resolve(evidence, `reasoning-${width}.json`), JSON.stringify(metrics));
+    await original.screenshot({ path: resolve(evidence, `reasoning-${width}.png`) });
+  }
+  passed.push('per-model reasoning, reset, default reconciliation and narrow layout');
   await page.screenshot({ path: resolve(evidence, 'models.png'), fullPage: true });
   await save(); await dialog().waitFor({ state: 'hidden' });
   let data = await page.evaluate(() => window.saves.at(-1));
@@ -63,8 +113,13 @@ try {
   const bridge = await page.evaluate(() => window.invokes[0]);
   assert.equal(bridge.command, 'save_ai_service');
   assert.deepEqual(bridge.args.enabledCapabilities, data.enabled_capabilities);
+  assert.deepEqual(bridge.args.modelMetadata, {
+    'gpt-4.1': {reasoning_efforts:['low','medium','high','xhigh','max','ultra'], default_reasoning_effort:'xhigh'},
+    'gpt-6.3-astra': {reasoning_efforts:['high'], default_reasoning_effort:'high'},
+  });
   assert.equal(bridge.args.imageModel, 'gpt-image-1');
   assert.equal(bridge.args.visionModel, 'gpt-4.1');
+  assert.equal(await page.getByRole('button', { name: '查看客户端配置' }).count(), 0);
   await page.getByRole('button', { name: '设置默认与备用', exact: true }).click();
   assert.equal(await page.locator('#ai-tab-routes').getAttribute('aria-selected'), 'true');
   passed.push('preset minimal path, mixed model configuration, routing unchanged and optional next step');
@@ -112,15 +167,62 @@ try {
   data = await page.evaluate(() => window.saves.at(-1)); assert.equal(data.protocol, 'anthropic'); assert.equal(data.speech_model, 'manual-speech');
   passed.push('stale directory cannot overwrite connection; credential change invalidates directory source; protocol clears selection; manual fallback');
 
-  await page.goto(url); await page.getByRole('button', { name: '编辑 AI 服务 已存服务', exact: true }).click();
-  await next(); await row('shared').waitFor(); assert.equal(await page.evaluate(() => window.savedFetches.length), 1);
-  assert.equal(await row('shared').getByRole('button', { name: '视觉理解 ×', exact: true }).count(), 0);
-  await back(); await dialog().getByLabel('Base URL', { exact: true }).fill('https://new-saved.test/v1'); await next();
-  await page.getByText('连接已修改，请填写 API Key 后重新获取模型目录。', { exact: true }).waitFor();
-  assert.equal(await page.evaluate(() => window.savedFetches.length), 1, 'must not fetch old saved address for changed connection');
-  assert.equal(await row('shared').count(), 0); await manual('vision-new', 'vision.describe'); await save(); await dialog().waitFor({ state: 'hidden' });
-  data = await page.evaluate(() => window.saves.at(-1)); assert.equal(data.id, 'existing'); assert.equal(data.api_key, ''); assert.equal(data.vision_model, 'vision-new');
-  passed.push('edit preserves explicit disabled vision, changed endpoint never queries saved old endpoint');
+  await page.goto(url); await page.getByRole('button', { name: '编辑连接 已存服务', exact: true }).click();
+  await dialog().getByLabel('Base URL', { exact: true }).fill('https://new-saved.test/v1');
+  await save(); await dialog().waitFor({ state: 'hidden' });
+  data = await page.evaluate(() => window.saves.at(-1));
+  assert.equal(data.id, 'existing'); assert.equal(data.api_key, ''); assert.equal(data.vision_model, '');
+  assert.deepEqual(data.models, ['gpt-6.2-sol','gpt-6.3-astra']);
+  assert.equal(await page.evaluate(() => window.savedFetches.length), 0);
+  passed.push('connection editor saves separately without discovering or losing saved models');
+
+  for (const scenario of ['linked', 'blocked', 'conflict', 'refresh-error']) {
+    await page.goto(url + '?case=' + scenario);
+    await page.getByRole('button', { name: '管理模型 Lucen', exact: true }).click();
+    await row('gpt-6.3-astra').waitFor();
+    assert.equal(await dialog().getByLabel('API Key', { exact: true }).count(), 0);
+    assert.equal(await page.evaluate(() => window.savedFetches.length), 0);
+    const solSummary = reasoning('gpt-6.2-sol').locator('summary');
+    await solSummary.getByText('low · medium · high · xhigh · max · ultra', { exact: true }).waitFor();
+    assert.match(await solSummary.innerText(), /手动配置/);
+    if (scenario === 'linked') {
+      await page.evaluate(() => window.fetchMode = 'error');
+      await dialog().getByRole('button', { name: '刷新供应商目录' }).click();
+      await dialog().getByText(/目录接口未提供/).waitFor();
+      assert.ok(await row('gpt-6.3-astra').isVisible());
+    }
+    await astra.locator('summary').click();
+    await astra.getByRole('checkbox', { name: 'high', exact: true }).check();
+    await astra.locator('summary').getByText('high', { exact: true }).waitFor();
+    await save(); await dialog().waitFor({ state: 'hidden' });
+    const update = page.getByRole('button', { name: '更新 Codex 配置', exact: true });
+    assert.deepEqual(await page.evaluate(() => window.saves[0].model_metadata['gpt-6.3-astra'].reasoning_efforts), ['high']);
+    if (scenario === 'refresh-error') {
+      await page.getByText('服务列表刷新失败。读取失败', { exact: true }).waitFor();
+      assert.ok(await update.isDisabled());
+      await page.getByRole('button', { name: '刷新服务列表' }).click();
+      await page.waitForFunction(() => window.refreshed);
+    }
+    await update.click();
+    if (scenario === 'blocked') {
+      await page.getByText(/Codex 配置文件无法解析/).waitFor();
+      await page.getByRole('button', { name: '查看客户端配置' }).click();
+      assert.equal(await page.locator('#ai-tab-mcp').getAttribute('aria-selected'), 'true');
+      assert.deepEqual(await page.evaluate(() => window.invokes), [{command:'plan', target:'codex'}]);
+      continue;
+    }
+    if (scenario === 'conflict') {
+      await dialog().getByText('模型目录已被外部修改').waitFor();
+      assert.equal(await page.evaluate(() => window.invokes.length), 1);
+      await dialog().getByRole('button', { name: '确认差异并覆盖更新' }).click();
+    }
+    await page.getByText(/退出并重新打开 Codex 后生效/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.invokes.at(-1)), {
+      command:'sync', args:['codex','draft-revision',scenario==='conflict'],
+    });
+  }
+  passed.push('saved Lucen models open directly, preserve drafts on directory error and use planned single-client sync');
+  passed.push('blocked sync has a recovery link, drift needs consent, persisted save survives refresh failure');
 
   await fresh(); await dialog().getByLabel('服务供应商').selectOption('wan-video'); await dialog().getByLabel('API Key', { exact: true }).fill('fake-test-key'); await next();
   await page.getByText('此接口无模型目录。请用预设或手动添加，使用前需验证。', { exact: true }).waitFor(); assert.equal(await page.evaluate(() => window.fetches.length), 0);

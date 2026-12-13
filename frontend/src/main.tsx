@@ -1,5 +1,5 @@
 import type { WorkflowSubmissionStatus } from './services/agentApi';
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RefreshCw, ShieldAlert } from 'lucide-react';
 import '../styles.css';
@@ -240,6 +240,9 @@ function AgentApp() {
   }, [page, capabilityManagement]);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(settingsWindow?.section || (legacyLogsLanding() ? 'diagnostics' : 'general'));
   const [settingsFieldRequest, setSettingsFieldRequest] = useState<{ id: string; revision: number } | undefined>(() => settingsWindow?.field ? { id: settingsWindow.field, revision: 0 } : undefined);
+  const consumeConversationAddServiceRequest = useCallback((revision: number) => {
+    setSettingsFieldRequest(current => current?.id === 'conversation-add-service' && current.revision === revision ? undefined : current);
+  }, []);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(settingsWindow?.tab ?? (legacyLogsLanding() ? 'logs' : null));
   const [status, setStatus] = useState<AgentStatus | null>(null);
   useConversationAutoArchive(!isSettingsWindow && Boolean(status), count => {
@@ -2509,6 +2512,7 @@ function AgentApp() {
       initialTab={aiConnectionsTab}
       separateSections={isSettingsWindow}
       addServiceRequest={settingsFieldRequest?.id === 'conversation-add-service' ? settingsFieldRequest.revision : undefined}
+      onAddServiceRequestConsumed={consumeConversationAddServiceRequest}
       onTabChange={setAiConnectionsTab}
       identity={dashboardIdentity}
       dashboardEnabled={dashboardEnabled()}
@@ -2540,7 +2544,24 @@ function AgentApp() {
       onRemoveTarget={removeMcpTarget}
       onOpenDirectory={(path) => run(() => agentApi.openFolder(path))}
       onTest={testMcpConnection}
-      onSaveAIService={async (input) => { try { await agentApi.saveAIService(input); await refreshAIServices(); notify('success', 'AI 服务已保存'); } catch (error) { notify('error', formatError(error, '保存 AI 服务失败')); throw error; } }}
+      onSaveAIService={async (input) => {
+        const saved = await agentApi.saveAIService(input);
+        setAiServices(current => current ? {
+          ...current,
+          custom: {
+            ...current.custom,
+            services: current.custom.services.some(service => service.id === saved.id)
+              ? current.custom.services.map(service => service.id === saved.id ? saved : service)
+              : [...current.custom.services, saved],
+          },
+        } : current);
+        try {
+          await refreshAIServices();
+        } catch (error) {
+          return { refreshError: formatError(error, '刷新服务列表失败') };
+        }
+      }}
+      onRefreshServices={refreshAIServices}
       onSetCapabilityRoutes={async (capability, entries) => {
         try {
           await agentApi.setCapabilityRoutes(capability, entries);
@@ -2564,8 +2585,8 @@ function AgentApp() {
           throw error;
         }
       }}
-      onFetchModels={(input) => agentApi.fetchAIServiceModels(input).then((result) => result.models)}
-      onFetchSavedModels={(id, baseUrl) => agentApi.fetchSavedAIServiceModels(id, baseUrl).then((result) => result.models)}
+      onFetchModels={agentApi.fetchAIServiceModels}
+      onFetchSavedModels={agentApi.fetchSavedAIServiceModels}
       onFetchBalance={(id) => agentApi.fetchSavedAIServiceBalance(id)}
       onImportAIClient={async (target, service, replace) => {
         try {

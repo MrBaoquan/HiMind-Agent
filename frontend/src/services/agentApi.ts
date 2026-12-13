@@ -3875,6 +3875,13 @@ export type GatewayProfileInput = {
     enabled: boolean;
     routes: GatewayModelRoute[];
 };
+export type AIModelMetadata = {
+    reasoning_efforts?: string[];
+    default_reasoning_effort?: string;
+    context_window?: number | null;
+    max_output_tokens?: number | null;
+    input_modalities?: string[];
+};
 export type CustomAIService = {
     id: string;
     display_name: string;
@@ -3884,6 +3891,7 @@ export type CustomAIService = {
     endpoints?: AIServiceEndpoint[];
     model: string;
     models: string[];
+    model_metadata?: Record<string, AIModelMetadata>;
     /** 生图模型。留空表示该来源不用于生图。 */
     image_model: string;
     /** 生图适配器：空/openai-images = OpenAI Images；ark-images = 火山方舟（豆包）。 */
@@ -3963,6 +3971,7 @@ export type AIProviderSyncPlan = {
     desired_revision?: string;
     applied_revision?: string;
     reason_codes?: string[];
+    drift_detail?: string;
     blocked: boolean;
     restart_required: boolean;
     will_write?: string[];
@@ -4157,6 +4166,15 @@ export type AICapabilityTestResult = {
 
 export type AIServiceModelListResult = {
     models: string[];
+    model_metadata?: Record<string, AIModelMetadata>;
+};
+
+export type CodexReasoningPreview = {
+    models: Record<string, {
+        source: 'manual' | 'provider' | 'recognized' | 'undeclared';
+        efforts: string[];
+        default: string;
+    }>;
 };
 
 /** 用量窗口档位；今日只有日粒度单点，界面据此不出趋势图（ADR 0111）。 */
@@ -4726,6 +4744,8 @@ export const agentApi = {
     capabilities: () => invoke<CapabilityItem[]>('get_agent_capabilities'),
     fetchAIServiceModels: (input: { base_url: string; api_key: string; protocol: AIServiceProtocol }) => invoke<AIServiceModelListResult>('fetch_ai_service_models', { baseUrl: input.base_url, apiKey: input.api_key, protocol: input.protocol }),
     fetchSavedAIServiceModels: (id: string, baseUrl: string) => invoke<AIServiceModelListResult>('fetch_saved_ai_service_models', { id, baseUrl }),
+    previewCodexReasoning: (models: string[], configured: Record<string, AIModelMetadata>, discovered: Record<string, AIModelMetadata>) =>
+        invoke<CodexReasoningPreview>('preview_codex_reasoning', { models, configured, discovered }),
     fetchSavedAIServiceBalance: (id: string) => invoke<AIServiceBalanceSnapshot>('fetch_saved_ai_service_balance', { id }),
     listAIServices: () => invoke<AIServiceListResult>('list_ai_services'),
     listGatewayProfiles: () => invoke<GatewayProfile[]>('list_gateway_profiles'),
@@ -4744,7 +4764,7 @@ export const agentApi = {
     saveAcpRuntimeProfile: (input: AcpRuntimeProfileInput) => invoke<AcpRuntimeProfile>('save_acp_runtime_profile', input),
     setAcpRuntimeProfileEnabled: (providerId: string, enabled: boolean) => invoke<AcpRuntimeProfile>('set_acp_runtime_profile_enabled', { providerId, enabled }),
     removeAcpRuntimeProfile: (providerId: string) => invoke<{ provider_id: string; removed: boolean }>('remove_acp_runtime_profile', { providerId }),
-    saveAIService: (input: { id: string; display_name: string; base_url: string; protocol: AIServiceProtocol; endpoints?: AIServiceEndpoint[]; model: string; models: string[]; image_model: string; image_adapter: string; image_edit_model: string; image_edit_adapter: string; video_model: string; video_adapter: string; speech_model: string; speech_adapter: string; transcribe_model: string; transcribe_adapter: string; vision_model?: string; media_models?: Record<string, string[]>; enabled_capabilities?: string[]; balance_profile_id: string; balance_access_token: string; balance_user_id: string; api_key: string; allow_overwrite?: boolean }) =>
+    saveAIService: (input: { id: string; display_name: string; base_url: string; protocol: AIServiceProtocol; endpoints?: AIServiceEndpoint[]; model: string; models: string[]; model_metadata?: CustomAIService['model_metadata']; image_model: string; image_adapter: string; image_edit_model: string; image_edit_adapter: string; video_model: string; video_adapter: string; speech_model: string; speech_adapter: string; transcribe_model: string; transcribe_adapter: string; vision_model?: string; media_models?: Record<string, string[]>; enabled_capabilities?: string[]; balance_profile_id: string; balance_access_token: string; balance_user_id: string; api_key: string; allow_overwrite?: boolean }) =>
         invoke<CustomAIService>('save_ai_service', {
             id: input.id,
             displayName: input.display_name,
@@ -4753,6 +4773,7 @@ export const agentApi = {
             endpoints: input.endpoints ?? [],
             model: input.model,
             models: input.models,
+            modelMetadata: input.model_metadata,
             imageModel: input.image_model,
             imageAdapter: input.image_adapter,
             imageEditModel: input.image_edit_model,

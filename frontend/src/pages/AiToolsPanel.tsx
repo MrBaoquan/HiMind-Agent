@@ -4,14 +4,14 @@ import { Pill } from '../components/Common';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { useConfirm } from '../components/ConfirmDialog';
 import { acpPresets, acpProfileStatus, presetCommand, presetVersion, splitCommandLine, type AcpPreset } from './acpProfileView';
-import { buildToolConnections, isBindingStoreUnavailable, modelSourceLabel, type ToolConnection } from './aiToolConnections';
+import { buildToolConnections, isBindingStoreUnavailable, modelReadinessLabel, modelSourceLabel, type ToolConnection } from './aiToolConnections';
 import { primaryRouteServiceId, serviceSupportsCapability } from './aiServiceCapabilities';
 import { agentApi } from '../services/agentApi';
 import { AIClientSourceControls, configuredSourceLabel } from './AIClientSourceControls';
 import { GatewayLegacyCompatibility } from './GatewayLegacyCompatibility';
+import { updateAIClient } from './aiClientSync';
 import type {
   AIProviderImportStatus,
-  AIProviderSyncResult,
   AcpRuntimeProfileInput,
   AcpRuntimeProfileSnapshot,
   AIServiceListResult,
@@ -25,6 +25,7 @@ import type {
 } from '../services/agentApi';
 
 type AiToolsPanelProps = {
+  initialExpandedTool?: string;
   targets: McpTargetDescriptor[];
   aiServices: AIServiceListResult | null;
   acpProfiles: AcpRuntimeProfileSnapshot | null;
@@ -69,7 +70,7 @@ const SYNC_REASON_LABELS: Record<string, string> = {
   client_config_unparseable: '客户端配置无法解析',
 };
 
-function syncReasonText(status?: AIProviderImportStatus) {
+function syncReasonText(status?: AIProviderImportStatus | null) {
   const reasons = (status?.sync_reason_codes ?? []).map((code) => SYNC_REASON_LABELS[code] ?? code);
   return reasons.length ? reasons.join('、') : status?.last_error || '客户端配置与当前来源不一致';
 }
@@ -78,7 +79,7 @@ function syncReasonText(status?: AIProviderImportStatus) {
  * 漂移（`conflict`）与普通待更新不同：同步会覆盖别人写进去的内容，
  * 因此需要用户显式确认，而不是点一下就直接写。
  */
-function isDrifted(status?: AIProviderImportStatus) {
+function isDrifted(status?: AIProviderImportStatus | null) {
   return status?.sync_state === 'conflict';
 }
 
@@ -91,6 +92,7 @@ type Filter = 'all' | 'attention' | 'idle' | 'ready';
 const FILTER_ROW_MIN_TOOLS = 4;
 
 export function AiToolsPanel({
+  initialExpandedTool,
   targets,
   aiServices,
   acpProfiles,
@@ -122,7 +124,7 @@ export function AiToolsPanel({
 }: AiToolsPanelProps) {
   const confirm = useConfirm();
   const [filter, setFilter] = useState<Filter>('all');
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(initialExpandedTool ?? null);
   const [copied, setCopied] = useState<string | null>(null);
   const [rowBusy, setRowBusy] = useState<string | null>(null);
   const [sourceDraft, setSourceDraft] = useState<Record<string, string>>({});
@@ -139,7 +141,7 @@ export function AiToolsPanel({
   const gatewayClientSet = new Set(gatewayClients.map((entry) => entry.client));
   const gatewayProfileByClient = new Map(gatewayClients.map((entry) => [entry.client, entry]));
   const clientStatusByTarget = new Map(clients.map((entry) => [entry.target, entry]));
-  const pendingClientSync = [...clientStatusByTarget.values()].filter((entry) => entry.state === 'imported' && ['needs_update', 'failed', 'conflict'].includes(entry.sync_state ?? ''));
+  const pendingClientSync = [...clientStatusByTarget.values()].filter((entry) => entry.state === 'imported' && ['needs_update', 'blocked', 'failed', 'conflict'].includes(entry.sync_state ?? ''));
   const snapshotTime = useMemo(() => new Date().toISOString(), [targets, aiServices, acpProfiles]);
 
   const connections = useMemo(
@@ -201,25 +203,13 @@ export function AiToolsPanel({
     setSyncNotice('');
     try {
       await runRow(target, async () => {
-        const plan = await agentApi.planAIClientSync(target);
-        if (plan.blocked) throw new Error(plan.detail);
-        // 漂移：文件已被外部改写，覆盖前必须让用户看到差在哪。
-        const drifted = plan.sync_state === 'conflict';
-        if (drifted) {
-          const status = clientStatusByTarget.get(target);
-          const accepted = await confirm({
-            title: `覆盖 ${target} 的外部修改？`,
-            description: status?.drift_detail
-              || '当前接口未提供字段级差异；为避免覆盖未知改动，请取消并检查配置文件。',
-            confirmText: status?.drift_detail ? '确认差异并覆盖更新' : '返回检查配置',
-          });
-          if (!accepted || !status?.drift_detail) return;
+        const outcome = await updateAIClient(target, confirm);
+        if (!outcome) return;
+        if (outcome.blocked) {
+          setSyncNotice(outcome.message);
+          return;
         }
-        const result: AIProviderSyncResult = await agentApi.syncAIClient(
-          target,
-          plan.desired_revision,
-          drifted,
-        );
+        const { result } = outcome;
         setSyncNotice(result.restart_required
           ? `${target} 已更新，请重启客户端后生效`
           : `${target} 已更新`);
@@ -459,7 +449,10 @@ function mcpActionLabel(target: McpTargetDescriptor): string {
 function toolSummary(item: ToolConnection, services: CustomAIService[], managed: ManagedAIServiceSummary, gatewayClientSet: Set<string>): string {
   if (item.builtin) return '会话自动加载本机插件和技能';
   const parts: string[] = [];
-  if (item.mcp) parts.push(`接入 ${mcpState(item.mcp).label}`);
+  if (item.mcp) {
+    parts.push(`接入 ${mcpState(item.mcp).label}`);
+    if (item.mcp.restart_required) parts.push('重启客户端后生效');
+  }
   if (item.model?.source) {
     parts.push(configuredSourceLabel(item.model));
   } else if (item.model && item.model.state === 'imported') {
@@ -468,6 +461,8 @@ function toolSummary(item: ToolConnection, services: CustomAIService[], managed:
   } else if (item.model && item.model.client_detected) {
     parts.push('模型 未分发');
   }
+  const modelReadiness = modelReadinessLabel(item.model);
+  if (modelReadiness) parts.push(modelReadiness);
   if (item.exec) parts.push(item.exec.enabled ? '执行 已接入' : '执行 已停用');
   else if (item.capabilities.exec) parts.push('执行 未接入');
   return parts.join(' · ') || '未检测到';
@@ -538,8 +533,10 @@ function ToolRow(props: {
   const bindingUnavailable = isBindingStoreUnavailable(clientStatus ?? item.model);
   const modelImported = modelState === 'imported' && (item.model?.source?.managed ?? true);
   const gatewayMode = gatewayClientSet.has(item.key);
+  const effectiveClientStatus = clientStatus ?? item.model;
+  const modelStatusLabel = modelReadinessLabel(effectiveClientStatus);
   const needsSync = item.model?.state === 'imported'
-    && ['needs_update', 'failed', 'conflict'].includes(clientStatus?.sync_state ?? '');
+    && ['needs_update', 'blocked', 'failed', 'conflict'].includes(effectiveClientStatus?.sync_state ?? '');
   const summary = toolSummary(item, customServices, managed, gatewayClientSet);
   const activeSource = gatewayProfile?.profile_id ? `profile:${gatewayProfile.profile_id}` : (item.model?.service ?? '');
   const rowState = item.state;
@@ -693,11 +690,13 @@ function ToolRow(props: {
                     {sourceOptions.some((option) => option.value === activeSource) ? null : <option value={activeSource}>未知来源</option>}
                   </select>
                   <span className="muted">· {gatewayProfile?.profile_name ? `聚合：${gatewayProfile.profile_name}（${gatewayProfile.models.length} 个模型）` : gatewayMode ? '经本机网关' : '直连'}</span>
+                  {modelStatusLabel ? <span className={modelStatusLabel === '客户端加载已验证' ? 'muted' : 'warning-text'}>{modelStatusLabel}</span> : null}
                   {isDrifted(clientStatus) ? <span className="warning-text">{clientStatus?.drift_detail || '客户端配置已被外部修改'}</span> : null}
                   {clientStatus?.warning ? <span className="warning-text" role="alert">{clientStatus.warning}</span> : null}
                 </> : <>
                   <span className="status-dot" />
                   <span className="muted">未由 Agent 托管</span>
+                  {modelStatusLabel ? <span className="warning-text">{modelStatusLabel}</span> : null}
                   <select className="ai-service-route-select ai-tool-source-select" aria-label={`${item.name} 的模型来源`} value={sourceDraft} disabled={rowBusy} onChange={(event) => onSourceDraft(event.target.value)}>
                     {sourceOptions.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}
                   </select>
@@ -707,7 +706,7 @@ function ToolRow(props: {
                 {bindingUnavailable ? <span className="muted">修复绑定记录后重试</span> : !hasUsableSource ? (
                   <button type="button" className="btn btn-primary ai-service-tool-btn" onClick={onOpenModelSources}><PlugZap size={14} />新增 AI 服务</button>
                 ) : modelImported ? <>
-                  {needsSync ? <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy} title={syncReasonText(clientStatus)} onClick={onSyncClient}>{rowBusy ? <BusyIndicator size={11} /> : <RefreshCw size={14} />}{isDrifted(clientStatus) ? '查看差异' : '更新配置'}</button> : null}
+                  {needsSync ? <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy} title={syncReasonText(effectiveClientStatus)} onClick={onSyncClient}>{rowBusy ? <BusyIndicator size={11} /> : <RefreshCw size={14} />}{isDrifted(effectiveClientStatus) ? '查看差异' : effectiveClientStatus?.sync_state === 'blocked' ? '检查同步' : '更新配置'}</button> : null}
                   {item.key !== 'antigravity' ? <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} title={gatewayMode ? '切回直连：真实地址与密钥会写回工具' : '切到网关：密钥留在 Agent'} onClick={() => void switchBindingMode(gatewayMode ? 'direct' : 'gateway')}>{rowBusy ? <BusyIndicator size={11} /> : null}{gatewayMode ? '切回直连' : '切到网关'}</button> : null}
                   <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} onClick={() => {
                     if (isHarness) {

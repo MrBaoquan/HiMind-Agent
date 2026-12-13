@@ -31,9 +31,18 @@ try {
     ['远程控制', 'remote-clients'], ['技能', 'skill-sync'], ['GitHub', 'github-account'],
     ['模型', 'model-services'], ['范围授权', 'approval-effective'], ['纸感', 'visual-style'],
     ['密度', 'density'], ['Webhook', 'outbound-channels'], ['运行环境', 'runtime-environment'],
+    ['API密钥', 'model-services'], ['模型中转', 'model-services'],
+    ['推送订阅', 'notification-subscriptions'], ['自动通过', 'approval-profile'],
   ]) {
     console.log('Settings search: ' + query);
-    await find.fill(query); await find.press('Enter');
+    await find.fill(query);
+    if (query === 'API密钥' || query === '模型中转') {
+      assert.equal(await page.locator('.settings-rail-nav').getByRole('button', { name: '模型服务', exact: true }).isVisible(), true, query);
+    }
+    if (query === '推送订阅') {
+      assert.equal(await page.locator('.settings-rail-nav').getByRole('button', { name: '通知', exact: true }).isVisible(), true, query);
+    }
+    await find.press('Enter');
     await page.waitForFunction(setting => document.activeElement?.getAttribute('data-setting') === setting, id);
     const target = page.locator(`[data-setting="${id}"]`);
     assert.equal(await target.isVisible(), true, query);
@@ -65,12 +74,38 @@ try {
   await page.getByRole('button', { name: '管理通道连接', exact: true }).click();
   assert.equal(await page.getByRole('tab', { name: '外部通知连接', exact: true }).getAttribute('aria-selected'), 'true');
   await page.getByRole('button', { name: '添加通道', exact: true }).click();
-  assert.equal(await page.getByRole('region', { name: '编辑通知通道', exact: true }).isVisible(), true);
+  const connectionDraft = page.getByRole('region', { name: '编辑通知通道', exact: true });
+  assert.equal(await connectionDraft.isVisible(), true);
   assert.equal(await page.getByText('推送哪些事件', { exact: true }).count(), 0, 'connection editor does not duplicate subscription settings');
-  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await connectionDraft.getByLabel('名称', { exact: true }).fill('跨页未保存草稿');
+  await connectionDraft.getByLabel('Webhook 地址').fill('https://notify.example.invalid/hook');
   await page.getByRole('button', { name: '通知订阅', exact: true }).click();
-  assert.equal(await page.getByRole('button', { name: '添加通道', exact: true }).count(), 0);
-  checks.push('approval-notification-connections-responsibilities-and-return');
+  const subscriptionDraft = page.getByRole('region', { name: '调整通知订阅', exact: true });
+  assert.equal(await subscriptionDraft.isVisible(), true);
+  assert.equal(await subscriptionDraft.getByText('跨页未保存草稿', { exact: true }).isVisible(), true);
+  assert.equal(await page.getByText('未保存草稿已保留，可在「外部通知连接」或「通知订阅」继续编辑。', { exact: true }).isVisible(), true);
+  await subscriptionDraft.getByRole('checkbox', { name: '定时协作结束', exact: true }).check();
+  await page.screenshot({ path: resolve(runtime.directory, 'notification-subscription-draft.png') });
+  await page.getByRole('button', { name: '管理通道连接', exact: true }).click();
+  assert.equal(await connectionDraft.getByLabel('名称', { exact: true }).inputValue(), '跨页未保存草稿');
+  assert.equal(await connectionDraft.getByLabel('Webhook 地址').inputValue(), 'https://notify.example.invalid/hook');
+  await page.getByRole('button', { name: '通知订阅', exact: true }).click();
+  assert.equal(await subscriptionDraft.getByRole('checkbox', { name: '定时协作结束', exact: true }).isChecked(), true);
+  await subscriptionDraft.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.getByRole('region', { name: '调整通知订阅', exact: true }).count(), 0);
+  checks.push('notification-draft-survives-connections-and-subscriptions-navigation');
+  await page.getByRole('button', { name: '数据与备份', exact: true }).click();
+  await page.getByRole('tab', { name: '备份与恢复', exact: true }).click();
+  const restoreTrigger = page.getByRole('button', { name: '从备份包恢复', exact: true });
+  await restoreTrigger.click();
+  const restoreDialog = page.getByRole('dialog', { name: '从备份包恢复？', exact: true });
+  await restoreDialog.waitFor();
+  assert.equal(await restoreDialog.getByRole('button', { name: '取消', exact: true }).evaluate(node => node === document.activeElement), true);
+  await page.screenshot({ path: resolve(runtime.directory, 'backup-restore-confirmation.png') });
+  await page.keyboard.press('Escape');
+  await restoreDialog.waitFor({ state: 'hidden' });
+  assert.equal(await restoreTrigger.evaluate(node => node === document.activeElement), true);
+  checks.push('backup-restore-dialog-escape-and-focus-return');
   await page.setViewportSize({ width: 760, height: 520 });
   await page.getByRole('button', { name: '运行诊断', exact: true }).click();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

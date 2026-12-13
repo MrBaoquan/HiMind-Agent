@@ -8,8 +8,9 @@ import { conversationDraftsProtectedFromArchive, readManagedConversationUiState 
 import { useConversationArchivePreference } from './useConversationAutoArchive';
 
 /** Full history uses the existing cursor contract; it is separate from the bounded daily sidebar. */
-export function ConversationHistoryDirectory({ projectId, title = '全部会话', onSelect, onClose, search }: {
+export function ConversationHistoryDirectory({ projectId, title = '全部会话', onSelect, onClose, search, fallbackFocus }: {
   projectId?: string; title?: string; onSelect: (selection: ConversationSelection) => void; onClose: () => void;
+  fallbackFocus?: () => HTMLElement | null;
   search?: {
     project: string;
     session?: string;
@@ -178,7 +179,7 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
       .catch(() => { if (!cancelled) { setError('消息读取失败，请重试。'); setLoading(false); } });
     return () => { cancelled = true; };
   }, [messageKey, retry]);
-  return <ModalSurface className="navigation-directory" titleId={heading} onClose={onClose} dismissOnBackdrop>
+  return <ModalSurface className="navigation-directory" titleId={heading} onClose={onClose} fallbackFocus={fallbackFocus} dismissOnBackdrop>
     <header><h2 id={heading}>{title}</h2><button type="button" className="btn btn-icon" aria-label="关闭会话目录" onClick={onClose}><X size={16} /></button></header>
     <label className="navigation-directory-search"><Search size={16} aria-hidden="true" /><input data-initial-focus type="search"
       aria-label={isMessageSearch ? '搜索消息正文' : scope === 'projects' ? '搜索项目' : '搜索完整会话历史'}

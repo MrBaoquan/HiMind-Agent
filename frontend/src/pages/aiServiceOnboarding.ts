@@ -1,4 +1,4 @@
-import type { CustomAIService } from '../services/agentApi';
+import type { AIModelMetadata, CustomAIService } from '../services/agentApi';
 import type { AiServicePreset } from './aiServicePresets';
 import { AI_SERVICE_CAPABILITIES, capabilityModels, defaultAdapterForCapability, type AIServiceCapability as Capability } from './aiServiceCapabilities.ts';
 
@@ -8,6 +8,8 @@ export type ModelEntry = {
   selected: boolean;
   operations: Capability[];
   suggestions: Capability[];
+  metadata?: AIModelMetadata;
+  discoveredMetadata?: AIModelMetadata;
 };
 export type ModelSetup = {
   entries: ModelEntry[];
@@ -51,21 +53,23 @@ export function modelsFromService(service: CustomAIService): ModelSetup {
     for (const id of models) {
       const existing = setup.entries.find(entry => entry.id === id);
       if (existing) existing.operations.push(operation);
-      else setup.entries.push({ id, source: 'saved', selected: true, operations: [operation], suggestions: [] });
+      else setup.entries.push({ id, source: 'saved', selected: true, operations: [operation], suggestions: [], metadata: service.model_metadata?.[id] });
     }
   }
   return setup;
 }
 
-export function mergeDiscoveredModels(setup: ModelSetup, ids: string[]): ModelSetup {
+export function mergeDiscoveredModels(setup: ModelSetup, ids: string[], metadata: Record<string, AIModelMetadata> = {}): ModelSetup {
   const discovered = [...new Set(ids.map(id => id.trim()).filter(Boolean))];
   return { ...setup, entries: [
     ...discovered.map(id => {
       const existing = setup.entries.find(entry => entry.id === id);
-      return existing ? { ...existing, source: 'discovered' as const }
-        : { id, source: 'discovered' as const, selected: false, operations: [], suggestions: [] };
+      const discoveredMetadata = Object.prototype.hasOwnProperty.call(metadata, id) ? metadata[id] : undefined;
+      return existing ? { ...existing, source: 'discovered' as const, discoveredMetadata }
+        : { id, source: 'discovered' as const, selected: false, operations: [], suggestions: [], discoveredMetadata };
     }),
-    ...setup.entries.filter(entry => !discovered.includes(entry.id) && (entry.selected || entry.source === 'manual')),
+    ...setup.entries.filter(entry => !discovered.includes(entry.id) && (entry.selected || entry.source === 'manual'))
+      .map(entry => entry.discoveredMetadata ? { ...entry, discoveredMetadata: undefined } : entry),
   ] };
 }
 
@@ -95,6 +99,8 @@ export function modelConfiguration(setup: ModelSetup) {
   return {
     enabled_capabilities: configuredOperations(setup),
     model: primary('chat'), models: available('chat'), media_models,
+    model_metadata: Object.fromEntries(setup.entries.flatMap(entry =>
+      entry.selected && entry.operations.includes('chat') && entry.metadata ? [[entry.id, entry.metadata]] : [])),
     image_model: primary('image.generate'), image_adapter: adapter('image.generate'),
     image_edit_model: primary('image.edit'), image_edit_adapter: adapter('image.edit'),
     video_model: primary('video.generate'), video_adapter: adapter('video.generate'),

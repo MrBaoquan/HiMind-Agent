@@ -132,6 +132,39 @@ export function serviceCapabilities(service: CustomAIService): AIServiceCapabili
   return AI_SERVICE_CAPABILITIES.filter(capability => serviceSupportsCapability(service, capability));
 }
 
+export function aiServiceMatchesSearch(service: CustomAIService, query: string): boolean {
+  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+
+  const mediaValues = Object.entries(service.media ?? {}).flatMap(([capability, binding]) => [
+    capability,
+    AI_SERVICE_CAPABILITY_LABELS[capability as AIServiceCapability] ?? '',
+    binding.adapter,
+    binding.model,
+    ...(binding.models ?? []),
+  ]);
+  const endpointValues = (service.endpoints ?? []).flatMap(endpoint => [endpoint.base_url, endpoint.protocol]);
+  const modelValues = [
+    service.model,
+    ...(service.models ?? []),
+    service.image_model,
+    ...Object.values(service.media ?? {}).flatMap(binding => [binding.model, ...(binding.models ?? [])]),
+    ...Object.keys(service.model_metadata ?? {}),
+  ];
+  const searchText = [
+    service.display_name,
+    service.id,
+    service.base_url,
+    service.protocol,
+    ...endpointValues,
+    ...modelValues,
+    ...mediaValues,
+    ...serviceCapabilities(service).map(capability => AI_SERVICE_CAPABILITY_LABELS[capability]),
+  ].join(' ').toLocaleLowerCase();
+
+  return terms.every(term => searchText.includes(term));
+}
+
 export function defaultAdapterForCapability(capability: AIServiceCapability): string {
   switch (capability) {
     case 'image.generate': return 'openai-images';

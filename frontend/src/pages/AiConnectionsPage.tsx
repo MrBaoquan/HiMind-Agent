@@ -12,6 +12,7 @@ import type {
   AIServiceProtocol,
   AIServiceBalanceSnapshot,
   AIServiceListResult,
+  AIServiceModelListResult,
   AIServiceTemplateListResult,
   AcpRuntimeProfileInput,
   AcpRuntimeProfileSnapshot,
@@ -28,6 +29,7 @@ import type { AIServiceCapability } from './aiServiceCapabilities';
 
 type AiConnectionsPageProps = {
   addServiceRequest?: number;
+  onAddServiceRequestConsumed?: (revision: number) => void;
   separateSections?: boolean;
   initialTab?: AiConnectionsTab;
   onTabChange?: (tab: AiConnectionsTab) => void;
@@ -51,6 +53,7 @@ type AiConnectionsPageProps = {
   acpProfiles: AcpRuntimeProfileSnapshot | null;
   onOpenAccount: () => void;
   onRefresh: () => void;
+  onRefreshServices?: () => Promise<void>;
   onApplyTarget: (targetId: string, resetInvalid?: boolean) => void;
   onApplyAll: () => void;
   onRemoveAll: () => void;
@@ -64,6 +67,7 @@ type AiConnectionsPageProps = {
     protocol: AIServiceProtocol;
     model: string;
     models: string[];
+    model_metadata?: CustomAIService['model_metadata'];
     image_model: string;
     image_adapter: string;
     image_edit_model: string;
@@ -82,14 +86,14 @@ type AiConnectionsPageProps = {
     balance_access_token: string;
     balance_user_id: string;
     api_key: string;
-  }) => Promise<void>;
+  }) => Promise<void | { refreshError?: string }>;
   onSetCapabilityRoutes: (capability: AIServiceCapability, entries: CapabilityRouteEntry[]) => Promise<void>;
   onRemoveAIService: (id: string) => Promise<void>;
   onCloneAIService: (id: string) => Promise<CustomAIService>;
   onImportAIClient: (target: string, service?: string, replace?: boolean) => Promise<void>;
   onRemoveAIClient: (target: string) => Promise<void>;
-  onFetchModels: (input: { base_url: string; api_key: string; protocol: AIServiceProtocol }) => Promise<string[]>;
-  onFetchSavedModels: (id: string, base_url: string) => Promise<string[]>;
+  onFetchModels: (input: { base_url: string; api_key: string; protocol: AIServiceProtocol }) => Promise<AIServiceModelListResult>;
+  onFetchSavedModels: (id: string, base_url: string) => Promise<AIServiceModelListResult>;
   onFetchBalance: (id: string) => Promise<AIServiceBalanceSnapshot>;
   onSaveAcpProfile: (input: AcpRuntimeProfileInput) => Promise<void>;
   onSetAcpProfileEnabled: (providerId: string, enabled: boolean) => Promise<void>;
@@ -110,6 +114,7 @@ const TAB_LABELS = AI_CONNECTIONS_TAB_LABELS;
 
 export function AiConnectionsPage({
   addServiceRequest,
+  onAddServiceRequestConsumed,
   initialTab = 'mcp',
   separateSections = false,
   onTabChange,
@@ -133,6 +138,7 @@ export function AiConnectionsPage({
   acpProfiles,
   onOpenAccount,
   onRefresh,
+  onRefreshServices,
   onApplyTarget,
   onApplyAll,
   onRemoveAll,
@@ -153,8 +159,13 @@ export function AiConnectionsPage({
   onRemoveAcpProfile,
 }: AiConnectionsPageProps) {
   const [fallbackTab, setFallbackTab] = useState<AiConnectionsTab>(initialTab);
+  const [toolToExpand, setToolToExpand] = useState<string>();
   const activeTab = onTabChange ? initialTab : fallbackTab;
-  const setActiveTab = (next: AiConnectionsTab) => { setFallbackTab(next); onTabChange?.(next); };
+  const setActiveTab = (next: AiConnectionsTab, tool?: string) => {
+    setToolToExpand(tool);
+    setFallbackTab(next);
+    onTabChange?.(next);
+  };
 
   useEffect(() => {
     setFallbackTab(initialTab);
@@ -226,15 +237,18 @@ export function AiConnectionsPage({
         <div id="ai-panel-services" {...panelProps('services')} data-setting="model-services">
           <AiProvidersPanel
             addServiceRequest={addServiceRequest}
+            onAddServiceRequestConsumed={onAddServiceRequestConsumed}
             aiServices={aiServices}
             loadError={aiServicesError}
             templates={aiServiceTemplates}
             onRefresh={onRefresh}
             onSaveAIService={onSaveAIService}
+            onRefreshServices={onRefreshServices}
             onRemoveAIService={onRemoveAIService}
             onCloneAIService={onCloneAIService}
             onOpenAccount={onOpenAccount}
             onOpenRoutes={() => setActiveTab('routes')}
+            onOpenTools={target => setActiveTab('mcp', target)}
             onFetchModels={onFetchModels}
             onFetchSavedModels={onFetchSavedModels}
             onFetchBalance={onFetchBalance}
@@ -266,6 +280,7 @@ export function AiConnectionsPage({
       ) : (
         <div id="ai-panel-mcp" {...panelProps('mcp')} data-setting="model-tools">
           <AiToolsPanel
+            initialExpandedTool={toolToExpand}
             targets={targets}
             aiServices={aiServices}
             acpProfiles={acpProfiles}

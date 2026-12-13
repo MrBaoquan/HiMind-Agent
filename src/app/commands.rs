@@ -3119,6 +3119,7 @@ pub(crate) fn save_ai_service(
     protocol: String,
     model: String,
     models: Vec<String>,
+    model_metadata: Option<std::collections::BTreeMap<String, crate::api::ai::AIModelMetadata>>,
     #[allow(clippy::too_many_arguments)] image_model: Option<String>,
     image_adapter: Option<String>,
     image_edit_model: Option<String>,
@@ -3281,12 +3282,13 @@ pub(crate) fn save_ai_service(
     };
     crate::app::ai_provider_import::ensure_binding_store_available(&state.options)
         .map_err(|error| error.to_string())?;
-    let service = crate::store::ai_services::upsert_with_settings(
+    let service = crate::store::ai_services::upsert_with_model_metadata(
         input,
         balance_profile_id.as_deref(),
         balance_access_token.as_deref(),
         balance_user_id.as_deref(),
         enabled_capabilities,
+        model_metadata,
     )
     .map_err(|e| e.to_string())?;
     let affected_clients =
@@ -3378,6 +3380,20 @@ pub(crate) fn remove_ai_service(
 }
 
 #[tauri::command]
+pub(crate) async fn preview_codex_reasoning(
+    models: Vec<String>,
+    configured: std::collections::BTreeMap<String, crate::api::ai::AIModelMetadata>,
+    discovered: std::collections::BTreeMap<String, crate::api::ai::AIModelMetadata>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::app::ai_provider_import::codex_reasoning_preview(models, configured, discovered)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub(crate) fn fetch_ai_service_models(
     base_url: String,
     api_key: String,
@@ -3388,9 +3404,9 @@ pub(crate) fn fetch_ai_service_models(
         // 历史调用方不带 protocol，保持既有 OpenAI Responses 行为。
         None => crate::store::ai_services::AIServiceProtocol::OpenaiResponses,
     };
-    let models = crate::store::ai_services::fetch_models(&base_url, &api_key, protocol)
-        .map_err(|e| e.to_string())?;
-    Ok(json!({ "models": models }))
+    let catalog = crate::store::ai_services::fetch_model_catalog(&base_url, &api_key, protocol)
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(catalog).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3401,8 +3417,9 @@ pub(crate) fn fetch_saved_ai_service_models(
     // 保留 baseUrl 参数以兼容既有前端调用；已保存服务始终以磁盘里的 Base URL 为准，
     // 避免编辑中的临时地址把连接检查指向错误端点。
     let _ = base_url;
-    let models = crate::store::ai_services::list_models(&id).map_err(|e| e.to_string())?;
-    Ok(json!({ "models": models }))
+    let catalog =
+        crate::store::ai_services::list_model_catalog(&id).map_err(|error| error.to_string())?;
+    serde_json::to_value(catalog).map_err(|error| error.to_string())
 }
 
 #[tauri::command]

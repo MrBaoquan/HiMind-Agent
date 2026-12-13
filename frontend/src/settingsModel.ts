@@ -16,16 +16,16 @@ export const SETTINGS_RAIL_GROUPS: Array<{ label: string; items: SettingsRailIte
   { label: '应用偏好', items: [
     { key: 'appearance', label: '外观', description: '', keywords: ['主题', '风格', '石墨', '纸感', '密度', '字号', '深色', '浅色'], icon: Monitor, panel: 'settings' },
     { key: 'general', label: '启动与更新', description: '', keywords: ['通用', '开机自启', '开机启动', '软件更新', '版本'], icon: Power, panel: 'settings' },
-    { key: 'notifications', label: '通知', description: '选择提醒方式和需要接收的事件。', keywords: ['提醒', '审批提醒', '运行失败', '定时结果', '订阅'], icon: Bell, panel: 'settings' },
+    { key: 'notifications', label: '通知', description: '选择提醒方式和需要接收的事件。', keywords: ['提醒', '审批提醒', '运行失败', '定时结果', '订阅', '推送', '事件通知'], icon: Bell, panel: 'settings' },
   ] },
   { label: '账号与接入', items: [
     { key: 'accounts', label: '账号与凭据', description: '管理本机需要的账号和凭据。', keywords: ['himind', '工作台', '内网', 'svn', 'git', 'github', '凭据', '登录', '授权'], icon: KeyRound, panel: 'settings' },
-    { key: 'channels', label: '消息通道', description: '管理接收消息和发送通知的连接。', keywords: ['微信', '个人消息', 'Webhook', '钉钉', '飞书', '通知地址'], icon: MessagesSquare, panel: 'settings' },
+    { key: 'channels', label: '消息通道', description: '管理接收消息和发送通知的连接。', keywords: ['微信', '个人消息', 'Webhook', '通知通道', '钉钉机器人', '飞书机器人', '通知地址'], icon: MessagesSquare, panel: 'settings' },
     { key: 'connectors', label: '工作流连接器', description: '', keywords: ['连接器', '连接器凭据', '本机连接器'], icon: PlugZap, panel: 'settings' },
   ] },
   { label: '模型与工具', items: [
     { key: 'executors', label: AI_CONNECTIONS_TAB_LABELS.acp, description: '', keywords: ['Codex', 'Claude Code', 'OpenCode', 'DeepSeek Harness', 'WorkBuddy', 'ACP', '登录', '安装'], icon: Terminal, panel: 'ai' },
-    { key: 'model-services', label: AI_CONNECTIONS_TAB_LABELS.services, description: '', keywords: ['AI 服务', '模型供应商', '网关', '能力路由'], icon: Layers3, panel: 'ai' },
+    { key: 'model-services', label: AI_CONNECTIONS_TAB_LABELS.services, description: '', keywords: ['AI 服务', 'AI服务', '大模型', 'LLM', '模型供应商', '模型服务商', '服务商', '模型管理', '模型目录', '模型接入', '模型中转', 'API Key', 'API密钥', '中转站', '网关', '能力路由'], icon: Layers3, panel: 'ai' },
     { key: 'tool-integrations', label: AI_CONNECTIONS_TAB_LABELS.mcp, description: '', keywords: ['MCP', '客户端接入', 'Codex 工具'], icon: Cable, panel: 'ai' },
   ] },
   { label: '执行与权限', items: [
