@@ -52,6 +52,7 @@ import { buildInteractionForm, formToFeedback, initialFormState } from './intera
 import { runtimeProviderLabel } from './runtimeProviderView';
 import { workflowIssuePresentation } from './workflowIssuePresentation';
 import { workflowActivity } from './workflowActivity';
+import { presentRunFailure } from './runFailurePresentation';
 
 type WorkflowsPageProps = {
   active?: boolean;
@@ -1711,7 +1712,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                         ? `更新于 ${formatIdleCn(Math.max(0, Math.floor(nowMs / 1000) - toEpochSeconds(item.run.updated_at)))}`
                         : formatStamp(item.run.updated_at)}
                     </small>
-                    {item.run.status === 'failed' && item.run.error ? <small className="workflow-run-error-hint">{item.run.error}</small> : null}
+                    {item.run.status === 'failed' && item.run.error ? <small className="workflow-run-error-hint">{presentRunFailure(item.run.error).headline}</small> : null}
                   </span>
                   <Pill kind={statusKind(item.run.status)}>{item.run.status === 'waiting' ? waitingKindLabel(item.waiting_kind) : statusLabel(item.run.status)}</Pill>
                 </button>
@@ -1994,7 +1995,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                   </div>
                   <div><span>工作区</span><strong title={runDetail.run.workspace_ref || ''}>{runDetail.run.workspace_ref || '本机默认工作区'}</strong></div>
                 </div>
-                {runDetail.run.error ? <div className="workflow-inline-error">{runDetail.run.error}</div> : null}
+                {runDetail.run.error ? <RunFailureNotice error={runDetail.run.error} /> : null}
                 <section className="workflow-section"><div className="workflow-section-title"><strong>执行器实例记录</strong><span>原运行账本</span></div><WorkflowExecutorFacts snapshot={runDetail}/></section>
                 <section className="workflow-section workflow-process-section">
                   <div className="workflow-section-title"><strong>执行过程</strong><span>事件可按步骤展开</span></div>
@@ -2690,4 +2691,9 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
       ) : null}
     </div>
   );
+}
+
+function RunFailureNotice({ error }: { error: string }) {
+  const presentation = presentRunFailure(error);
+  return <div className="workflow-inline-error"><strong>{presentation.headline}</strong><span>{presentation.guidance}</span><details><summary>查看技术详情</summary><pre>{error}</pre></details></div>;
 }

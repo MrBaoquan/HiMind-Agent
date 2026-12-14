@@ -451,7 +451,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
           onNavigate={target => { onNavigate(target); closeNavigation(); }}>
         <div className="sidebar-footer global-rail-footer" ref={accountMenuRef}>
           <div className="global-rail-divider" role="separator" />
-          <button type="button" className="main-settings-entry" aria-label="设置" title="设置" onClick={onOpenSettings}><Settings size={20} aria-hidden="true" /><span>设置</span></button>
+          <button type="button" className={`main-settings-entry${currentPage === 'settings' || currentPage === 'ai' ? ' active' : ''}`} aria-label="设置" title="设置" aria-current={currentPage === 'settings' || currentPage === 'ai' ? 'page' : undefined} onClick={onOpenSettings}><Settings size={20} aria-hidden="true" /><span>设置</span></button>
           <button
             ref={accountTrigger}
             className={`sidebar-account ${dashboardEnabled && identity?.authorized ? 'authorized' : ''}${!dashboardEnabled ? ' independent-account' : ''}${accountMenuOpen ? ' open' : ''}`}
@@ -499,10 +499,10 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
         </aside>
         {wideNavigation && sidebarVisible && !drawerOpen ? <PanelSplitter label="调整主侧栏宽度" controls="shell-sidebar" width={sidebar.width} min={220} max={sidebar.max} defaultWidth={260} side="left" onResize={sidebar.resize} onSave={sidebar.save} /> : null}
         <main className={`main${conversationMode ? ' builtin-ai-main' : ''}`} inert={drawerOpen}>
-          {!conversationMode && !region && section && section.items.length > 1 && !['work', 'automation'].includes(section.id) ? <nav className="section-navigation" aria-label={`${section.label}导航`}>
+          {!conversationMode && !region && !['settings', 'ai', 'logs'].includes(currentPage) && section && section.items.length > 1 && !['work', 'automation'].includes(section.id) ? <nav className="section-navigation" aria-label={`${section.label}导航`}>
               {section.items.filter(item => !item.visibleIf || item.visibleIf({ dashboardEnabled })).map(item => <button type="button" key={item.key} className={currentPage === item.key ? 'active' : ''} aria-current={currentPage === item.key ? 'page' : undefined} onClick={() => onNavigate(item.target || item.key)}>{item.label}{item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? ` (${approvalCount + workflowApprovalCount})` : ''}</button>)}
             </nav> : null}
-          <div className="main-content" ref={contentRef}>
+          <div className={`main-content${currentPage === 'settings' || currentPage === 'ai' ? ' settings-main-content' : ''}`} ref={contentRef}>
             <PluginApplicationsPage active={currentPage === 'plugin-apps'} suspendView={drawerOpen || Boolean(pluginMenu)}
               applications={applications} marks={marks} pins={pluginPins} usage={pluginUsage} defaults={pluginDefaults}
               error={pluginPinError || pluginDefaultError} selectedId={selectedPlugin} details={pluginDetails} openError={pluginOpenError}

@@ -20,21 +20,79 @@ const filter = name => page.getByRole('combobox', { name, exact: true });
 const ready = () => page.waitForFunction(() => window.capabilityFixture && !window.capabilityFixture.loading);
 try {
   await page.goto(fixture, { waitUntil: 'domcontentloaded', timeout: 120000 }); await ready();
-  const facts = await page.evaluate(() => ({ kinds: [...new Set(window.capabilityFixture.items.map(item => item.kind))], stats: window.capabilityFixture.stats }));
+  const opaqueId = 'a'.repeat(64);
+  await page.evaluate(id => {
+    const capabilityFixture = window.capabilityFixture;
+    const plugins = capabilityFixture.initialInput.plugins.map((item, index) => {
+      if (index >= 12) return item;
+      const pluginId = index === 0 ? id : (index + 1).toString(16).padStart(2, '0').repeat(32);
+      return { ...item, id: pluginId, name: pluginId, version: index % 2 ? '' : item.version };
+    });
+    capabilityFixture.initialInput = { ...capabilityFixture.initialInput, plugins };
+    capabilityFixture.setInput(capabilityFixture.initialInput);
+  }, opaqueId);
+  await ready();
+  const facts = await page.evaluate(() => ({ count: window.capabilityFixture.items.length, kinds: [...new Set(window.capabilityFixture.items.map(item => item.kind))], stats: window.capabilityFixture.stats }));
+  assert.equal(facts.count, 96, 'the full audited directory remains paginated and readable');
   assert.equal(facts.kinds.length, 8); assert.equal(facts.stats.rules, 1); assert.equal(facts.stats.assets, 1); assert.equal(facts.stats.writes, 0);
   assert.deepEqual(facts.stats.requests[0], { operation: 'list', input: { installed_only: true } });
+  await page.getByRole('searchbox', { name: '搜索能力库', exact: true }).fill(opaqueId);
+  const opaqueRow = page.locator(`[data-capability-key]`).filter({ hasText: '插件 · aaaaaaaa' });
+  await opaqueRow.waitFor();
+  assert.equal(await opaqueRow.locator('strong').innerText(), '插件 · aaaaaaaa');
+  assert.equal(await opaqueRow.getByRole('button', { name: '复制 ID', exact: true }).isVisible(), true);
+  await opaqueRow.getByRole('button', { name: '复制 ID', exact: true }).click();
+  await opaqueRow.getByRole('button', { name: '已复制', exact: true }).waitFor();
+  await page.getByRole('searchbox', { name: '搜索能力库', exact: true }).fill('');
+  await page.evaluate(() => window.capabilityFixture.setInput(window.capabilityFixture.initialInput));
+  await ready();
+  async function assertReadablePage(expectedCount) {
+    const visible = await page.evaluate(() => ({
+      names: [...document.querySelectorAll('.capability-library-primary strong')].map(item => item.textContent || ''),
+      metadata: [...document.querySelectorAll('.capability-library-primary small')].map(item => item.textContent || ''),
+    }));
+    assert.equal(visible.names.length, expectedCount);
+    assert.equal(visible.names.some(name => /^[a-f0-9]{48,}$/i.test(name)), false);
+    assert.equal(visible.names.some(name => /v--|null B|missing field storage/.test(name)), false);
+    assert.equal(visible.metadata.some(text => /v--|null B|missing field storage/.test(text)), false);
+  }
+  await assertReadablePage(50);
+  await page.screenshot({ path: resolve(runtime.directory, 'capability-96-page-1.png') });
+  await page.getByRole('button', { name: '下一页', exact: true }).click();
+  await page.getByText('第 2 / 2 页', { exact: true }).waitFor();
+  await assertReadablePage(46);
+  await page.screenshot({ path: resolve(runtime.directory, 'capability-96-page-2.png') });
+  await page.getByRole('button', { name: '上一页', exact: true }).click();
+  await page.getByText('第 1 / 2 页', { exact: true }).waitFor();
+  checks.push('all-96-records-have-human-readable-titles-and-version-fallbacks;opaque-ids-remain-copyable');
   for (const kind of ['plugin', 'skill', 'workflow', 'expert', 'instruction', 'asset_pack', 'mcp', 'unknown']) { await filter('能力类型').selectOption(kind); assert.ok(await page.locator('.capability-library-list article').count() > 0, kind); }
   await filter('能力类型').selectOption('plugin'); await filter('能力状态').selectOption('disabled');
   await page.getByRole('button', { name: /交付插件 002/ }).waitFor(); await filter('能力状态').selectOption('attention'); assert.equal(await page.locator('.capability-library-list article').count(), 1);
   await filter('能力状态').selectOption(''); await filter('能力来源').selectOption('development'); assert.equal(await page.locator('.capability-library-list article').count(), 1);
   await filter('能力来源').selectOption(''); await filter('能力类型').selectOption('');
   await page.locator('.main-content').evaluate(node => { node.scrollTop = 600; });
-  await page.waitForTimeout(50);
+  await page.waitForFunction(() => {
+    const main = document.querySelector('.main-content');
+    const filters = document.querySelector('.capability-library-filters');
+    return main.scrollTop >= 500
+      && filters.getBoundingClientRect().top - main.getBoundingClientRect().top <= 24;
+  });
   const stickyFilters = await page.evaluate(() => {
     const main = document.querySelector('.main-content').getBoundingClientRect();
+    const scrollRegion = document.querySelector('.main-content');
     const filters = document.querySelector('.capability-library-filters');
-    return { position: getComputedStyle(filters).position, top: filters.getBoundingClientRect().top, mainTop: main.top };
+    return {
+      position: getComputedStyle(filters).position,
+      top: filters.getBoundingClientRect().top,
+      mainTop: main.top,
+      scrollTop: scrollRegion.scrollTop,
+      scrollHeight: scrollRegion.scrollHeight,
+      clientHeight: scrollRegion.clientHeight,
+      overflowY: getComputedStyle(scrollRegion).overflowY,
+      documentScrollTop: document.scrollingElement?.scrollTop,
+    };
   });
+  console.log('Capability filters geometry:', JSON.stringify(stickyFilters));
   assert.equal(stickyFilters.position, 'sticky'); assert.ok(stickyFilters.top >= stickyFilters.mainTop && stickyFilters.top - stickyFilters.mainTop <= 24, JSON.stringify(stickyFilters));
   await page.locator('.main-content').evaluate(node => { node.scrollTop = 0; });
   checks.push('all-real-types-unknown-policy-source-independent-status-and-source-filters-read-only-acquisition');

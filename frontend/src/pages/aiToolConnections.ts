@@ -22,12 +22,13 @@ export type ToolCapabilities = { mcp: boolean; model: boolean; exec: boolean };
 /**
  * 一个工具在一行里只能有一种状态，三选一（列表徽章、概览统计与筛选共用同一口径）：
  *   attention = 有东西坏了要修（配置异常 / 需更新 / 绑定不可读 / 配置漂移）；
- *   ready     = 无异常且至少已接通一条接线，或内置无需配置；
+ *   ready     = 本机内置，或至少一条接线有可核对的运行验证；
+ *   unverified = 配置已写入或接通，但还没有运行验证；
  *   idle      = 尚未接通任何接线（多是用户未必想接的工具）。
  * 把「能接但没接」和「接坏了」分开，是为了让「待处理」只留真需要处理的，
  * 否则一屏十几个琥珀色标签，真正的异常反而被淹没。
  */
-export type ToolState = 'attention' | 'idle' | 'ready';
+export type ToolState = 'attention' | 'idle' | 'ready' | 'unverified';
 
 export type ToolConnection = {
   ready: boolean;
@@ -38,6 +39,7 @@ export type ToolConnection = {
   mcp: McpTargetDescriptor | null;
   model: AIProviderImportStatus | null;
   exec: AcpRuntimeProfile | null;
+  execStatus: string | null;
   capabilities: ToolCapabilities;
   detected: boolean;
   builtin: boolean;
@@ -65,16 +67,21 @@ function displayName(key: string, mcp: McpTargetDescriptor | null, exec: AcpRunt
 export function toolState(item: ToolConnection): ToolState {
   if (isBindingStoreUnavailable(item.model)) return 'attention';
   if (item.model && ['needs_update', 'blocked', 'failed', 'conflict'].includes(item.model.sync_state ?? '')) return 'attention';
-  if (item.model?.state === 'imported'
-    && (item.model.restart_required || item.model.verification_status !== 'client_load_verified')) return 'attention';
+  if (item.model?.state === 'imported' && item.model.restart_required) return 'attention';
   if (item.builtin) return 'ready';
   const mcp = item.mcp;
   if (mcp && (mcp.state === 'needs_repair' || mcp.state === 'invalid_config')) return 'attention';
   if (mcp?.restart_required) return 'attention';
-  const hasActiveConnection = mcp?.state === 'configured'
+  if (item.exec?.enabled && ['unavailable', 'unsupported'].includes(item.execStatus ?? '')) return 'attention';
+  const verifiedModel = item.model?.state === 'imported'
+    && item.model.sync_state === 'synced'
+    && item.model.verification_status === 'client_load_verified';
+  const verifiedExecutor = Boolean(item.exec?.enabled && item.execStatus === 'ready');
+  if (verifiedModel || verifiedExecutor) return 'ready';
+  const hasConfiguredConnection = mcp?.state === 'configured'
     || item.model?.state === 'imported'
     || Boolean(item.exec?.enabled);
-  return hasActiveConnection ? 'ready' : 'idle';
+  return hasConfiguredConnection ? 'unverified' : 'idle';
 }
 
 export function modelReadinessLabel(status?: AIProviderImportStatus | null): string | null {
@@ -86,7 +93,9 @@ export function modelReadinessLabel(status?: AIProviderImportStatus | null): str
   if (status.sync_state === 'conflict') return '客户端配置存在外部修改';
   if (status.state !== 'imported') return null;
   if (status.restart_required) return '配置已写入，重启客户端后生效';
-  if (status.verification_status === 'client_load_verified') return '客户端加载已验证';
+  if (status.verification_status === 'client_load_verified') {
+    return status.sync_state === 'synced' ? '客户端加载已验证' : '客户端加载已验证，同步状态待确认';
+  }
   if (status.verification_status === 'file_verified') return '配置文件已验证，客户端加载未验证';
   return '配置已写入，客户端加载未验证';
 }
@@ -116,6 +125,7 @@ export function buildToolConnections(input: {
         mcp: null,
         model: null,
         exec: null,
+        execStatus: null,
         capabilities: { mcp: false, model: false, exec: false },
         detected: false,
         builtin: key === BUILTIN_TOOL_KEY,
@@ -130,7 +140,12 @@ export function buildToolConnections(input: {
 
   for (const target of input.targets) ensure(target.id).mcp = target;
   for (const client of input.clients) ensure(client.target).model = client;
-  for (const profile of input.acp?.profiles ?? []) ensure(profile.provider_id.replace(/^acp\./i, '')).exec = profile;
+  for (const profile of input.acp?.profiles ?? []) {
+    const key = profile.provider_id.replace(/^acp\./i, '');
+    const item = ensure(key);
+    item.exec = profile;
+    item.execStatus = input.acp?.providers.find(provider => provider.provider.replace(/^acp\./i, '') === key)?.status ?? null;
+  }
 
   const items = [...map.values()].map((item) => {
     item.name = displayName(item.key, item.mcp, item.exec);

@@ -35,6 +35,7 @@ function sourceOf(raw = '', fallback: CapabilitySource = 'unknown'): CapabilityS
 }
 const kindOf = (value: string): CapabilityType => Object.prototype.hasOwnProperty.call(capabilityTypes, value) ? value as CapabilityType : 'unknown';
 const manager = (kind: InstalledKind, id?: string, version?: string, source?: string): NavigationTarget => ({ page: 'installed', kind, assetId: id, assetVersion: version, assetSource: source, capabilityView: 'manage' });
+export function isOpaqueCapabilityId(value: string) { return /^[a-f0-9]{48,}$/i.test(value); }
 
 /** Safe metadata only. Enablement is not runtime availability or an execution grant. */
 export function projectCapabilities(input: CapabilityInputs, staleKinds: ReadonlySet<CapabilityType> = new Set()): CapabilityRecord[] {
@@ -43,10 +44,13 @@ export function projectCapabilities(input: CapabilityInputs, staleKinds: Readonl
   const seen = new Set<string>();
   const add = (item: Omit<CapabilityRecord, 'key' | 'versionLabel' | 'sourceLabel' | 'search' | 'stale'> & { origin?: string; versionLabel?: string; policyOnly?: boolean }) => {
     const sourceLabel = capabilitySources[item.source];
+    const name = item.name === item.id && isOpaqueCapabilityId(item.id)
+      ? `${capabilityTypes[item.kind]} · ${item.id.slice(0, 8)}`
+      : item.name;
     const key = [item.kind, item.id, item.version, item.source, item.origin || '', item.policyOnly ? 'policy' : 'owned'].map(encodeURIComponent).join(':');
     if (rows.some(row => row.key === key)) return;
     const { origin: _origin, policyOnly: _policy, ...record } = item;
-    rows.push({ ...record, key, versionLabel: item.versionLabel ?? (item.version ? `v${item.version}` : '未记录版本'), sourceLabel, search: [item.id, item.name, item.description, item.version, sourceLabel, capabilityTypes[item.kind], item.stateLabel].join(' ').toLocaleLowerCase(), stale: staleKinds.has(item.kind) });
+    rows.push({ ...record, name, key, versionLabel: item.versionLabel ?? (item.version ? `v${item.version}` : '未记录版本'), sourceLabel, search: [item.id, name, item.description, item.version, sourceLabel, capabilityTypes[item.kind], item.stateLabel].join(' ').toLocaleLowerCase(), stale: staleKinds.has(item.kind) });
     seen.add(`${item.kind}:${item.id}`);
   };
   const plugin = (item: PluginItem, policy?: ExtensionDesiredItem) => {

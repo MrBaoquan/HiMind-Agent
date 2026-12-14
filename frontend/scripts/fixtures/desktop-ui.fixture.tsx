@@ -47,8 +47,10 @@ const projects = [
   {id:'delivery',name:'交付工具',aliases:[],description:'安装包、回滚与发布记录'},
 ];
 const paths = projects.map(project=>({id:'path:'+project.id,project_id:project.id,path:'C:/fixture/'+project.id,role:'root',source:'fixture',confidence:'verified',created_at:'1'}));
-agentApi.workspaceRegistry=async()=>emptyWork ? {projects:[],workspaces:[],tree:[],revision:'1',updated_at:'1'}
+agentApi.workspaceRegistry=async()=>new URLSearchParams(location.search).has('empty-work') ? {projects:[],workspaces:[],tree:[],revision:'1',updated_at:'1'} : emptyWork ? {projects:[],workspaces:[],tree:[],revision:'1',updated_at:'1'}
   : {projects,workspaces:paths,tree:projects.map(project=>({project,paths:paths.filter(path=>path.project_id===project.id),children:[]})),revision:'1',updated_at:'1'};
+window.desktopFixtureConnectorFailures=new URLSearchParams(location.search).has('connector-read-error')?1:0; agentApi.connectorStates=async()=>{if(window.desktopFixtureConnectorFailures>0){window.desktopFixtureConnectorFailures--;throw new Error('Fixture connector read failed')}return []};
+agentApi.notificationChannels=async()=>({channels:(window as Window & { desktopFixtureNotificationChannels?: Array<{ id:string; kind:string; label:string; enabled:boolean; events:string[]; min_risk:string; configured:boolean }> }).desktopFixtureNotificationChannels || []});
 agentApi.listWorkspaceCandidates=async()=>({candidates:[]});
 helpApi.search=async()=>({items:[],issues:[]});
 managedSessions.list=async ({project_id})=>{
@@ -140,9 +142,9 @@ function App(){
  if (productPreview && page==='settings') return <SettingsWindow activeKey={settingsRailKey(settingsSection==='ai'?'ai':'settings',settingsSection,settingsAiTab)}
    onSelect={(section,field)=>{const next=settingsRailNavigation(section);setSettingsSection(next.panel==='ai'?'ai':next.section);setSettingsTab(field?.tab??next.tab);const tab=field?.aiTab??next.aiTab;if(tab)setSettingsAiTab(tab)}}>
    {settingsSection==='ai'?<AiConnectionsPage separateSections initialTab={settingsAiTab} onTabChange={setSettingsAiTab} identity={null} dashboardEnabled={false} targets={craftTargets} testResult={null} busyAction={null} aiServices={{custom:{services:[]},managed:{available:false},clients:{targets:[]}}} aiServiceTemplates={null} gatewayStatus={null} gatewayProfiles={[]} gatewayBusy={false} acpProfiles={null} onOpenAccount={()=>setSettingsSection('accounts')} onRefresh={noop} {...Object.fromEntries(['onSetBindingMode','onSaveGatewayProfile','onRemoveGatewayProfile','onRestartGateway','onStopGateway','onSetGatewayPort','onApplyTarget','onApplyAll','onRemoveAll','onRemoveTarget','onOpenDirectory','onTest','onSaveAIService','onSetCapabilityRoutes','onRemoveAIService','onCloneAIService','onImportAIClient','onRemoveAIClient','onFetchModels','onFetchSavedModels','onFetchBalance','onSaveAcpProfile','onSetAcpProfileEnabled','onRemoveAcpProfile'].map(name=>[name,forbidden]))}/>:<SettingsPage onNavigateSection={(section,tab)=>{setSettingsSection(section);setSettingsTab(tab??null)}} section={settingsSection} tab={settingsTab} runtimeStatus={runtimeStatus(true)} onTabChange={setSettingsTab} independentMode svnConnections={[]} logs={[]} updateBusy={false}
-     settings={{rules:{},profile:'balanced',notification_mode:'popup'}} remoteExecutionSettings={{enabled:false,access_mode:'exhibit_linked',default_provider:'personal.codex'}}
+     settings={{rules:{},profile:'balanced',notification_mode:'popup'}} remoteExecutionSettings={{enabled:true,access_mode:'full_access',default_provider:'personal.codex'}}
      loginState={{status:'not_configured'}} remoteClients={{items:[]}} updateStatus={null}
-     onOpenAiServices={()=>setSettingsSection('ai')} onCheckUpdate={noop} onAutoStartChange={noop} onUpdatePreferences={noop}/>}
+     onOpenAiServices={()=>setSettingsSection('ai')} onOpenExtensions={()=>setPage('extensions')} onCheckUpdate={noop} onAutoStartChange={noop} onUpdatePreferences={noop}/>}
  </SettingsWindow>;
  return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={actions.total} inboxComplete={actions.complete} identity={null} dashboardEnabled agentVersion="test" updateBusy={false} currentTask={null} activeRunCount={0} quickPluginViews={Array.from({length:Number(new URLSearchParams(location.search).get('plugin-app-count') ?? 12)},(_,i)=>{
    const main={plugin_id:'fixture.plugin.'+i,plugin_name:'插件 '+i,view_id:'main',title:['发布工具','交付检查','运行日志'][i]||'工具 '+i,icon:'app-window',order:i,short_title:['发布工具','交付检查','运行日志'][i]||'工具 '+i};

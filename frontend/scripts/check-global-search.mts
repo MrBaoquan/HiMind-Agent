@@ -44,8 +44,8 @@ const commands = searchCatalog('', input).filter(row => row.category === 'comman
 assert.ok(commands.length >= 6); assert.ok(commands.every(row => row.action.kind === 'navigate'));
 assert.ok(!JSON.stringify(commands).includes('execute'));
 const main = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8'), nativeUi = readFileSync(new URL('../../src/app/ui.rs', import.meta.url), 'utf8');
-for (const source of ['useGlobalSearchShortcut(!isSettingsWindow', '<GlobalSearch work={workCatalog.items}', 'target.aiTab, action.fieldId', 'fieldRequest={settingsFieldRequest}']) assert.ok(main.includes(source), source);
+for (const source of ['useGlobalSearchShortcut(true,', '<GlobalSearch work={workCatalog.items}', 'navigateToSettings({ field: action.fieldId })', 'fieldRequest={settingsFieldRequest}']) assert.ok(main.includes(source), source);
 assert.ok(nativeUi.includes('"field":field') || nativeUi.includes('"field": field'));
-assert.ok(main.includes('settingsWindowTarget(event.payload)'));
+assert.ok(main.includes('settingsNavigationRef.current(event.payload)'));
 checks.push('navigation-only-shortcuts-and-main-native-window-callers-are-wired');
 console.log(JSON.stringify({ passed: true, checks }));

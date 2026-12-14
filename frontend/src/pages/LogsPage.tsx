@@ -4,7 +4,7 @@ import { Download, FileText } from 'lucide-react';
 import { EmptyState, IconButton, PageHeader } from '../components/Common';
 
 /**
- * 运行时日志在「数据与诊断」里是一个页签，嵌进设置窗口时不能再自己画一遍页头，
+ * 运行时日志在「数据与诊断」里是一个页签，嵌入设置工作区时沿用该工作区页头，
  * 否则会出现「设置 → 数据与诊断」两个标题。列表本身仍受一个固定高度约束，
  * 不然几万行日志会把整个设置页拉长。
  */

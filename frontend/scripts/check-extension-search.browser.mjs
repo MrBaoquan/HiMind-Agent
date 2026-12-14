@@ -122,6 +122,93 @@ try {
     await search().fill('standalone-key');
     await clear().click();
   }
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/extension-search.html?plugin-failure`);
+  const pluginRow = page.locator('.plugin-list-item').filter({hasText:'状态恢复专用'});
+  await pluginRow.waitFor();
+  assert.match(await pluginRow.innerText(), /发布者未注明/);
+  assert.match(await pluginRow.innerText(), /版本未提供/);
+  assert.doesNotMatch(await pluginRow.innerText(), /v--|作者：/);
+  await pluginRow.click();
+  const pluginDetail = page.locator('.plugin-detail');
+  await pluginDetail.getByRole('heading', {name:/状态恢复专用/}).waitFor();
+  await pluginDetail.getByText(/连续调用失败.*共 4 次/).waitFor();
+  await pluginDetail.getByText('连续失败已暂停调用，依赖它的技能暂不可用；「修复并重试」立即解封，5 分钟后也会自动重试。', {exact:true}).waitFor();
+  const repair = pluginDetail.getByRole('button', {name:'修复并重试', exact:true});
+  await repair.waitFor();
+  await pluginDetail.getByText('查看技术详情', {exact:true}).click();
+  assert.equal(await pluginDetail.locator('.plugin-failure-diagnostic pre').innerText(), 'missing field storage');
+  await page.screenshot({path:resolve(runtime.directory,'plugin-failure-detail.png')});
+  await page.setViewportSize({width:390,height:700});
+  const narrowGeometry = await repair.evaluate(button => {
+    const rect = button.getBoundingClientRect();
+    return {left:rect.left,right:rect.right,width:innerWidth,documentWidth:document.documentElement.scrollWidth};
+  });
+  assert.ok(narrowGeometry.left >= 0 && narrowGeometry.right <= narrowGeometry.width + 1, JSON.stringify(narrowGeometry));
+  assert.ok(narrowGeometry.documentWidth <= narrowGeometry.width, JSON.stringify(narrowGeometry));
+  await page.screenshot({path:resolve(runtime.directory,'plugin-failure-detail-390.png')});
+  const mobileLayout = await page.evaluate(() => {
+    const workspace = document.querySelector('.plugin-workspace');
+    const aside = workspace.querySelector('aside');
+    const main = workspace.querySelector('main');
+    const back = workspace.querySelector('.workspace-back');
+      const title = workspace.querySelector('.plugin-title-line h3').getBoundingClientRect();
+    return {
+      width: innerWidth,
+      mobileMedia: matchMedia('(max-width: 760px)').matches,
+      workspaceClass: workspace.className,
+      asideDisplay: getComputedStyle(aside).display,
+      mainDisplay: getComputedStyle(main).display,
+      backDisplay: getComputedStyle(back).display,
+        titleWidth: title.width,
+        titleHeight: title.height,
+    };
+  });
+  console.log('Plugin detail narrow layout:', JSON.stringify(mobileLayout));
+  assert.equal(mobileLayout.asideDisplay, 'none', JSON.stringify(mobileLayout));
+  assert.equal(mobileLayout.backDisplay, 'inline-flex', JSON.stringify(mobileLayout));
+  assert.ok(mobileLayout.titleWidth >= 160 && mobileLayout.titleHeight <= 150, JSON.stringify(mobileLayout));
+  await repair.click();
+  assert.equal(await page.evaluate(() => window.pluginRepairRequested), 'com.fixture.long-plugin-name');
+  records.push({scope:'installed-plugin-error',action:'repair-and-retry',versionFallback:'visible',narrowGeometry});
+  await page.getByRole('button', {name:/返回插件列表/}).click();
+  await page.setViewportSize({width:1280,height:820});
+  const opaquePluginId = '01742b7aa61666f9eccf12bfa704bad75a7284cb697a6089eafb25e817eea470';
+  const opaquePluginRow = page.locator('.plugin-list-item').filter({hasText:'插件 · 01742b7a'});
+  await opaquePluginRow.waitFor();
+  const opaquePluginRowText = await opaquePluginRow.innerText();
+  assert.match(opaquePluginRowText, /发布者未注明/);
+  assert.match(opaquePluginRowText, /版本未提供/);
+  assert.doesNotMatch(opaquePluginRowText, new RegExp(opaquePluginId));
+  await opaquePluginRow.click();
+  await pluginDetail.getByRole('heading', {name:'插件 · 01742b7a', exact:true}).waitFor();
+  const opaquePluginDetailText = await pluginDetail.innerText();
+  assert.match(opaquePluginDetailText, /当前运行\s+版本未提供/);
+  assert.doesNotMatch(opaquePluginDetailText, /v--/);
+  assert.doesNotMatch(await pluginDetail.locator('.plugin-title-line h3').innerText(), new RegExp(opaquePluginId));
+  records.push({scope:'installed-plugin-opaque-identity',checks:['short readable title','unknown author fallback','missing version fallback']});
+  await page.setViewportSize({width:390,height:700});
+  assert.ok(await pluginDetail.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+  await page.screenshot({path:resolve(runtime.directory,'plugin-opaque-identity-390.png')});
+  await page.getByRole('button',{name:/返回插件列表/}).click();
+  await page.setViewportSize({width:1280,height:820});
+  const disabledRow = page.locator('.plugin-list-item').filter({hasText:'已停用插件'});
+  assert.match(await disabledRow.innerText(), /已停用/);
+  assert.match(await disabledRow.innerText(), /v1\.2\.0/);
+  const updateRow = page.locator('.plugin-list-item').filter({hasText:'可更新插件'});
+  assert.match(await updateRow.innerText(), /可更新/);
+  await updateRow.click();
+  await pluginDetail.getByRole('button', {name:'更新到 v2.0.0',exact:true}).waitFor();
+  await pluginDetail.getByRole('tab', {name:'版本',exact:true}).click();
+  await pluginDetail.getByText('v2.0.0',{exact:true}).waitFor();
+  await page.screenshot({path:resolve(runtime.directory,'plugin-update-versions.png')});
+  const corruptRow = page.locator('.plugin-list-item').filter({hasText:'损坏来源插件'});
+  assert.match(await corruptRow.innerText(), /需要处理/);
+  await corruptRow.click();
+  await pluginDetail.getByText(/最近调用失败.*共 2 次/).waitFor();
+  await pluginDetail.getByRole('button', {name:'修复并重试',exact:true}).waitFor();
+  await pluginDetail.getByText('查看技术详情',{exact:true}).click();
+  assert.equal(await pluginDetail.locator('.plugin-failure-diagnostic pre').innerText(),'source archive is corrupted');
+  records.push({scope:'installed-plugin-status-matrix',checks:['disabled','updatable','corrupt-source','retry-action']});
   await page.evaluate(() => window.extensionFixture.setPage('control'));
   await page.getByRole('searchbox',{name:'搜索扩展',exact:true}).waitFor();
   for (const width of [320,240,180]) {

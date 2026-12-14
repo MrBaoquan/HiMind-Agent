@@ -1,6 +1,6 @@
 import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useState } from 'react';
-import { AppWindow, ArrowLeft, Blocks, Bot, Download, ExternalLink, FolderOpen, MonitorUp, Plus, RefreshCw, Search, ShieldCheck, Store, Trash2, X } from 'lucide-react';
+import { AppWindow, ArrowLeft, Blocks, Bot, Copy, Download, ExternalLink, FolderOpen, MonitorUp, Plus, RefreshCw, Search, ShieldCheck, Store, Trash2, X } from 'lucide-react';
 import type { AgentEnvironmentDeclaration, CapabilityItem, ExtensionDesiredItem, ExtensionDesiredState, PluginCatalogItem, PluginInstallPlan, PluginItem, PluginRegistry } from '../services/agentApi';
 import { agentApi } from '../services/agentApi';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -13,6 +13,7 @@ import { OperationPlanCard } from '../components/OperationPlanCard';
 import { compareSemanticVersions, installActionLabel } from './marketCatalog';
 import { primaryExtensionStatus, VERSION_CURRENT_LABEL, type ExtensionStatusKey } from '../data/statusPresentation';
 import { pluginFailureState, pluginNeedsRepair } from './pluginHealth';
+import { copyText } from '../lib/clipboard';
 
 const governanceLabels: Record<string, string> = {
   required: '系统内置',
@@ -149,8 +150,8 @@ export function PluginsPage({ loading, registry, catalog, desired, capabilities,
               return (
               <button key={item.id} type="button" className={`plugin-list-item ${selectedPlugin?.id === item.id ? 'selected' : ''}`} onClick={() => { setSelectedId(item.id); setDetailOpen(true); }}>
                 <span className={`status-dot ${pluginListDot(item)}`} title={stateText || '已启用'} />
-                <span><strong>{item.name || item.id}</strong><small>作者：{item.author_name || catalog.find(candidate => candidate.plugin_id === item.id)?.author_name || '未知作者'}{stateText ? ` · ${stateText}` : ''}</small></span>
-                <span className="plugin-list-state">{pluginUpdatable(item) ? <span className="skill-state-label warn">可更新</span> : null}<small>v{item.version || '--'}</small></span>
+                <span><strong>{pluginDisplayName(item)}</strong><small>{pluginAuthorLabel(item.author_name, catalog.find(candidate => candidate.plugin_id === item.id)?.author_name)}{stateText ? ` · ${stateText}` : ''}</small></span>
+                <span className="plugin-list-state">{pluginUpdatable(item) ? <span className="skill-state-label warn">可更新</span> : null}<small>{item.version ? `v${item.version}` : '版本未提供'}</small></span>
               </button>
               );
             })}
@@ -210,6 +211,7 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
   onCreateShortcut: (pluginId: string, viewId: string, title: string) => void;
 }) {
   const [pendingAction, setPendingAction] = useState<{ title: string; description: string; confirmText: string; run: () => void } | null>(null);
+  const [diagnosticCopy, setDiagnosticCopy] = useState('');
   const [tab, setTab] = useState<'details' | 'versions'>('details');
   const [versions, setVersions] = useState<PluginCatalogItem[]>(() => catalog.filter(candidate => candidate.plugin_id === item.id));
   const [versionsLoading, setVersionsLoading] = useState(false);
@@ -217,6 +219,7 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
 
   const friendlyPermissionItems = friendlyPermissions(item.permissions || []);
   const catalogItem = catalog.find(candidate => candidate.plugin_id === item.id);
+  const displayName = pluginDisplayName(item);
   const managed = item.governance === 'required' || item.governance === 'managed' || catalogItem?.management !== 'user_managed' && Boolean(catalogItem?.managed);
   // 列表里的「可更新」和这里的「更新到 vX」必须同源：都取目录里的最高版本。
   const latestVersion = catalog.filter(candidate => candidate.plugin_id === item.id)
@@ -286,8 +289,8 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
     <>
       <div className="plugin-detail-header">
         <div className="plugin-detail-title">
-          <ExtensionIcon kind="plugin" name={item.name || item.id} icon={item.icon} size={48} />
-          <div className="plugin-title-line"><h3>{item.name || item.id}</h3>{item.kind === 'connector' ? <Pill kind="neutral">连接器</Pill> : null}{pluginStatus ? <Pill kind={pluginStatus.tone}>{pluginStatus.label}</Pill> : null}{item.development ? <Pill kind="warn">开发中</Pill> : null}{governanceTag ? <Pill kind={governanceTag.tone}>{governanceTag.label}</Pill> : null}</div>
+          <ExtensionIcon kind="plugin" name={displayName} icon={item.icon} size={48} />
+          <div className="plugin-title-line"><h3>{displayName}</h3>{item.kind === 'connector' ? <Pill kind="neutral">连接器</Pill> : null}{pluginStatus ? <Pill kind={pluginStatus.tone}>{pluginStatus.label}</Pill> : null}{item.development ? <Pill kind="warn">开发中</Pill> : null}{governanceTag ? <Pill kind={governanceTag.tone}>{governanceTag.label}</Pill> : null}</div>
         </div>
         {/* 回滚暂时不暴露入口（后端与 registry 里的 previous 版本都保留），详情级只留更新、启用与卸载。 */}
         <div className="plugin-installed-actions">
@@ -296,24 +299,28 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
           {!item.development && item.source !== 'builtin' ? <>
             {/* 类名从 plugin- 前缀改成通用名：工作流详情头部用的是同一个控件，
                 两个页面共用一条规则，改一处两边一起变。 */}
-            <label className="enable-control"><span>启用</span><span className="toggle"><input type="checkbox" checked={Boolean(item.enabled)} disabled={item.governance === 'required' || item.governance === 'managed'} onChange={event => event.target.checked ? onSetEnabled(item.id, true) : setPendingAction({ title: '确认停用插件？', description: `停用后，Agent 将不再调用“${item.name || item.id}”提供的能力。`, confirmText: '确认停用', run: () => onSetEnabled(item.id, false) })} /><span className="slider" /></span></label>
-            <button className="btn btn-danger-quiet" type="button" disabled={item.governance === 'required' || item.governance === 'managed'} onClick={() => setPendingAction({ title: '确认卸载插件？', description: `卸载后将移除“${item.name || item.id}”，其能力和功能页面会立即不可用。`, confirmText: '确认卸载', run: () => onUninstall(item.id) })}><Trash2 size={15} />卸载</button>
+            <label className="enable-control"><span>启用</span><span className="toggle"><input type="checkbox" checked={Boolean(item.enabled)} disabled={item.governance === 'required' || item.governance === 'managed'} onChange={event => event.target.checked ? onSetEnabled(item.id, true) : setPendingAction({ title: '确认停用插件？', description: `停用后，Agent 将不再调用“${displayName}”提供的能力。`, confirmText: '确认停用', run: () => onSetEnabled(item.id, false) })} /><span className="slider" /></span></label>
+            <button className="btn btn-danger-quiet" type="button" disabled={item.governance === 'required' || item.governance === 'managed'} onClick={() => setPendingAction({ title: '确认卸载插件？', description: `卸载后将移除“${displayName}”，其能力和功能页面会立即不可用。`, confirmText: '确认卸载', run: () => onUninstall(item.id) })}><Trash2 size={15} />卸载</button>
           </> : null}
         </div>
       </div>
       {item.error ? <div className="plugin-local-error">
         {pluginFailureHeadline(item)}
         <small>{pluginFailureHint(item)}</small>
+        <details className="plugin-failure-diagnostic"><summary>查看技术详情</summary><pre>{item.error}</pre>
+          <button type="button" className="btn btn-quiet" onClick={async () => setDiagnosticCopy(await copyText(item.error || '') ? '诊断已复制' : '复制失败，可选中原文手动复制。')}><Copy size={14} />复制诊断</button>
+          {diagnosticCopy ? <small role="status">{diagnosticCopy}</small> : null}
+        </details>
       </div> : null}
       {/* 开发登记接管已安装副本时必须两个版本都说明白：只说“本机开发版本”，
           用户会以为插件被降级或者装了个别的版本。 */}
       {item.development ? <div className="plugin-product-notice"><ShieldCheck size={16} /><div>{item.overrides_installed_version
-        ? <><strong>本机开发版本生效中</strong><span>已安装 v{item.overrides_installed_version}，当前运行的是本机开发版本 v{item.version || '--'}。构建、测试和移除统一在“扩展开发”中管理。</span></>
+        ? <><strong>本机开发版本生效中</strong><span>已安装 v{item.overrides_installed_version}，当前运行的是本机开发版本 {item.version ? `v${item.version}` : '版本未提供'}。构建、测试和移除统一在“扩展开发”中管理。</span></>
                     : <><strong>本机开发版本</strong><span>未装副本，运行开发目录的构建产物；构建和测试在「扩展开发」。</span></>}</div></div> : null}
       {item.description ? <p className="plugin-product-description">{item.description}</p> : null}
        {!item.development && catalogEnabled ? <DetailTabs value={tab} onChange={setTab} /> : null}
        {!item.development && catalogEnabled && tab === 'versions' ? <PluginVersionList versions={versions.length ? versions : catalogItem ? [catalogItem] : []} currentVersion={item.version} lockedLabel={item.governance === 'blocked' ? '不可安装' : managed ? '组织管理' : undefined} loading={versionsLoading} error={versionsError} onSelect={onPlanVersion} /> : <>
-        {item.development ? <div className="plugin-meta-grid"><div><span>当前运行</span><strong>v{item.version || '--'}</strong></div>{item.overrides_installed_version ? <div><span>已安装</span><strong>v{item.overrides_installed_version}</strong></div> : null}<div><span>构建时间</span><strong>{formatBuildTime(item.entry_modified_at)}</strong></div><div><span>入口大小</span><strong>{formatFileSize(item.entry_size)}</strong></div></div> : null}
+        {item.development ? <div className="plugin-meta-grid"><div><span>当前运行</span><strong>{item.version ? `v${item.version}` : '版本未提供'}</strong></div>{item.overrides_installed_version ? <div><span>已安装</span><strong>v{item.overrides_installed_version}</strong></div> : null}<div><span>构建时间</span><strong>{formatBuildTime(item.entry_modified_at)}</strong></div><div><span>入口大小</span><strong>{formatFileSize(item.entry_size)}</strong></div></div> : null}
         <section className="plugin-detail-section">
           <div className="plugin-section-heading"><div><h4>功能</h4></div>{onOpenHelp ? <button type="button" className="btn" onClick={() => onOpenHelp(item.id)}>查看使用指南</button> : null}</div>
           <div className="plugin-view-list">
@@ -347,7 +354,7 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
         {friendlyPermissionItems.length ? <section className="plugin-detail-section"><div className="plugin-section-heading"><div><h4>权限</h4></div></div><div className="plugin-permission-list"><Tags items={friendlyPermissionItems} /></div></section> : null}
         {/* 插件声明了凭据需求才出现：值由 Agent 保管，界面只做录入与状态展示。 */}
         <PluginCredentialsPanel pluginId={item.id} />
-        {!item.development ? <details className="plugin-technical-panel"><summary>开发者信息</summary><div className="plugin-technical-grid"><div><span>插件 ID</span><code>{item.id}</code></div><div><span>作者</span><strong>{item.author_name || catalogItem?.author_name || '未知作者'}</strong></div><div><span>来源</span><strong>{pluginSourceLabel(item.source)}</strong></div><div><span>运行时</span><strong>{item.runtime || '--'}</strong></div><div><span>最低桌面端版本</span><strong>{item.min_agent_version ? `v${item.min_agent_version}` : '--'}</strong></div></div></details> : null}
+        {!item.development ? <details className="plugin-technical-panel"><summary>开发者信息</summary><div className="plugin-technical-grid"><div><span>插件 ID</span><code>{item.id}</code></div><div><span>作者</span><strong>{item.author_name || catalogItem?.author_name || (item.source === 'local' ? '本地项目' : '发布者未注明')}</strong></div><div><span>来源</span><strong>{pluginSourceLabel(item.source)}</strong></div><div><span>运行时</span><strong>{item.runtime || '未提供'}</strong></div><div><span>最低桌面端版本</span><strong>{item.min_agent_version ? `v${item.min_agent_version}` : '未提供'}</strong></div></div></details> : null}
       </>}
       {pendingAction ? <ConfirmPluginAction action={pendingAction} onClose={() => setPendingAction(null)} /> : null}
     </>
@@ -359,11 +366,11 @@ function ConfirmPluginAction({ action, onClose }: { action: { title: string; des
 }
 
 function formatBuildTime(value?: number) {
-  return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '--';
+  return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未提供';
 }
 
-function formatFileSize(value?: number) {
-  if (value === undefined) return '--';
+function formatFileSize(value?: number | null) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '未提供';
   if (value < 1024) return `${value} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1024 / 1024).toFixed(1)} MB`;
@@ -400,7 +407,7 @@ function pluginFailureHeadline(item: PluginItem) {
   const { at, stale } = pluginFailureState(item);
   const label = item.circuit_open ? '连续调用失败' : stale ? '历史调用失败' : '最近调用失败';
   const when = at ? `（${new Date(at).toLocaleString('zh-CN', { hour12: false })}）` : '';
-  return `${label}${when}，共 ${item.failure_count || 1} 次：${item.error}`;
+  return `${label}${when}，共 ${item.failure_count || 1} 次`;
 }
 
 function pluginFailureHint(item: PluginItem) {
@@ -428,7 +435,22 @@ function isManagedPlugin(item: PluginItem, desired: ExtensionDesiredState | null
   return Boolean(desired?.items.some(policy => policy.asset_kind === 'plugin' && policy.asset_key === item.id && isManagedPolicy(policy)));
 }
 
-function readablePluginID(value: string) { const tail = value.split('.').filter(Boolean).pop() || value; return tail.split(/[-_]/).filter(Boolean).map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '); }
+function pluginDisplayName(item: Pick<PluginItem, 'id' | 'name'>) {
+  const name = item.name?.trim();
+  return name && name !== item.id ? name : readablePluginID(item.id);
+}
+
+function pluginAuthorLabel(value?: string, fallback?: string) {
+  const author = value?.trim() || fallback?.trim();
+  return author && !/^(?:unknown(?: author)?|未知作者)$/i.test(author) ? author : '发布者未注明';
+}
+
+function readablePluginID(value: string) {
+  const id = value.trim();
+  if (/^[a-f\d]{40,}$/i.test(id)) return `插件 · ${id.slice(0, 8)}`;
+  const tail = id.split('.').filter(Boolean).pop() || id;
+  return tail.split(/[-_]/).filter(Boolean).map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+}
 function pluginInstallActionDescription(action: string) { return ({ satisfied: '已安装', install: '将一并安装', update: '将一并更新', blocked: '被组织策略阻止', unavailable: '当前不可用' } as Record<string, string>)[action] || '需要处理'; }
 
 function friendlyPermissions(values: string[]) {

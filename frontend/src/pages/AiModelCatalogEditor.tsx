@@ -55,7 +55,7 @@ export function AiModelCatalogEditor({ value, onChange, disabled = false }: {
   return <div id="ai-service-capabilities" tabIndex={-1} className="ai-model-editor">
     {value.entries.length > 5 ? <label className="field-label"><span>搜索模型</span><input value={query} onChange={event => setQuery(event.target.value)} placeholder="按模型 ID 搜索" /></label> : null}
     <div className="ai-model-list">
-      {filtered.map(entry => <article key={entry.id} className={`ai-model-row${entry.selected ? ' selected' : ''}`}>
+      {filtered.map(entry => <article key={entry.id} className={`ai-model-row${entry.selected ? ' selected' : ''}`} data-model-id={entry.id}>
         <label className="ai-model-title"><input type="checkbox" aria-label={`使用模型 ${entry.id}`} checked={entry.selected} disabled={disabled} onChange={event => onChange({ ...value, entries: value.entries.map(item => item.id === entry.id ? { ...item, selected: event.target.checked } : item) })} /><strong>{entry.id}</strong></label>
         <small>{modelSourceLabels[entry.source]}</small>
         {entry.selected ? <div className="ai-model-uses">

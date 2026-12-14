@@ -121,7 +121,7 @@ async fn pairing(
     state: State<'_, PairingState>,
     action: PairingAction,
 ) -> Result<Value, String> {
-    if window.label() != "settings" || !window.url().is_ok_and(|url| is_settings_document(&url)) {
+    if window.label() != "main" || !window.url().is_ok_and(|url| is_settings_document(&url)) {
         return Err("PERSONAL_IM_DESKTOP_REQUIRED".into());
     }
     let slot = state.0.clone();

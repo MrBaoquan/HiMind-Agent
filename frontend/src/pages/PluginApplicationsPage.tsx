@@ -109,7 +109,7 @@ export function PluginApplicationsPage({
               <PanelTop size={16} /><span>{view.title}</span>{view === selected.defaultView ? <Check size={14} aria-label="默认视图" /> : <ArrowUpRight size={14} aria-hidden="true" />}
             </button>)}
           </section> : null}
-        </> : <p>暂无插件应用</p>}
+        </> : <div className="plugin-application-empty"><strong>暂无插件应用</strong><span>插件安装后，可在这里打开应用或设置默认视图。</span></div>}
       </div>}
     </section>
   </>;

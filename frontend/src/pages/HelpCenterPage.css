@@ -1,6 +1,6 @@
 .help-center { min-width:0; min-height:0; flex:1; display:flex; flex-direction:column; gap:var(--space-3); }
 /* Keep discovery controls on one row so the catalog owns the available height. */
-.help-center .page-header { display:grid; grid-template-columns:max-content minmax(0,1fr); align-items:center; min-height:var(--control-h); margin:0; gap:var(--space-4); }
+.help-center .page-header { flex:0 0 auto; display:grid; grid-template-columns:max-content minmax(0,1fr); align-items:center; min-height:var(--control-h); margin:0; gap:var(--space-4); }
 .help-center .page-actions { display:block; min-width:0; width:100%; }
 .help-toolbar,.help-sections,.help-actions { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-2); min-width:0; }
 .help-toolbar { width:100%; }
@@ -55,6 +55,14 @@
 .help-empty { padding:var(--space-5); border:1px solid var(--border); border-radius:var(--radius); color:var(--text-muted); }
 .help-empty .btn+.btn { margin-inline-start:var(--space-2); }
 .help-issues,.help-technical { color:var(--text-muted); font-size:var(--fs-meta); overflow-wrap:anywhere; }
+.help-issues { min-height:0; max-height:min(38dvh,320px); overflow-y:auto; overscroll-behavior:contain; }
+.help-issues>summary { position:sticky; inset-block-start:0; z-index:1; padding-block:6px; background:var(--surface); }
+.help-source-issue { min-width:0; display:flex; align-items:flex-start; justify-content:space-between; gap:var(--space-3); padding:var(--space-3) 0; border-top:1px solid var(--border); }
+.help-source-issue>div { min-width:0; display:grid; gap:4px; }
+.help-source-issue strong { color:var(--text); font-size:12px; }
+.help-source-issue span,.help-source-issue details,.help-source-issue p { color:var(--text-muted); font-size:11px; line-height:1.5; }
+.help-source-issue p { margin-block:4px; overflow-wrap:anywhere; }
+.help-source-issue>.btn { min-height:30px; flex:0 0 auto; }
 .help-technical code,.help-markdown code { white-space:pre-wrap; overflow-wrap:anywhere; }
 .help-markdown table { display:block; max-width:100%; overflow:auto; }
 .help-back { display:none; }
@@ -65,6 +73,7 @@
 }
 /* A narrow window shows one pane at a time, retaining a direct return path. */
 @media(max-width:760px) {
+  .help-source-issue { flex-direction:column; }
   .help-center .page-header { grid-template-columns:minmax(0,1fr); gap:var(--space-2); }
   .help-toolbar { row-gap:var(--space-2); }
   .help-search { max-width:none; }

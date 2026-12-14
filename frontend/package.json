@@ -39,6 +39,7 @@
     "check:ai-balance-matching": "node --experimental-strip-types scripts/check-ai-balance-matching.mts",
     "check:gateway-profile-ui": "node --experimental-strip-types scripts/check-gateway-profile-ui.mts",
     "check:ai-service-routing": "node --experimental-strip-types scripts/check-ai-service-routing.mts",
+    "check:run-failure-presentation": "node --experimental-strip-types scripts/check-run-failure-presentation.mts",
     "generate:ai-service-presets": "node --experimental-strip-types scripts/generate-ai-service-presets.mts",
     "check:text-layout": "node --experimental-strip-types scripts/check-text-layout.mts",
     "check:operation-plan": "node --experimental-strip-types scripts/check-operation-plan.mts",

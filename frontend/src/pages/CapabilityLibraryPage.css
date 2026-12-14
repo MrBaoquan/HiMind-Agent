@@ -27,6 +27,9 @@
 .capability-library-primary strong { font-size: var(--fs-body); overflow-wrap: anywhere; }
 .capability-library-primary small { color: var(--color-muted); font-size: var(--fs-meta); line-height: 1.5; overflow-wrap: anywhere; }
 .capability-library-primary > svg { flex-shrink: 0; color: var(--color-muted); }
+.capability-library-identity { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 12px 6px; }
+.capability-library-identity code { min-width: 0; overflow: hidden; color: var(--color-muted); font: 11px Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.capability-library-identity .btn { min-height: 28px; flex: 0 0 auto; }
 .capability-library-state { font-size: var(--fs-meta); color: var(--color-muted); flex-shrink: 0; }
 .capability-policy-link { margin-inline-start: 10px; }
 .capability-library-pagination { justify-content: flex-end; font-variant-numeric: tabular-nums; }

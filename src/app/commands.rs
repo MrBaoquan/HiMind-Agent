@@ -2963,7 +2963,7 @@ pub(crate) async fn setup_conversation_executor(
 }
 
 fn require_executor_desktop(window: &WebviewWindow) -> Result<(), String> {
-    if matches!(window.label(), "main" | "settings")
+    if window.label() == "main"
         && window
             .url()
             .is_ok_and(|url| super::personal_im::is_settings_document(&url))

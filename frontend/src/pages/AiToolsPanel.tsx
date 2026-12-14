@@ -83,7 +83,7 @@ function isDrifted(status?: AIProviderImportStatus | null) {
   return status?.sync_state === 'conflict';
 }
 
-type Filter = 'all' | 'attention' | 'idle' | 'ready';
+type Filter = 'all' | 'attention' | 'idle' | 'ready' | 'unverified';
 
 /**
  * 工具多到这个数才值得在列表头上摆一行筛选按钮。少于它时计数留在概览卡里，
@@ -154,17 +154,25 @@ export function AiToolsPanel({
   const detected = connections.filter((item) => item.detected);
   const attention = detected.filter((item) => item.state === 'attention');
   const ready = detected.filter((item) => item.state === 'ready');
+  const unverified = detected.filter((item) => item.state === 'unverified');
   const idle = detected.filter((item) => item.state === 'idle');
+  const compactStats = [
+    { label: '已就绪', count: ready.length, warning: false },
+    { label: '待验证', count: unverified.length, warning: false },
+    { label: '待处理', count: attention.length, warning: true },
+    { label: '未接入', count: idle.length, warning: false },
+  ].filter(item => item.count > 0);
   const undetected = connections.filter((item) => !item.detected);
   const actionable = connections.filter((item) => item.mcp && item.mcp.detected && item.mcp.state !== 'configured' && item.mcp.supports_auto_configure);
 
   const showFilterRow = detected.length >= FILTER_ROW_MIN_TOOLS;
   const activeFilter = showFilterRow ? filter : 'all';
-  const visible = activeFilter === 'attention' ? attention : activeFilter === 'ready' ? ready : activeFilter === 'idle' ? idle : detected;
+  const visible = activeFilter === 'attention' ? attention : activeFilter === 'ready' ? ready : activeFilter === 'unverified' ? unverified : activeFilter === 'idle' ? idle : detected;
 
-  const headline = !detected.length ? '尚未发现本机工具' : `${ready.length} 个工具可运行 · ${attention.length} 个需行动`;
+  const headline = !detected.length ? '尚未发现本机工具' : `${ready.length} 个工具可运行 · ${unverified.length} 个待验证 · ${attention.length} 个需行动`;
   const headlineDescription = !detected.length ? '安装工具后重新检查，或在下方添加自定义执行器。'
     : attention.length ? '查看下方工具的待处理事项。'
+    : unverified.length ? '有些连接已经配置，但还没有客户端加载或运行验证。'
     : idle.length ? `${idle.length} 个工具尚未接入。` : '已发现的工具均已就绪。';
 
   const bindingStoreUnavailable = aiServices?.clients.binding_store_state === 'unreadable'
@@ -254,10 +262,7 @@ export function AiToolsPanel({
         {/* 计数只出现一次：工具多到摆得下筛选按钮时交给按钮，概览卡不再重复一遍。 */}
         {detected.length > 0 && detected.length < FILTER_ROW_MIN_TOOLS ? (
           <div className="ai-overview-stats" aria-label="工具接入统计">
-            <div><span>已就绪</span><strong>{ready.length}</strong></div>
-            <div><span>待处理</span><strong className={attention.length ? 'warning-text' : ''}>{attention.length}</strong></div>
-            <div><span>未接入</span><strong>{idle.length}</strong></div>
-            <div><span>已发现</span><strong>{detected.length}</strong></div>
+            {compactStats.map(item => <div key={item.label}><span>{item.label}</span><strong className={item.warning ? 'warning-text' : ''}>{item.count}</strong></div>)}
           </div>
         ) : null}
         <div className="ai-overview-actions">
@@ -311,6 +316,7 @@ export function AiToolsPanel({
               <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部 <span>{detected.length}</span></button>
               <button type="button" aria-pressed={filter === 'attention'} onClick={() => setFilter('attention')}>待处理 <span>{attention.length}</span></button>
               <button type="button" aria-pressed={filter === 'idle'} onClick={() => setFilter('idle')}>未接入 <span>{idle.length}</span></button>
+              <button type="button" aria-pressed={filter === 'unverified'} onClick={() => setFilter('unverified')}>待验证 <span>{unverified.length}</span></button>
               <button type="button" aria-pressed={filter === 'ready'} onClick={() => setFilter('ready')}>已就绪 <span>{ready.length}</span></button>
             </div>
           ) : null}
@@ -370,7 +376,7 @@ export function AiToolsPanel({
             />
           ))}
           {!visible.length ? (
-            <div className="ai-empty-row"><span className="ai-empty-icon"><CircleCheck size={14} /></span><span>{activeFilter === 'attention' ? '没有待处理的工具' : activeFilter === 'idle' ? '没有未接入的工具' : activeFilter === 'ready' ? '还没有已就绪的工具' : '还没有检测到本机工具'}</span></div>
+            <div className="ai-empty-row"><span className="ai-empty-icon">{activeFilter === 'unverified' ? <CircleDashed size={14} /> : <CircleCheck size={14} />}</span><span>{activeFilter === 'attention' ? '没有待处理的工具' : activeFilter === 'idle' ? '没有未接入的工具' : activeFilter === 'unverified' ? '没有待验证的工具' : activeFilter === 'ready' ? '还没有已就绪的工具' : '还没有检测到本机工具'}</span></div>
           ) : null}
         </div>
       </section>
@@ -450,7 +456,8 @@ function toolSummary(item: ToolConnection, services: CustomAIService[], managed:
   if (item.builtin) return '会话自动加载本机插件和技能';
   const parts: string[] = [];
   if (item.mcp) {
-    parts.push(`接入 ${mcpState(item.mcp).label}`);
+    parts.push(item.mcp.state === 'configured' && !item.mcp.restart_required
+      ? 'MCP 已配置 · 运行状态未验证' : `接入 ${mcpState(item.mcp).label}`);
     if (item.mcp.restart_required) parts.push('重启客户端后生效');
   }
   if (item.model?.source) {
@@ -463,7 +470,7 @@ function toolSummary(item: ToolConnection, services: CustomAIService[], managed:
   }
   const modelReadiness = modelReadinessLabel(item.model);
   if (modelReadiness) parts.push(modelReadiness);
-  if (item.exec) parts.push(item.exec.enabled ? '执行 已接入' : '执行 已停用');
+  if (item.exec) parts.push(!item.exec.enabled ? '执行 已停用' : item.execStatus === 'ready' ? '执行 已验证' : '执行 已接入 · 运行状态未验证');
   else if (item.capabilities.exec) parts.push('执行 未接入');
   return parts.join(' · ') || '未检测到';
 }
@@ -642,7 +649,7 @@ function ToolRow(props: {
         <span className="ai-tool-head">
           <strong>{item.name}</strong>
           <Pill kind={item.builtin ? 'neutral' : rowState === 'attention' ? 'warn' : rowState === 'ready' ? 'success' : 'neutral'}>
-            {item.builtin ? '内置' : rowState === 'attention' ? '待处理' : rowState === 'ready' ? '已就绪' : '未接入'}
+            {item.builtin ? '内置' : rowState === 'attention' ? '待处理' : rowState === 'ready' ? '已就绪' : rowState === 'unverified' ? '待验证' : '未接入'}
           </Pill>
         </span>
         <span title={summary}>{summary}</span>

@@ -44,6 +44,57 @@ try {
   }
   const loading = await open('loading'); await loading.getByText('正在读取帮助…').waitFor(); await ready(loading); await loading.close(); checks.push('loading');
   const source = await open('source-empty'); await source.getByText('此来源没有匹配的指南。').waitFor(); await source.getByRole('button', { name: '查看全部来源' }).click(); await ready(source); await source.close(); checks.push('source empty recovers');
+  const issueRecovery = await open('source-issue');
+  await issueRecovery.getByText('部分指南未加载（25）', { exact: true }).waitFor();
+  await issueRecovery.getByText('部分指南未加载（25）', { exact: true }).click();
+  const sourceIssues = issueRecovery.locator('.help-source-issue');
+  assert.equal(await sourceIssues.count(), 25);
+  assert.equal(await sourceIssues.getByRole('button', { name: '重新读取来源', exact: true }).count(), 25);
+  const sourceNames = await sourceIssues.locator('strong').allTextContents();
+  assert.equal(new Set(sourceNames).size, 25);
+  const sourceIssue = sourceIssues.filter({ hasText: '损坏指南' });
+  await issueRecovery.setViewportSize({ width: 390, height: 850 });
+  assert.equal(await issueRecovery.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  const sourceRowBounds = await sourceIssues.evaluateAll(rows => rows.map(row => {
+    const rect = row.getBoundingClientRect();
+    return { left: rect.left, right: rect.right };
+  }));
+  assert.equal(sourceRowBounds.every(rect => rect.left >= 0 && rect.right <= 390 + 1), true);
+  const issueLayout = await issueRecovery.evaluate(() => {
+    const box = selector => {
+      const rect = document.querySelector(selector).getBoundingClientRect();
+      return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
+    };
+    return {
+      header: box('.help-center .page-header'),
+      headerStyle: {
+        display: getComputedStyle(document.querySelector('.help-center .page-header')).display,
+        columns: getComputedStyle(document.querySelector('.help-center .page-header')).gridTemplateColumns,
+        rows: getComputedStyle(document.querySelector('.help-center .page-header')).gridTemplateRows,
+      },
+      actions: box('.help-center .page-actions'),
+      actionsPosition: getComputedStyle(document.querySelector('.help-center .page-actions')).position,
+      search: box('.help-search'),
+      issues: box('.help-issues'),
+      issueSummary: box('.help-issues > summary'),
+      firstSource: box('.help-source-issue'),
+    };
+  });
+  console.log('Help source issue geometry:', JSON.stringify(issueLayout));
+  assert.ok(issueLayout.header.bottom <= issueLayout.issues.top + 1, JSON.stringify(issueLayout));
+  assert.ok(issueLayout.search.bottom <= issueLayout.issues.top + 1, JSON.stringify(issueLayout));
+  assert.ok(issueLayout.issueSummary.bottom <= issueLayout.firstSource.top + 1, JSON.stringify(issueLayout));
+  await issueRecovery.screenshot({ path: resolve(evidence, 'help-25-source-issues-390.png') });
+  await sourceIssue.getByText('损坏指南', { exact: true }).waitFor();
+  await sourceIssue.getByRole('button', { name: '重新读取来源', exact: true }).click();
+  await sourceIssue.getByText('查看原因', { exact: true }).click();
+  await sourceIssue.getByText('目录无效', { exact: true }).waitFor();
+  await sourceIssue.getByRole('button', { name: '重新读取来源', exact: true }).click();
+  await issueRecovery.locator('.help-list').getByRole('button', { name: /恢复读取的指南/ }).waitFor();
+  assert.equal(await sourceIssues.count(), 24);
+  assert.equal(await issueRecovery.getByText('部分指南未加载（24）', { exact: true }).count(), 1);
+  checks.push('all-25-help-source-failures-are-identifiable-and-retryable-at-390px;one-recovered-source-clears-without-hiding-the-rest');
+  await issueRecovery.close();
   const page = await open(); await ready(page);
   assert.equal(await page.locator('.help-markdown img,.help-markdown script').count(), 0);
   await page.getByRole('textbox', { name: '搜索任务或手册' }).fill('不存在');
@@ -90,7 +141,9 @@ try {
   await extensionWorkspaceDrift.getByLabel('项目', { exact: true }).selectOption('help-project');
   await extensionWorkspaceDrift.getByLabel('目标对话', { exact: true }).selectOption('help-target');
   await extensionWorkspaceDrift.getByRole('button', { name: '放入目标草稿' }).click();
-  await extensionWorkspaceDrift.getByText(/目标项目已不再绑定当前扩展开发工作区/).waitFor();
+  const driftAlert = extensionWorkspaceDrift.getByRole('alert');
+  await driftAlert.waitFor();
+  assert.match(await driftAlert.innerText(), /目标项目已移出当前工作区|目标对话的实际工作区与扩展开发工作区不一致/);
   assert.equal(await extensionWorkspaceDrift.evaluate(() => localStorage.getItem('workspace-conversation-ui.v1:help-project')), null);
   await extensionWorkspaceDrift.close(); checks.push('extension workspace drift rejects staging without writing a draft');
   const stale = await open(); await ready(stale); await params(stale);

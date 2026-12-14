@@ -855,7 +855,12 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
                 let plugin=launch.plugin_id.clone(); let view=launch.view_id.clone();
                 thread::spawn(move|| { let _=open_plugin_view(&handle,&plugin,&view); });
             } else if let Some(target) = initial_open_target {
-                open_agent_open_target(app.handle(), target);
+                match target {
+                    crate::AgentOpenTarget::SettingsAi | crate::AgentOpenTarget::SettingsAccounts => {
+                        show_main_window(app.handle());
+                    }
+                    _ => open_agent_open_target(app.handle(), target),
+                }
             }
             Ok(())
         });
@@ -893,6 +898,15 @@ fn create_main_window(
         }
         _ => None,
     };
+    let settings_bootstrap = match initial_open_target {
+        Some(crate::AgentOpenTarget::SettingsAi) => {
+            Some(serde_json::json!({ "panel": "ai", "aiTab": "mcp" }).to_string())
+        }
+        Some(crate::AgentOpenTarget::SettingsAccounts) => {
+            Some(serde_json::json!({ "panel": "settings", "section": "accounts" }).to_string())
+        }
+        _ => None,
+    };
     let window_builder =
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .initialization_script(crate::store::appearance::initialization_script())
@@ -908,6 +922,9 @@ fn create_main_window(
     let window_builder = if let Some(bootstrap) = mission_bootstrap {
         window_builder
             .initialization_script(format!("window.__HIMIND_MISSION_OPEN__ = {bootstrap};"))
+    } else if let Some(bootstrap) = settings_bootstrap {
+        window_builder
+            .initialization_script(format!("window.__HIMIND_SETTINGS_ROUTE__ = {bootstrap};"))
     } else {
         window_builder
     };
@@ -1479,8 +1496,7 @@ pub(super) fn show_main_window(app: &tauri::AppHandle) {
 }
 
 /// 深链唤起落点（ADR 0118 写通道②）：`Main` 只把主窗口带到前台；`SettingsAi`
-/// 额外把设置窗口开到「AI 连接」面板，让用户在本机完成客户端注册。设置窗口
-/// 不存在时 `open_settings_window` 会按同一路由新建。
+/// 和 `SettingsAccounts` 在主窗口内导航到对应设置工作区。
 pub(super) fn open_agent_open_target(app: &tauri::AppHandle, target: crate::AgentOpenTarget) {
     match target {
         crate::AgentOpenTarget::Main => show_main_window(app),
@@ -1657,32 +1673,16 @@ pub(crate) fn open_settings_window_at_field(
         .unwrap_or("mcp");
     let payload = serde_json::json!({ "panel": panel, "section": section, "tab": tab, "aiTab": ai_tab, "field":field });
 
-    if let Some(window) = app.get_webview_window("settings") {
-        window
-            .emit("himind:settings-navigate", payload)
-            .map_err(|error| error.to_string())?;
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-        return Ok(());
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不存在，无法打开设置".to_string())?;
+    let _ = window.unminimize();
+    window.show().map_err(|error| error.to_string())?;
+    if let Err(error) = window.set_focus() {
+        crate::app::crash::record_event("warn", &format!("设置已打开，但主窗口置前失败：{error}"));
     }
-
-    // Keep the same entry point as the main window and pass the initial route
-    // through an initialization script. The renderer also recognizes the
-    // native window label, so the settings shell does not depend on this
-    // single signal.
-    let bootstrap = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
-    WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
-        .initialization_script(crate::store::appearance::initialization_script())
-        .on_navigation(super::personal_im::is_settings_document)
-        .initialization_script(format!("window.__HIMIND_SETTINGS_WINDOW__ = {bootstrap};"))
-        .title("HiMind Agent 设置")
-        .inner_size(980.0, 720.0)
-        .min_inner_size(760.0, 520.0)
-        .resizable(true)
-        .center()
-        .build()
-        .map(|_| ())
+    window
+        .emit("himind:settings-navigate", payload)
         .map_err(|error| error.to_string())
 }
 

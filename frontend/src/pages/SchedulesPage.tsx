@@ -27,6 +27,7 @@ import {
 import { blockerDiagnostics, blockerHeadline, blockerLead, preflightNote } from './preflightNote';
 import { tailPath } from './pathDisplay';
 import { ScheduleAuthorizationPanel } from './ScheduleAuthorizationPanel';
+import { presentRunFailure } from './runFailurePresentation';
 import type { CandidateOccurrence, ScheduleAuthorizationActions } from '../services/scheduleAuthorization';
 import { scheduleAuthorizationApi } from '../services/scheduleAuthorization';
 
@@ -248,7 +249,7 @@ function isLegacyMissionSchedule(schedule: Schedule) {
 
 function ScheduleRunDiagnostic({ error }: { error: string }) {
   const [copyStatus, setCopyStatus] = useState('');
-  let message = '请打开运行记录或查看原始诊断，确认失败原因。';
+  let message = '';
   const payload = error.indexOf('{');
   if (payload >= 0) {
     try {
@@ -257,12 +258,12 @@ function ScheduleRunDiagnostic({ error }: { error: string }) {
         message = detail.message;
       }
     } catch { /* Older runners may only provide free-form diagnostics. */ }
-  } else if (error.length <= 160) {
-    message = error;
   }
+  const presentation = presentRunFailure(error);
 
   return <div className="schedule-run-diagnostic">
-    <p>{message}</p>
+    <strong>{presentation.headline}</strong>
+    <p>{message || presentation.guidance}</p>
     <small>影响范围：本次执行</small>
     <details>
       <summary>原始诊断</summary>
@@ -1113,6 +1114,15 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
       setError(`已经有一条叫「${name}」的计划，换个名字或留空沿用原来的标识`);
       return;
     }
+    if (draft.kind === 'workflow' && draft.targetId && (!snapshot || !targetWorkflow)) {
+      const message = snapshot
+        ? `原工作流「${draft.targetId}」不可用。重新加载工作流目录，或选择其他目标后再保存。`
+        : '工作流目录尚未读取，已保留原目标。重新加载目录后再保存。';
+      setFieldErrors({ target_id: message });
+      setError(message);
+      document.getElementById('schedule-workflow-target_id')?.focus();
+      return;
+    }
     let parsed: Record<string, unknown>;
     try {
       parsed = buildInput();
@@ -1644,7 +1654,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                 {draft.kind !== 'mission' ? <label className="workflow-start-field-wide">
                   <span>目标</span>
                   {draft.kind === 'workflow' ? (
-                    <select value={draft.targetId} onChange={event => {
+                    <select id="schedule-workflow-target_id" value={draft.targetId} aria-invalid={Boolean(fieldErrors.target_id)} onChange={event => {
                       const targetId = event.target.value;
                       const fields = fieldsFor(targetId);
                       const form = initialFormValues(fields);
@@ -1653,6 +1663,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                       setPreflight(null);
                     }}>
                       <option value="">请选择工作流</option>
+                      {draft.targetId && !targetWorkflow ? <option value={draft.targetId}>{`已保存的目标暂不可用 · ${draft.targetId}`}</option> : null}
                       {workflows.map(item => <option key={item.package.id} value={item.package.id}>{item.package.name}</option>)}
                     </select>
                   ) : draft.kind === 'skill' ? (
@@ -1664,6 +1675,10 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                     <input value={draft.targetId} spellCheck={false} onChange={event => setDraft(current => ({ ...current, targetId: event.target.value }))} />
                   )}
                 </label> : null}
+                {draft.kind === 'workflow' && draft.targetId && !targetWorkflow ? <div className="schedule-target-missing" role="status">
+                  <span>{snapshot ? `原工作流「${draft.targetId}」当前不可用，保存的目标已保留。` : '正在读取工作流目录，保存的目标已保留。'}</span>
+                  <button type="button" className="btn btn-quiet" onClick={onRefreshWorkflows}>重新加载工作流</button>
+                </div> : null}
                 {draft.kind === 'mission' ? (
                   <>
                     <label>

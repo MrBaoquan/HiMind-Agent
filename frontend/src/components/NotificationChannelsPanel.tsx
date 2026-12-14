@@ -126,7 +126,10 @@ export function NotificationChannelsPanel({ mode = 'all', onOpenConnections, onO
   }
 
   return (
-    <section className="card settings-section notification-channels-card">
+    <section
+      className={`card settings-section notification-channels-card${mode === 'subscriptions' ? ' notification-subscriptions-card' : ''}`}
+      data-setting={mode === 'subscriptions' ? 'notification-subscriptions' : undefined}
+    >
       <div className="notification-channels-heading">
         <div>
           <strong>{mode === 'connections' ? '外部通知连接' : mode === 'subscriptions' ? '通知订阅' : '外部通知'}</strong>
@@ -148,6 +151,7 @@ export function NotificationChannelsPanel({ mode = 'all', onOpenConnections, onO
         <div className="notification-channels-empty">
           <Bell size={18} aria-hidden="true" />
           <span>{mode === 'subscriptions' ? '还没有通知通道，请先添加连接。' : '还没有配置通道。添加后可选择接收哪些通知。'}</span>
+          {mode === 'subscriptions' && onOpenConnections ? <button type="button" className="btn" onClick={onOpenConnections}>添加通知连接</button> : null}
         </div>
       ) : (
         <ul className="notification-channels-list">

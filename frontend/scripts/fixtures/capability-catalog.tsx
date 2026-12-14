@@ -18,7 +18,7 @@ const controls = { failRules: false, failAssets: false, malformedRules: false, m
 agentApi.instructionPackDrafts = async () => { stats.rules++; await new Promise(resolve => setTimeout(resolve, controls.delay)); if (controls.failRules) throw new Error('fixture rule error'); return controls.malformedRules ? [{ manifest: { id: {} } }] : [rule]; };
 assetPacks.request = async (operation, input) => { stats.requests.push({ operation, input }); if (operation !== 'list') { stats.writes++; throw new Error('read only'); } stats.assets++; await new Promise(resolve => setTimeout(resolve, controls.delay)); if (controls.failAssets) throw new Error('fixture asset error'); return { items: controls.malformedAssets ? [null] : [asset], total: 1, warnings: [] }; };
 agentApi.workConversationsPage = async () => ({ sessions: [], summaries: {}, total: 0, omitted: 0, snapshot_id: 'fixture', observed_at: '2026-12-02' });
-const ownerInput = capabilityInput(67);
+const ownerInput = capabilityInput(87);
 function SourceRows({ records, kind }) { const { query } = useExtensionSearch(); return <section aria-label="来源记录">{records.filter(item => item.kind === kind && (!query || `${item.id} ${item.name}`.includes(query))).map(item => <p key={item.key}>{item.name} · {item.versionLabel}</p>)}</section>; }
 function App() {
   const [route, setRoute] = useState({ page: 'installed', capabilityView: 'catalog' }), [open, setOpen] = useState(false), [ownerError, setOwnerError] = useState(''), [input, setInput] = useState(ownerInput);

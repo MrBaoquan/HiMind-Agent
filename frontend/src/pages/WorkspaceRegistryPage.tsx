@@ -702,7 +702,7 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
                     </section>
                   </>
                 ) : (
-                  <div className="workspace-registry-detail-empty" id="workspace-selected-project-title">选择项目以查看目录和活动。</div>
+                  <div className="workspace-registry-detail-empty" id="workspace-selected-project-title"><p>选择项目以查看目录和活动。</p><button type="button" className="btn" onClick={() => startCreate()} disabled={loading || Boolean(busy)}>新建项目</button></div>
                 )}
               </section>
             </>

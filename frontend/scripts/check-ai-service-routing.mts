@@ -13,7 +13,7 @@ import {
   suggestedServiceId,
 } from '../src/pages/aiServiceCapabilities.ts';
 import { buildToolConnections, isBindingStoreUnavailable, modelReadinessLabel } from '../src/pages/aiToolConnections.ts';
-import type { AIProviderImportStatus, CustomAIService, McpTargetDescriptor } from '../src/services/agentApi.ts';
+import type { AcpRuntimeProfileSnapshot, AIProviderImportStatus, CustomAIService, McpTargetDescriptor } from '../src/services/agentApi.ts';
 
 function service(
   id: string,
@@ -194,15 +194,15 @@ const unavailableTools = buildToolConnections({ targets: [], clients: [unavailab
 assert.equal(unavailableTools[0].state, 'attention', '不可读绑定必须进入待处理，不能当作未接入');
 assert.equal(unavailableTools[0].ready, false);
 
-// 状态与 ready 必须保持同一口径：单条接线已通且无异常即为 ready，
-// 存在漂移或配置异常时只能归入 attention，不得同时计入 ready。
+// 接线写入、实际验证和异常必须分开：单个已登记 MCP 不能单独推出工具可运行。
 const partialConnected = buildToolConnections({
   targets: [target('codex', 'Codex', 'configured')],
   clients: [{ target: 'codex', state: 'not_imported', client_detected: true } as AIProviderImportStatus],
   acp: null,
 });
-assert.equal(partialConnected[0].state, 'ready', '已接入 MCP 且使用原生账号的工具应为已就绪');
-assert.equal(partialConnected[0].ready, true);
+assert.equal(partialConnected[0].state, 'unverified', '只有 MCP 配置写入、没有运行验证时必须标为待验证');
+assert.equal(partialConnected[0].ready, false);
+assert.equal(partialConnected[0].needsAction, false);
 const mcpRestartPending = buildToolConnections({
   targets: [target('codex', 'Codex', 'configured', true)],
   clients: [],
@@ -225,7 +225,7 @@ const fileWrittenModel = buildToolConnections({
   clients: [{ target: 'codex', state: 'imported', client_detected: true, sync_state: 'synced', verification_status: 'file_verified' } as AIProviderImportStatus],
   acp: null,
 });
-assert.equal(fileWrittenModel[0].state, 'attention', '文件已验证但客户端未验证时不能把工具归为就绪');
+assert.equal(fileWrittenModel[0].state, 'unverified', '文件已验证但客户端未验证时必须归为待验证');
 assert.equal(modelReadinessLabel(fileWrittenModel[0].model), '配置文件已验证，客户端加载未验证');
 
 const restartRequiredModel = buildToolConnections({
@@ -251,6 +251,27 @@ const verifiedModel = buildToolConnections({
 });
 assert.equal(verifiedModel[0].state, 'ready', '仅已验证加载且同步完成的模型接线可归为就绪');
 assert.equal(modelReadinessLabel(verifiedModel[0].model), '客户端加载已验证');
+assert.equal(modelReadinessLabel({ state: 'imported', verification_status: 'client_load_verified' } as AIProviderImportStatus), '客户端加载已验证，同步状态待确认');
+
+const verifiedExecutor = buildToolConnections({
+  targets: [],
+  clients: [],
+  acp: {
+    profiles: [{ provider_id: 'acp.codex', display_name: 'Codex', executable: 'codex', args: [], version: '', permission_policy: 'prompt', enabled: true }],
+    providers: [{ provider: 'acp.codex', status: 'ready' }],
+  } as AcpRuntimeProfileSnapshot,
+});
+assert.equal(verifiedExecutor[0].state, 'ready', '只有 ACP 返回可用运行状态时执行器接线才可计为就绪');
+
+const unavailableExecutor = buildToolConnections({
+  targets: [],
+  clients: [],
+  acp: {
+    profiles: [{ provider_id: 'acp.codex', display_name: 'Codex', executable: 'codex', args: [], version: '', permission_policy: 'prompt', enabled: true }],
+    providers: [{ provider: 'acp.codex', status: 'unavailable' }],
+  } as AcpRuntimeProfileSnapshot,
+});
+assert.equal(unavailableExecutor[0].state, 'attention', 'ACP 明确报告不可用时必须进入待处理');
 
 const idleTool = buildToolConnections({
   targets: [target('codex', 'Codex', 'not_configured')],

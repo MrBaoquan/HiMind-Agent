@@ -627,7 +627,8 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
       <button type="button" className="btn" onClick={() => { void load(); void dashboardHistory?.refresh(); }}>重新读取</button>
     </div> : null}
     {inShell && !showingDetail ? <div className="task-center-empty">
-      <EmptyState icon={List} title="选择任务" />
+      <EmptyState icon={List} title="选择任务" text="从左侧列表打开任务详情，或创建新的协作任务。" />
+      <button type="button" className="btn" onClick={() => setCreateOpen(true)}>新建协作任务</button>
       {!sidebarVisible ? <button type="button" className="btn" onClick={sidebar.open}>打开任务列表</button> : null}
     </div> : null}
     {createOpen ? <CreateMissionDialog onClose={()=>setCreateOpen(false)} onCreated={mission=>{catalog.upsert(mission);setCreateOpen(false);openMission(mission.mission_id);void catalog.refresh();}}/>:null}

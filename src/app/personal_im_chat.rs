@@ -113,9 +113,8 @@ pub(super) async fn chat(window: WebviewWindow, action: ChatAction) -> Result<Va
 }
 
 fn is_chat_surface(label: &str, url: &tauri::Url) -> bool {
-    // Both trusted desktop surfaces continue the same private-channel owner.
-    // Pairing, credentials and workspace grants keep their settings-only IPC.
-    matches!(label, "main" | "settings") && super::personal_im::is_settings_document(url)
+    // Pairing, credentials, workspace grants and chat share the main desktop surface.
+    label == "main" && super::personal_im::is_settings_document(url)
 }
 
 fn dispatch(action: ChatAction) -> Result<Value, String> {
@@ -447,7 +446,7 @@ mod tests {
     const NATIVE: &str = "fixture-native-chat";
 
     #[test]
-    fn chat_surface_allows_only_embedded_main_and_settings_documents() {
+    fn chat_surface_allows_only_the_embedded_main_document() {
         let embedded = if cfg!(windows) {
             "http://tauri.localhost/index.html"
         } else {
@@ -455,7 +454,7 @@ mod tests {
         };
         let url = embedded.parse().unwrap();
         assert!(is_chat_surface("main", &url));
-        assert!(is_chat_surface("settings", &url));
+        assert!(!is_chat_surface("settings", &url));
         for label in ["plugin", "conversation-preview", "settings-copy", ""] {
             assert!(!is_chat_surface(label, &url));
         }

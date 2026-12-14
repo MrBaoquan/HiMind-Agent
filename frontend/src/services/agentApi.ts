@@ -4732,8 +4732,8 @@ export const agentApi = {
     unregisterSkillClient: (skillId: string, clientId: string) => invoke<SkillClientUnregisterResponse>('unregister_skill_client', { skillId, clientId }),
     unregisterSkillClients: (skillId: string) => invoke<SkillClientsUnregisterResponse>('unregister_skill_clients', { skillId }),
     openFolder: (path: string) => invoke('open_folder', { path }),
-    /// 设置窗口的定位由「面板 + 条目 + 页签」三段组成：条目不适用时传空，
-    /// 旧键位（remote / skills / logs……）后端原样透传，由前端统一映射。
+    /// 兼容旧设置入口的定位命令，当前导航目标始终是主窗口中的设置工作区。
+    /// 旧键位（remote / skills / logs……）由后端透传，再由前端统一映射。
     openSettingsWindow: (panel: 'settings' | 'ai' | 'logs' = 'settings', section?: string, tab?: string, aiTab?: 'mcp' | 'services' | 'gateway' | 'routes' | 'acp', field?: string) => invoke('open_settings_window', { panel, section, tab, aiTab, field }),
     pickWorkspaceDirectory: () => invoke<{ path?: string }>('pick_workspace_directory'),
     installPlugin: (pluginId: string, version?: string, source?: string, artifactId?: string, sha256?: string) => invoke('install_plugin', { pluginId, version, source, artifactId, sha256 }),

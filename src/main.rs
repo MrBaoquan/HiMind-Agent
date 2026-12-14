@@ -133,9 +133,9 @@ const AGENT_PROTOCOL_SCHEME: &str = "himind-agent";
 pub(crate) enum AgentOpenTarget {
     /// 纯唤起：只把主窗口带到前台（历史行为）。
     Main,
-    /// 唤起并把设置窗口开到「AI 连接」面板，供用户在本机完成注册。
+    /// 唤起主窗口并导航到「AI 连接」设置工作区，供用户在本机完成注册。
     SettingsAi,
-    /// Open Settings → 账号与凭据.
+    /// 唤起主窗口并导航到设置中的账号与凭据。
     SettingsAccounts,
     MissionAssignment(String),
 }
@@ -2790,11 +2790,16 @@ fn run_extension_cli(options: &Options, arguments: &[String]) -> Result<(), Box<
                     .map_err(|error| format!("读取 HiMind 账号授权状态失败：{error}"))?;
                 options.set_agent_credential(&state.credential);
                 state.agent_id
-            } else { String::new() };
-            let expected = app::distribution_publish::PublicationExpectation {
-                candidate_sha256:candidate_sha.clone(), preview_revision:preview_revision.clone()
+            } else {
+                String::new()
             };
-            let report = app::distribution_publish::publish(options, &agent_id, kind, id, version, &expected)?;
+            let expected = app::distribution_publish::PublicationExpectation {
+                candidate_sha256: candidate_sha.clone(),
+                preview_revision: preview_revision.clone(),
+            };
+            let report = app::distribution_publish::publish(
+                options, &agent_id, kind, id, version, &expected,
+            )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             // 部分完成或失败要以非零退出码返回，脚本与 CI 才能据此停下来人工处理。
             if report.get("status").and_then(serde_json::Value::as_str) != Some("released") {

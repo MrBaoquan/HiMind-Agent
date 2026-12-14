@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { assetMetadata, capabilitySearchItem, capabilityTypes, projectCapabilities, ruleMetadata } from '../src/capabilities/model.ts';
+import { assetMetadata, capabilitySearchItem, capabilityTypes, isOpaqueCapabilityId, projectCapabilities, ruleMetadata } from '../src/capabilities/model.ts';
 import { searchCatalog } from '../src/search/model.ts';
 import { capabilityInput, rule, asset } from './fixtures/capability-data.ts';
 import type { CapabilityInputs } from '../src/capabilities/model.ts';
@@ -13,6 +13,12 @@ assert.equal(rows.find(item => item.id === 'managed-plugin')?.source, 'organizat
 assert.equal(rows.find(item => item.id === 'managed-plugin')?.version, '5.0.0');
 assert.equal(rows.find(item => item.id === 'workflow.delivery')?.policyTarget?.kind, 'policy');
 assert.equal(rows.find(item => item.id === 'future')?.kind, 'unknown');
+const opaqueId = 'f'.repeat(64);
+const opaque = projectCapabilities({ ...input, plugins: [{ id: opaqueId, enabled: true } as never] }).find(item => item.id === opaqueId)!;
+assert.equal(opaque.name, '插件 · ffffffff');
+assert.equal(opaque.versionLabel, '未记录版本');
+assert.equal(isOpaqueCapabilityId(opaque.id), true);
+assert.equal(isOpaqueCapabilityId('com.himind.delivery'), false);
 console.log('PASS actual-types-policy-source-unknown-type-and-owner-targets');
 
 const plugin = input.plugins[0];

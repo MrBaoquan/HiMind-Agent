@@ -17,6 +17,10 @@ const settingsPage = readFrontend(join('src', 'pages', 'SettingsPage.tsx'));
 const main = readFrontend(join('src', 'main.tsx'));
 const styles = readFrontend('styles.css');
 const uiRs = readFileSync(join(here, '..', '..', 'src', 'app', 'ui.rs'), 'utf8');
+const shell = readFrontend(join('src', 'components', 'Shell.tsx'));
+const workspaceCss = readFrontend(join('src', 'components', 'ProductWorkspace.css'));
+const notificationPanel = readFrontend(join('src', 'components', 'NotificationChannelsPanel.tsx'));
+const connectorPage = readFrontend(join('src', 'pages', 'SettingsPage.tsx'));
 const railModel = model.slice(model.indexOf('export const SETTINGS_RAIL_GROUPS'), model.indexOf('const RAIL_ITEMS'));
 
 // 1. 用户确认的四组十二项；保持唯一身份与每组可管理的规模。
@@ -50,11 +54,11 @@ for (const key of ['remote', 'remote-tools', 'tools', 'skills', 'backup', 'envir
   assert.ok(new RegExp(`'?${key}'?:\\s*\\{`).test(legacy[0]), `旧深链 ${key} 缺少映射`);
 }
 
-// 5. 后端白名单必须覆盖前端的全部 section 与旧键，否则深链在 Rust 侧就被丢掉。
+// 5. 后端白名单必须覆盖前端的全部 section 与旧键，且所有设置入口落在主窗口。
 const legacyOpenSettings = uiRs.match(/pub\(crate\) fn open_settings_window\([\s\S]*?\n\}/);
-assert.ok(legacyOpenSettings && /open_settings_window_at_field\(\s*app,\s*panel,\s*section,\s*tab,\s*ai_tab,\s*None\s*,?\s*\)/.test(legacyOpenSettings[0]), '旧设置窗口入口必须继续委托同一实现');
+assert.ok(legacyOpenSettings && /open_settings_window_at_field\(\s*app,\s*panel,\s*section,\s*tab,\s*ai_tab,\s*None\s*,?\s*\)/.test(legacyOpenSettings[0]), '兼容设置命令继续委托同一实现');
 const openSettings = uiRs.match(/pub\(crate\) fn open_settings_window_at_field\([\s\S]*?\n\}/);
-assert.ok(openSettings, 'src/app/ui.rs 必须提供同一字段定位窗口实现');
+assert.ok(openSettings, 'src/app/ui.rs 必须提供同一字段定位路由实现');
 const allowed = new Set([...openSettings[0].matchAll(/"([a-z-]+)"/g)].map(m => m[1]));
 for (const section of ['appearance', 'accounts', 'channels', 'connectors', 'notifications', 'automation', 'approval', 'general', 'tooling', 'data', 'diagnostics']) {
   assert.ok(allowed.has(section), `后端 section 白名单缺少新键「${section}」`);
@@ -64,7 +68,22 @@ for (const key of ['remote', 'connectors', 'remote-tools', 'tools', 'skills', 'b
 }
 assert.ok(/"tab"/.test(openSettings[0]), '后端要透传 tab，否则页签深链落不到对应板块');
 assert.ok(/"field"/.test(openSettings[0]) && /settings_field_id\(field\)/.test(openSettings[0]), '字段目标必须校验后进入冷启动与已打开窗口共用的payload');
-assert.ok(/inner_size\(980\.0, 720\.0\)/.test(openSettings[0]) && /min_inner_size\(760\.0, 520\.0\)/.test(openSettings[0]), '设置窗口默认 980×720、最小 760×520 的约定不能被改回去');
+assert.ok(/get_webview_window\("main"\)/.test(openSettings[0]) && /emit\("himind:settings-navigate"/.test(openSettings[0]), '设置命令必须将路由发给主窗口');
+assert.ok(/window\.show\(\)/.test(openSettings[0]) && /window\.set_focus\(\)/.test(openSettings[0]), '通过设置命令打开时主窗口必须显示并置前');
+assert.ok(!/get_webview_window\("settings"\)|WebviewWindowBuilder::new\(app,\s*"settings"/.test(uiRs), 'Rust 不得再创建或复用独立设置窗口');
+assert.ok(/__HIMIND_SETTINGS_ROUTE__/.test(uiRs) && /AgentOpenTarget::SettingsAi/.test(uiRs), '冷启动协议深链必须在主窗口初始化时带入设置路由');
+assert.ok(/settingsNavigationRef\.current\(event\.payload\)/.test(main) && /function navigateToSettings/.test(main), '热启动路由事件必须进入主窗口设置导航');
+assert.ok(/<SettingsWorkspace/.test(main) && /settings-main-content/.test(shell), '设置内容必须在主 Shell 工作区内渲染');
+assert.ok(/settings-main-content[\s\S]*?overflow: hidden/.test(workspaceCss), '内嵌设置保持单一内容滚动区');
+assert.ok(/<section ref=\{content\} className="settings-window-content"/.test(rail), '嵌套设置内容使用 section，避免 main landmark 嵌套');
+assert.ok(/approval-timeout-row/.test(settingsPage) && /approval-timeout-row\s*\{[^}]*grid-template-columns/.test(styles), '审批等待时间必须就近分组且使用明确布局');
+assert.ok(!/审批自动通过，待审自动继续；/.test(settingsPage), '审批状态说明不能在策略卡片里重复');
+assert.ok(/notification-subscriptions-card/.test(notificationPanel) && /notification-channels-empty[\s\S]*添加通知连接/.test(notificationPanel), '通知订阅卡片必须有独立紧凑布局和就近恢复入口');
+assert.ok(/\.notification-channels-card\s*\{[^}]*padding:\s*var\(--space-4\)/.test(styles), '通知卡片内容需与卡片边界保留一致内边距');
+assert.ok(connectorPage.includes('onOpenExtensions') && /浏览工作流市场/.test(connectorPage), '工作流连接器空态必须提供市场恢复入口');
+assert.ok(/尚未安装连接器/.test(connectorPage) && !/unity-editor-source/.test(connectorPage.slice(connectorPage.indexOf('data-setting="workflow-connectors"'), connectorPage.indexOf('data-setting="workflow-connectors"') + 2400)), '工作流连接器空态不能重复标题或沿用引擎来源布局');
+assert.ok(/connectorLoadState === 'error'/.test(connectorPage) && /重新读取/.test(connectorPage), '连接器读取失败要与真实空态区分并提供重试');
+assert.ok(/className="remote-access-select"/.test(connectorPage) && /允许当前账号访问本机全部文件/.test(connectorPage), '远程任务完全文件范围需保留完整标签并解释作用范围');
 
 // 6. 左栏可检索：8 条以后用户的词和菜单的词对不上，靠别名而不是把菜单拆回去。
 assert.ok(/type="search"/.test(rail), '设置左栏必须有搜索框');
@@ -170,7 +189,7 @@ const builtinAi = readFrontend(join('src', 'pages', 'BuiltinAiPage.tsx'));
 assert.ok(aiTabs.includes("services: '模型服务'"), '模型服务名称应在路由、页面和搜索中一致');
 assert.ok(aiTabs.includes("routes: '能力路由'"), 'aiConnectionsTabs 必须声明「能力路由」这个页签标签');
 for (const key of ['executors', 'model-services', 'tool-integrations']) assert.ok(railKeys.includes(key));
-assert.ok(/title=\{separateSections \? sectionTitle/.test(aiPage), '设置窗显示当前一级分类名称');
+assert.ok(/title=\{separateSections \? sectionTitle/.test(aiPage), '设置工作区显示当前一级分类名称');
 assert.ok(!/<iframe|startBuiltinAiSession|builtinAiRuntimeInstallationStatus/.test(builtinAi) && /BuiltinAiProjectConversations/.test(builtinAi), '对话页只挂载统一会话，不恢复旧内置工作台');
 assert.ok(!/media\.[a-z]/.test(aiProviders), '用户可见文案里不能出现 media.* 这类内部能力 ID');
 assert.ok(/hasUsableSource/.test(aiTools) && aiTools.includes('由 Agent 提供模型（可选）'), '「模型」接线没有 Agent 来源时说明可选接入');
@@ -196,10 +215,11 @@ assert.ok(/credential-load-error/.test(credentialPanel) && /DiagnosticDetails/.t
 assert.ok(/warningSummary/.test(credentialPanel) && /credential-warning-details/.test(credentialPanel), '来源读取失败默认只展示摘要，技术详情按需展开');
 assert.ok(/\.credential-center-body\s*\{[^}]*padding:\s*12px 14px 14px/.test(styles), '账号与凭据卡片内容必须与标题共用 14px 横向内边距');
 
-// 审批策略的说明条必须与同卡片内的分组使用一致的横向内边距；只有完全放行且授权有效时，
-// 才能提示「所有本机审批自动通过」，否则文案会与实际策略矛盾。
-assert.match(styles, /\.approval-independent-note\s*\{[^}]*padding-inline:\s*14px/, '审批说明必须与审批分组共用 14px 横向内边距');
+// 审批行为根据宿主生效事实显示一次，并与等待时限作为紧凑分组呈现。
 assert.match(settingsPage, /const fullyActive = approvalProfile === 'full_access' && settings\.effective_full_access === true/, '完全放行应读取宿主实际生效状态');
-assert.match(settingsPage, /\{fullyActive \? <div className="security-note compact approval-independent-note">[^\n]+审批自动通过/, '审批自动通过的说明只在完全放行生效时显示');
+assert.match(settingsPage, /\{fullyActive\s*\?\s*<p>本机审批自动通过/, '实际行为应随宿主生效状态切换');
+assert.doesNotMatch(settingsPage, /审批自动通过，待审自动继续；/, '完全放行事实不得在卡片顶部和正文重复展示');
+assert.ok(/approval-timeout-row/.test(settingsPage), '等待时限应与标题/描述在同一设置行内');
+assert.ok(/\.approval-timeout-row\s*\{[^}]*grid-template-columns:\s*minmax\(160px, 1fr\) minmax\(260px, auto\)/.test(styles), '默认视口下等待时限与选项保持横向对齐');
 
 console.log(`settings IA: ${groups.length} 组 / ${totalItems} 条，深链白名单、窄窗折叠、AI 连接约定校验通过`);

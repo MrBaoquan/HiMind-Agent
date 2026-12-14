@@ -16,13 +16,8 @@ type SettingsWindowProps = {
   fieldRequest?: { id: string; revision: number };
 };
 
-/**
- * Low-frequency management surfaces live in a dedicated desktop window so the
- * main window can keep the current conversation and project sidebar.
- * One vertical rail owns every surface and the right pane renders exactly one
- * of them, matching how ChatGPT and other desktop tools structure settings.
- */
-export function SettingsWindow({ activeKey, onSelect, children, fieldRequest }: SettingsWindowProps) {
+/** One settings rail owns the management surfaces inside the main workspace. */
+export function SettingsWorkspace({ activeKey, onSelect, children, fieldRequest }: SettingsWindowProps) {
   useAppTheme();
   const railId = useId();
   const rail = usePanelWidth('himind.settings-rail.width', { initial: 208, min: 168, max: 300, contentMin: 520 });
@@ -72,13 +67,16 @@ export function SettingsWindow({ activeKey, onSelect, children, fieldRequest }: 
       {/* 容器查询要量的是「整列可用宽度」，和主窗口 .main 一样把内边距算进去，
           否则阈值会比主窗口提前约 56px 命中，通用/审批这些页在默认尺寸下就被
           压成竖排。所以内边距挪到里层，外层只负责滚动与容器身份。 */}
-      <main ref={content} className="settings-window-content" aria-label="设置内容">
+      <section ref={content} className="settings-window-content" aria-label="设置内容">
         {lookupNotice ? <p className="settings-locate-status" role="status">{lookupNotice}</p> : null}
         <div className="settings-window-pane">{children}</div>
-      </main>
+      </section>
     </div>
   );
 }
+
+/** Kept for existing UI fixtures and downstream component imports. */
+export const SettingsWindow = SettingsWorkspace;
 
 /**
  * 四组十二项各有稳定身份，但用户脑子里的词还是旧的（SVN、Unity、日志）。

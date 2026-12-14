@@ -36,6 +36,7 @@ export function HelpCenterPage({ source = '', onClearSource, onOpenConversation 
   const [rendering, setRendering] = useState(false);
   const [choosing, setChoosing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [retryingSource, setRetryingSource] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
   const listRef = useRef<HTMLElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -80,6 +81,48 @@ export function HelpCenterPage({ source = '', onClearSource, onOpenConversation 
     setRendered(undefined); setChoosing(false); setNotice(''); setRenderIssue('');
   }
 
+  async function retryHelpSource(sourceId: string) {
+    const revision = catalogRequest.current;
+    setRetryingSource(sourceId);
+    try {
+      const refreshed = await helpApi.search({ query, kind, source: sourceId, limit: 100 });
+      if (revision !== catalogRequest.current) return;
+      if (catalog && refreshed.generation !== catalog.generation) {
+        setRetry(value => value + 1);
+        return;
+      }
+      // The service returns all source issues even for a source-filtered search.
+      // Merge only the requested source or unrelated failures get duplicated.
+      const refreshedIssues = refreshed.issues.filter(item => item.source_id === sourceId);
+      setCatalog(current => {
+        if (!current) return current;
+        const items = new Map(current.items.map(item => [item.id, item]));
+        for (const item of refreshed.items) items.set(item.id, item);
+        return {
+          ...current,
+          items: [...items.values()],
+          total: current.total - current.items.filter(item => item.source_id === sourceId).length
+            + refreshed.total,
+          issues: [
+            ...current.issues.filter(item => item.source_id !== sourceId),
+            ...refreshedIssues,
+          ],
+          next_offset: current.next_offset,
+        };
+      });
+    } catch {
+      if (revision !== catalogRequest.current) return;
+      setCatalog(current => current ? {
+        ...current,
+        issues: current.issues.map(item => item.source_id === sourceId
+          ? { ...item, message: '来源暂时无法读取，请稍后重试。' }
+          : item),
+      } : current);
+    } finally {
+      if (revision === catalogRequest.current) setRetryingSource('');
+    }
+  }
+
   async function generate(event: FormEvent) {
     event.preventDefault();
     if (!detail || rendering) return;
@@ -105,7 +148,7 @@ export function HelpCenterPage({ source = '', onClearSource, onOpenConversation 
     </div>} />
     {issue ? <div role="alert" className="help-issue">{issue}<button type="button" className="btn" onClick={() => setRetry(value => value + 1)}>重新读取</button></div> : null}
     {catalog?.issues.length ? <details className="help-issues"><summary>部分指南未加载（{catalog.issues.length}）</summary>
-      {catalog.issues.map(item => <p key={item.source_id}>{item.source_name}：{item.message}</p>)}
+      {catalog.issues.map(item => <div className="help-source-issue" key={item.source_id}><div><strong>{item.source_name}</strong><span>此来源暂时无法读取指南。</span><details><summary>查看原因</summary><p>{item.message}</p></details></div><button type="button" className="btn" disabled={Boolean(retryingSource)} onClick={() => void retryHelpSource(item.source_id)}>{retryingSource === item.source_id ? '正在读取…' : '重新读取来源'}</button></div>)}
     </details> : null}
     {!catalog && !issue ? <p role="status"><BusyIndicator />正在读取帮助…</p> : null}
     {catalog && !catalog.items.length ? <div className="help-empty" role="status">

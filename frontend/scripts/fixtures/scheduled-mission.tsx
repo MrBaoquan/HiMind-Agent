@@ -9,6 +9,14 @@ const plans: Schedule[] = [];
 const occurrences: MissionScheduleOccurrence[] = [];
 const requests: string[] = [];
 const query = new URLSearchParams(location.search);
+if (query.has('missing-workflow')) {
+  plans.push({ id: 'fixture-missing-workflow-plan', name: '已有工作流计划', kind: 'workflow', target_id: 'workflow-removed-from-catalog', input: {}, cron: '0 9 * * *', enabled: true, created_at: '1000', updated_at: '1000', next_run_at: '2000', last_run_at: '', last_run_id: '', last_status: '', last_error: '' });
+  sessionStorage.setItem('fixture-schedule-writes', '0');
+  sessionStorage.setItem('fixture-workflow-reloads', '0');
+}
+if (query.has('failure-presentation')) {
+  plans.push({ id: 'failure-plan', name: 'AI 工作流计划', kind: 'workflow', target_id: 'fixture-workflow', input: {}, cron: '0 9 * * *', enabled: true, created_at: '1000', updated_at: '1000', next_run_at: '2000', last_run_at: '1500', last_run_id: 'failed-run', last_status: 'failed', last_error: 'AI Service rejected inference (HTTP 401)' });
+}
 if (query.has('ui-polish')) {
   plans.push({
     id: 'fixture-schedule', name: '开源热榜日报 · ' + '长中文标题'.repeat(10), kind: 'workflow', target_id: 'fixture-workflow',
@@ -60,9 +68,9 @@ if (query.has('legacy-contract')) {
 createRoot(document.getElementById('root')!).render(
   <div className="app-shell"><main className="main-content">
     <SchedulesPage
-      snapshot={null}
+      snapshot={query.has('missing-workflow') ? { workflows: [], runs: [], library_issues: [] } as unknown as WorkflowCenterSnapshot : null}
       skills={[]}
-      onRefreshWorkflows={() => undefined}
+      onRefreshWorkflows={() => { if (query.has('missing-workflow')) sessionStorage.setItem('fixture-workflow-reloads', String(Number(sessionStorage.getItem('fixture-workflow-reloads')) + 1)); }}
       onLoadSchedules={async () => {
         if (query.has('store-error')) throw new Error('定时计划文件损坏，调度已暂停。');
         return { schedules: [...plans], target_kinds: ['workflow', 'skill', 'mission'], now: '1000', store_path: 'fixture', timezone: '+0800' };
@@ -72,6 +80,7 @@ createRoot(document.getElementById('root')!).render(
         return { projects: query.has('empty') ? [] : [{ id: 'project', name: '测试项目' }], tree: [], workspaces: [{ id: 'workspace', project_id: 'project', path: 'C:/fixture/HiMind-Agent', role: 'root', source: 'fixture', confidence: 'verified', created_at: '1000' }], updated_at: '1000' };
       }}
       onSaveSchedule={async input => {
+        if (query.has('missing-workflow')) sessionStorage.setItem('fixture-schedule-writes', String(Number(sessionStorage.getItem('fixture-schedule-writes')) + 1));
         if (query.has('legacy-plan')) {
           const old = plans[0];
           const sameInput = JSON.stringify(input.input) === JSON.stringify(old.input);

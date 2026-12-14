@@ -24,6 +24,14 @@ const base: HelpDetail = {
 const blocked: HelpDetail = { ...base, id: 'help:fixture:blocked', local_id: 'blocked', title: '处理不可用插件', status: 'blocked', blocked_reasons: ['插件未启用'] };
 const topic: HelpDetail = { ...base, id: 'help:core:manual', local_id: 'manual', kind: 'topic', title: '开始使用', source_id: 'core', source_name: 'HiMind Agent', status: 'readable', arguments_schema: { type: 'object', properties: {} } };
 const later = { ...base, id: 'help:fixture:later', local_id: 'later', title: '不应混入搜索的后续条目' };
+const sourceIssues = Array.from({ length: 25 }, (_, index) => {
+  const sourceId = index === 0 ? 'broken' : `broken-${index}`;
+  return {
+    source_id: sourceId,
+    source_name: index === 0 ? '损坏指南' : `损坏来源 ${index}`,
+    message: index === 0 ? '目录无效' : `目录无效：${sourceId}`,
+  };
+});
 const extensionTask: HelpDetail = { ...base, id: 'help:plugin:extension-authoring', local_id: 'extension-authoring',
   source_state: 'development',
   subject_kind: 'plugin', package_sha256: 'a'.repeat(64), capability_refs: ['extension.authoring.preflight'],
@@ -35,6 +43,7 @@ const entries = (['extension-task', 'extension-workspace-invalid', 'extension-wo
 } : item);
 const calls: Array<{ name: string; input?: unknown }> = [];
 let searchFailed = false;
+let sourceRetries = 0;
 let detailFailed = false;
 let delayRender = false;
 let releaseRender: (() => void) | undefined;
@@ -45,13 +54,17 @@ Object.assign(window, { helpFixture: {
 } });
 helpApi.search = async input => {
   calls.push({ name: 'search', input });
+  if (mode === 'source-issue' && input.source === 'broken') {
+    sourceRetries += 1;
+    if (sourceRetries > 1) return { schema_version: 1, generation: 'same', items: [{ ...base, id: 'help:broken:recovered', local_id: 'recovered', title: '恢复读取的指南', source_id: 'broken', source_name: '损坏指南' }], total: 1, next_offset: null, issues: [] };
+  }
   if (mode === 'search-error' && !searchFailed) { searchFailed = true; throw new Error('fixture'); }
   if (mode === 'loading') await new Promise(resolve => setTimeout(resolve, 500));
   if (input.offset) { await new Promise<void>(resolve => { releaseMore = resolve; }); return { schema_version: 1, generation: 'same', items: [later], total: 3, next_offset: null, issues: [] }; }
   const items = entries.filter(item => item.kind === input.kind && (!input.source || item.source_id === input.source)
     && (!input.query || item.title.includes(input.query)));
   return { schema_version: 1, generation: 'same', items, total: items.length, next_offset: mode === 'pagination' && !input.query ? 100 : null,
-    issues: mode === 'source-issue' ? [{ source_id: 'broken', source_name: '损坏指南', message: '目录无效' }] : [] };
+    issues: mode === 'source-issue' ? sourceIssues : [] };
 };
 helpApi.get = async id => {
   if (mode === 'detail-error' && !detailFailed) { detailFailed = true; throw new Error('fixture'); }

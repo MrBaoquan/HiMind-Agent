@@ -118,6 +118,9 @@
 .region-content-heading h2 > small { margin-inline-start: 8px; color: var(--text-muted); font-size: 11px; font-weight: 400; }
 .region-content-heading .btn { font-size: 12px; min-height: 30px; }
 .plugin-application-detail { min-width: 0; width: min(100%, 640px); box-sizing: border-box; padding: clamp(16px,4vw,48px); overflow: auto; }
+.plugin-application-empty { max-width: 420px; display: grid; justify-items: start; gap: 6px; padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface); }
+.plugin-application-empty strong { color: var(--text); font-size: 13px; font-weight: 600; }
+.plugin-application-empty span { color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .plugin-application-detail-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-block-end: 16px; }
 .plugin-application-detail-icon { display: inline-grid; place-items: center; width: 48px; height: 48px; border-radius: var(--radius-panel); color: var(--text-muted); background: var(--neutral-soft); }
 .plugin-application-detail p { color: var(--text-muted); font-size: 13px; }

@@ -92,6 +92,27 @@ try {
   await original.locator('summary').getByText('low · medium', { exact: true }).waitFor();
   for (const level of ['low','medium','high','xhigh','max','ultra']) await effort(level).check();
   await preferred.selectOption('xhigh');
+  await page.setViewportSize({ width: 390, height: 520 });
+  const modelAnchor = await dialog().locator('.modal-body').evaluate(body => {
+    const title = body.querySelector('[data-model-id="gpt-4.1"] .ai-model-title');
+    const before = title.getBoundingClientRect();
+    body.scrollTop += before.top - body.getBoundingClientRect().top + 24;
+    const after = title.getBoundingClientRect();
+    const bodyBox = body.getBoundingClientRect();
+    const list = body.querySelector('.ai-model-list');
+    return {
+      title: { top: after.top, bottom: after.bottom, text: title.textContent },
+      body: { top: bodyBox.top, bottom: bodyBox.bottom, scrollHeight: body.scrollHeight, clientHeight: body.clientHeight, scrollTop: body.scrollTop, overflowY: getComputedStyle(body).overflowY },
+      list: { overflowY: getComputedStyle(list).overflowY, scrollHeight: list.scrollHeight, clientHeight: list.clientHeight },
+    };
+  });
+  assert.ok(modelAnchor.title.top >= modelAnchor.body.top - 1 && modelAnchor.title.bottom <= modelAnchor.body.bottom, JSON.stringify(modelAnchor));
+  assert.match(modelAnchor.title.text, /gpt-4\.1/);
+  assert.equal(modelAnchor.body.overflowY, 'auto');
+  assert.equal(modelAnchor.list.overflowY, 'visible');
+  assert.ok(await dialog().getByRole('button', { name: '保存服务', exact: true }).isVisible());
+  await page.screenshot({ path: resolve(evidence, 'model-row-anchor-390x520.png') });
+  passed.push('narrow model catalog keeps the current model label visible in its single scroll region');
   await preferred.scrollIntoViewIfNeeded();
   for (const width of [390, 1000]) {
     await page.setViewportSize({ width, height: 1000 });

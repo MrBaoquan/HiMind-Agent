@@ -40,7 +40,7 @@ function connectorAvailabilityLabel(availability: string) {
 
 const APPROVAL_PROFILE_OPTIONS = [
   { value: 'standard', label: '标准（默认）', description: '可信区日常开发自动执行；新影响确认后复用授权', icon: ShieldCheck },
-  { value: 'full_access', label: '完全放行', description: '本机审批自动通过，待审自动继续', icon: UnlockKeyhole },
+  { value: 'full_access', label: '完全放行', description: '本机审批自动通过，待审自动继续', icon: UnlockKeyhole, tone: 'danger' },
 ] satisfies ChoiceOption[];
 
 const APPROVAL_NOTIFICATION_OPTIONS = [
@@ -82,6 +82,7 @@ export function SettingsPage({
   onProbeWorkbenchConnection,
   onAuthorizeWorkbenchConnection,
   onOpenAiServices,
+  onOpenExtensions,
   onRemoteExecutionChange,
   onRemoteClientsChange,
   onApprovalProfileChange,
@@ -144,6 +145,7 @@ export function SettingsPage({
   onProbeWorkbenchConnection: (apiBase: string) => Promise<WorkbenchProbe>;
   onAuthorizeWorkbenchConnection: (connection: WorkbenchConnection) => void;
   onOpenAiServices: () => void;
+  onOpenExtensions?: () => void;
   onRemoteExecutionChange: (settings: RemoteExecutionSettings, fullAccessConfirmed?: boolean) => void;
   onRemoteClientsChange: (overview: RemoteClientOverview) => void;
   onApprovalProfileChange: (profile: string, confirmed?: boolean, durationSeconds?: number) => void;
@@ -183,6 +185,7 @@ export function SettingsPage({
   const route = settingsRoute({ section: requestedSection, tab: requestedTab });
   const section = route.section, tab = route.tab;
   const [connectorStates, setConnectorStates] = useState<ConnectorStateItem[]>([]);
+  const [connectorLoadState, setConnectorLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [connectorBusy, setConnectorBusy] = useState('');
   const [githubAccount, setGithubAccount] = useState<GithubAccountStatus | null>(null);
   const [githubToken, setGithubToken] = useState('');
@@ -204,10 +207,15 @@ export function SettingsPage({
   const [pendingBackupRestore, setPendingBackupRestore] = useState(false);
   const refreshConnectors = async () => {
     setConnectorFeedback('');
+    setConnectorLoadState('loading');
     try {
       setConnectorStates(await agentApi.connectorStates());
+      setConnectorLoadState('ready');
+      return true;
     } catch {
       setConnectorFeedback('暂时无法读取连接器状态');
+      setConnectorLoadState('error');
+      return false;
     }
   };
   const refreshGithubAccount = async () => {
@@ -336,8 +344,9 @@ export function SettingsPage({
       else if (action === 'disable') await agentApi.setConnectorEnabled(connectorId, false);
       else if (action === 'revoke') await agentApi.revokeConnector(connectorId, 'revoked from Agent settings');
       else await agentApi.restoreConnector(connectorId);
-      await refreshConnectors();
-      setConnectorFeedback(action === 'revoke' ? '连接器已撤销，相关本地凭据已清理' : '连接器状态已更新');
+      const refreshed = await refreshConnectors();
+      if (!refreshed) setConnectorFeedback('连接器操作已保存，状态列表刷新失败，请重试');
+      else setConnectorFeedback(action === 'revoke' ? '连接器已撤销，相关本地凭据已清理' : '连接器状态已更新');
     } catch (error) {
       setConnectorFeedback(error instanceof Error ? error.message : '连接器操作失败');
     } finally {
@@ -393,13 +402,13 @@ export function SettingsPage({
       .catch(() => { if (!cancelled) setEngineInstallations([]); });
     return () => { cancelled = true; };
   }, [section, tab]);
-  // GitHub 授权状态只在账号页出现时才读取，避免设置窗口打开就产生额外 IPC。
+  // GitHub 授权状态只在账号页出现时读取，避免设置工作区初次打开就产生额外 IPC。
   useEffect(() => {
     if (section !== 'accounts') return;
     void refreshGithubAccount();
   }, [section]);
   // 设备流：拿到 user_code 后按 GitHub 给的间隔轮询，直到用户授权、拒绝或超时。
-  // 取消切换小节就停止轮询，避免关掉设置窗口后还在后台打点。
+  // 离开账号页时停止设备授权轮询。
   useEffect(() => {
     if (section !== 'accounts' || !githubDevice) return;
     let cancelled = false;
@@ -676,8 +685,8 @@ export function SettingsPage({
               <div className="card-header"><span>远程任务</span><Pill kind={remoteExecutionSettings.enabled ? 'success' : 'neutral'}>{remoteExecutionSettings.enabled ? '已启用' : '已关闭'}</Pill></div>
               <div className="card-body setting-list">
                 <SettingRow title="接受远程任务" anchor="remote-accept" description="只接收当前 HiMind 账号发给这台电脑的任务"><label className="toggle"><input type="checkbox" checked={remoteExecutionSettings.enabled} onChange={event => updateRemoteExecution({ enabled: event.target.checked })} /><span className="slider"></span></label></SettingRow>
-                <SettingRow title="远程任务访问范围" anchor="remote-access" description={remoteExecutionSettings.enabled ? '限制可访问的文件范围；不改审批设置' : '启用远程任务后生效'}>
-                  <select aria-label="远程任务访问范围" disabled={!remoteExecutionSettings.enabled} value={remoteExecutionSettings.access_mode} onChange={event => updateRemoteExecution({ access_mode: event.target.value as RemoteExecutionSettings['access_mode'] })}>
+              <SettingRow title="远程任务访问范围" anchor="remote-access" description={!remoteExecutionSettings.enabled ? '启用远程任务后生效' : remoteExecutionSettings.access_mode === 'full_access' ? '允许当前账号访问本机全部文件；仅远程任务生效' : '限制可访问的文件范围；不改审批设置'}>
+                  <select className="remote-access-select" aria-label="远程任务访问范围" disabled={!remoteExecutionSettings.enabled} value={remoteExecutionSettings.access_mode} onChange={event => updateRemoteExecution({ access_mode: event.target.value as RemoteExecutionSettings['access_mode'] })}>
                     <option value="exhibit_linked">仅限项目目录（推荐）</option>
                     <option value="full_access">允许访问本机全部文件（高风险）</option>
                   </select>
@@ -700,13 +709,12 @@ export function SettingsPage({
               <div className="card-header">本机提醒</div>
               <div className="card-body"><ChoiceGroup className="approval-notification-options" label="审批提醒方式" value={settings?.notification_mode || 'popup'} options={APPROVAL_NOTIFICATION_OPTIONS} onChange={onApprovalNotificationModeChange} /><p className="field-hint">提醒方式不影响待处理数量。</p></div>
             </section>
-            <div data-setting="notification-subscriptions"><NotificationChannelsPanel mode="subscriptions" draft={notificationDraft} onDraftChange={setNotificationDraft} onOpenConnections={() => onNavigateSection?.('channels', 'outbound')} /></div>
+            <NotificationChannelsPanel mode="subscriptions" draft={notificationDraft} onDraftChange={setNotificationDraft} onOpenConnections={() => onNavigateSection?.('channels', 'outbound')} />
           </> : null}
           {section === 'approval' ? <section className="card settings-section approval-settings-card">
             <div className="card-header"><span>当前策略</span><Pill kind={fullyActive ? 'warn' : 'success'}>{fullyActive ? '完全放行 · 生效中' : '标准 · 生效中'}</Pill></div>
             <div className="approval-settings-body">
               <p className="approval-scope-summary">当前实例：{settings.instance_id || '读取中'}。本机保存设置与记录；其他执行器自行校验权限。</p>
-              {fullyActive ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>审批自动通过，待审自动继续；文件、签名和权限仍校验。</span></div> : null}
               <div className="approval-settings-group" data-setting="approval-profile">
                 <div className="approval-group-heading"><strong>本机操作策略</strong><span>范围授权与业务签批独立保存</span></div>
                 <ChoiceGroup className="approval-profile-grid" label="操作审批确认程度" value={approvalProfile} options={APPROVAL_PROFILE_OPTIONS} onChange={changeApprovalProfile} />
@@ -714,12 +722,17 @@ export function SettingsPage({
                 {approvalProfile === 'full_access' ? <button type="button" className="btn" onClick={() => onApprovalProfileChange('standard', false)}>恢复标准</button> : null}
               </div>
               <div className="approval-settings-group" data-setting="approval-effective">
-                <div className="approval-group-heading"><strong>当前实际行为</strong><span>{fullyActive ? '全部本机审核自动通过' : '新影响在现有授权未覆盖时确认一次'}</span></div>
-                <p>可信工作区内开发并保存候选；安装和发布按授权范围执行。</p>
+                <div className="approval-group-heading"><strong>当前实际行为</strong></div>
+                {fullyActive
+                  ? <p>本机审批自动通过；文件与权限仍校验，安装和发布按授权范围执行。</p>
+                  : <p>可信工作区内开发并保存候选；超出已有授权的新影响需确认。</p>}
                 <p>业务签批仍须本人在指定入口办理。</p>
               </div>
-              <div className="settings-scope-links"><span>提醒方式不改变审批策略。</span>{onNavigateSection ? <button type="button" className="btn btn-quiet" onClick={() => onNavigateSection('notifications')}>管理通知</button> : null}</div>
-              <SettingRow title="等待确认时间" anchor="approval-timeout" description="到期未处理时停止本次操作"><ChoiceGroup label="审批等待时间" value={String(settings.timeout_seconds)} options={[{value:'30',label:'30 秒'},{value:'60',label:'1 分钟'},{value:'120',label:'2 分钟'}]} onChange={value => onTimeoutChange(Number(value))} /></SettingRow>
+              <div className="approval-follow-up"><span>提醒方式不改变审批策略。</span>{onNavigateSection ? <button type="button" className="btn btn-quiet" onClick={() => onNavigateSection('notifications')}>管理通知</button> : null}</div>
+              <div className="approval-timeout-row" data-setting="approval-timeout">
+                <div><strong>等待确认时间</strong><span>到期未处理时停止本次操作</span></div>
+                <ChoiceGroup className="approval-timeout-options" label="审批等待时间" value={String(settings.timeout_seconds)} options={[{value:'30',label:'30 秒'},{value:'60',label:'1 分钟'},{value:'120',label:'2 分钟'}]} onChange={value => onTimeoutChange(Number(value))} />
+              </div>
             </div>
           </section> : null}
 
@@ -851,10 +864,12 @@ export function SettingsPage({
           {section === 'connectors' ? <section className="card settings-section" data-setting="workflow-connectors">
             <div className="card-header">
               <span>工作流连接器</span>
-              <Pill kind={connectorStates.some(item => item.revoked || !item.enabled) ? 'warn' : connectorStates.length ? 'success' : 'neutral'}>{connectorStates.length}</Pill>
+              <Pill kind={connectorLoadState === 'error' ? 'warn' : connectorStates.some(item => item.revoked || !item.enabled) ? 'warn' : connectorStates.length ? 'success' : 'neutral'}>{connectorLoadState === 'loading' ? '读取中' : connectorLoadState === 'error' ? '读取失败' : connectorStates.length ? `${connectorStates.length} 个` : '暂无'}</Pill>
             </div>
             <div className="card-body setting-list">
-              {connectorStates.length ? connectorStates.map(connector => (
+              {connectorLoadState === 'loading' ? <div className="workflow-connectors-message" role="status"><BusyIndicator size={14} />正在读取连接器状态</div>
+              : connectorLoadState === 'error' ? <div className="workflow-connectors-message error" role="alert"><span>连接器状态读取失败。请重试后查看本机状态。</span><button type="button" className="btn" onClick={() => void refreshConnectors()}>重新读取</button></div>
+              : connectorStates.length ? connectorStates.map(connector => (
                 <div key={connector.id} className="account-row">
                   <div className="account-icon"><PlugZap size={17} /></div>
                   <div>
@@ -868,7 +883,10 @@ export function SettingsPage({
                     {connector.revoked ? <button className="btn" disabled={Boolean(connectorBusy)} onClick={() => void updateConnector(connector.id, 'restore')}>恢复</button> : <button className="btn btn-danger-quiet" disabled={Boolean(connectorBusy)} onClick={() => { void confirm({ title: `撤销连接器「${connector.name}」？`, description: '本地保存的连接器凭据会被删除，需要重新授权才能再用。', confirmText: '撤销' }).then(accepted => { if (accepted) void updateConnector(connector.id, 'revoke'); }); }}>撤销</button>}
                   </div>
                 </div>
-              )) : <div className="unity-editor-source"><div><span>工作流连接器</span><strong>暂无已安装工作流连接器</strong></div><small>安装带有连接器的工作流后会显示在这里。</small></div>}
+              )) : <div className="workflow-connectors-empty">
+                <div><strong>尚未安装连接器</strong><span>安装包含连接器的工作流后，这里会显示它的状态和本地凭据。</span></div>
+                {onOpenExtensions ? <button type="button" className="btn" onClick={onOpenExtensions}>浏览工作流市场</button> : null}
+              </div>}
               {connectorFeedback ? <div className="inline-feedback visible" role="status">{connectorFeedback}</div> : null}
             </div>
           </section> : null}
@@ -1286,6 +1304,7 @@ type ChoiceOption = {
   label: string;
   description?: string;
   icon?: typeof ShieldCheck;
+  tone?: 'danger';
   disabled?: boolean;
 };
 
@@ -1302,7 +1321,7 @@ function ChoiceGroup({ className = '', label, value, options, onChange }: {
         const Icon = option.icon;
         const active = option.value === value;
         return (
-          <button key={option.value} type="button" role="radio" aria-checked={active} className={active ? 'active' : ''} disabled={option.disabled} onClick={() => onChange(option.value)}>
+          <button key={option.value} type="button" role="radio" aria-checked={active} data-tone={option.tone} className={`${active ? 'active' : ''}${option.tone ? ` tone-${option.tone}` : ''}`} disabled={option.disabled} onClick={() => onChange(option.value)}>
             {Icon ? <Icon size={16} /> : null}
             <span><strong>{option.label}</strong>{option.description ? <small>{option.description}</small> : null}</span>
           </button>
