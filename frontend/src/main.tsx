@@ -1,3 +1,4 @@
+import './desktopBootstrap';
 import type { WorkflowSubmissionStatus } from './services/agentApi';
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';

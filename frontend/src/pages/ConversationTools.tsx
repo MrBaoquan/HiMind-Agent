@@ -1,11 +1,11 @@
 
-import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { BookOpen, Link2, RotateCw, X } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Link2, RotateCw, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { ExtensionSearch, matchesExtensionSearch } from '../components/ExtensionSearch';
 import { agentApi } from '../services/agentApi';
 import { managedSessions, type ManagedConversationTools, type ManagedMcpProbe } from '../services/managedSessions';
+import { ConversationDetailsPopover } from './ConversationDetailsPopover';
 
 const skillDiscovery = {
   discovered: 'Codex 已发现', missing: 'Codex 尚未发现', unknown: '待确认', disabled: '已禁用',
@@ -16,18 +16,18 @@ const connection: Record<string, string> = {
   failed: '连接失败', cancelled: '已取消', disabled: '已禁用', unknown: '待确认',
 };
 
-export function ConversationTools({ sessionId, onManageSkills }: { sessionId: string; onManageSkills?: () => void }) {
-  const details = useRef<HTMLDetailsElement>(null);
+export function ConversationTools({ sessionId, anchor, onClose, onDismiss, onManageSkills }: {
+  sessionId: string; anchor: HTMLElement; onClose: () => void; onDismiss: () => void; onManageSkills?: () => void;
+}) {
   const revision = useRef(0);
-  const focus = useRef<HTMLElement>(null);
   const panel = useRef<HTMLElement>(null);
+  const title = useId();
   const [report, setReport] = useState<ManagedConversationTools>();
   const [tab, setTab] = useState<'skills' | 'tools'>('skills');
   const [loading, setLoading] = useState(false);
   const [warning, setWarning] = useState('');
   const [target, setTarget] = useState('');
   const [query, setQuery] = useState('');
-  const [open, setOpen] = useState(false);
   const [probes, setProbes] = useState<Record<string, ManagedMcpProbe>>({});
   const [checking, setChecking] = useState('');
   const downstream = report?.downstream ?? [];
@@ -46,28 +46,10 @@ export function ConversationTools({ sessionId, onManageSkills }: { sessionId: st
     .sort((left, right) => Number(failed.has(right.id)) - Number(failed.has(left.id)));
 
   useEffect(() => {
-    if (open) panel.current?.querySelector('input')?.focus({ preventScroll: true });
-  }, [open]);
-
-  useEffect(() => {
-    const dismiss = (event: PointerEvent) => {
-      if (event.target instanceof Node && !details.current?.contains(event.target) && !panel.current?.contains(event.target) && details.current) {
-        details.current.open = false;
-        setOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', dismiss, true);
-    return () => {
-      revision.current += 1;
-      document.removeEventListener('pointerdown', dismiss, true);
-    };
-  }, []);
-
-  function close() {
-    if (details.current) details.current.open = false;
-    setOpen(false);
-    focus.current?.focus({ preventScroll: true });
-  }
+    panel.current?.querySelector('input')?.focus({ preventScroll: true });
+    void read();
+    return () => { revision.current += 1; };
+  }, [sessionId]);
 
   async function read() {
     const request = ++revision.current;
@@ -102,7 +84,7 @@ export function ConversationTools({ sessionId, onManageSkills }: { sessionId: st
 
   function openSettings(view: 'skills' | 'tools') {
     if (view === 'skills' && onManageSkills) {
-      close();
+      onClose();
       onManageSkills();
       return;
     }
@@ -118,24 +100,13 @@ export function ConversationTools({ sessionId, onManageSkills }: { sessionId: st
     {row.enabled ? <button className="btn" type="button" disabled={Boolean(checking)} onClick={() => void probe(row.id)}>{checking === row.id ? '正在检查' : '检查连接'}</button> : null}
   </article>;
 
-  return <details ref={details} className="conversation-tools" onToggle={event => {
-    setOpen(event.currentTarget.open);
-    if (event.currentTarget.open) void read();
-  }} onKeyDown={event => {
-    if (event.key !== 'Escape' || event.nativeEvent.isComposing || !details.current?.open) return;
-    event.stopPropagation();
-    event.preventDefault();
-    close();
-  }}>
-    <summary ref={focus} className="btn btn-icon" aria-label="技能与工具" aria-description={pending ? `${pending} 项待处理` : undefined} title="技能与工具">
-      <BookOpen size={16} aria-hidden="true" />
-      {pending ? <span className="conversation-tools-badge" aria-hidden="true">{Math.min(99, pending)}</span> : null}
-    </summary>
-    {open ? createPortal(<section className="conversation-tools-panel" ref={panel} aria-label="技能与工具详情">
+  return <ConversationDetailsPopover className="conversation-tools-popover" anchor={anchor} titleId={title} onClose={onClose} onDismiss={onDismiss}>
+    <section className="conversation-tools-panel" ref={panel} aria-label="技能与工具详情">
       <header>
-        <strong>技能与工具</strong>
+        <strong id={title}>技能与工具</strong>
+        <span className="conversation-tools-pending" role="status">{pending ? `${pending} 项待处理` : ''}</span>
         <button className="btn btn-icon" type="button" aria-label="重新核对" title="重新核对" disabled={loading || Boolean(checking)} onClick={() => void read()}><RotateCw size={14} aria-hidden="true" /></button>
-        <button className="btn btn-icon" type="button" aria-label="关闭技能与工具" onClick={close}><X size={14} aria-hidden="true" /></button>
+        <button className="btn btn-icon" type="button" aria-label="关闭技能与工具" onClick={onClose}><X size={14} aria-hidden="true" /></button>
       </header>
       {report ? <div className="conversation-tools-scope">
         <span>Codex{report.executor?.version ? ` · ${report.executor.version}` : ''}{report.executor?.instance ? ` · ${report.executor.instance}` : ''}</span>
@@ -180,7 +151,7 @@ export function ConversationTools({ sessionId, onManageSkills }: { sessionId: st
       </> : null}
       </div>
       <footer><button className="btn btn-quiet" type="button" onClick={() => openSettings(tab)}>{tab === 'skills' ? '管理技能' : '打开连接管理'}</button></footer>
-    </section>, document.body) : null}
-  </details>;
+    </section>
+  </ConversationDetailsPopover>;
 }
 

@@ -13,6 +13,7 @@ const paths=['src/components/Shell.tsx','src/components/ConversationShell.css','
 const hashes=()=>Object.fromEntries(paths.map(path=>[path,createHash('sha256').update(readFileSync(resolve(root,path))).digest('hex')]));
 paths.push('src/pages/ConversationHistoryDirectory.tsx', 'src/pages/useConversationIntentPrefetch.ts');
 paths.push('src/pages/ConversationTurnNavigator.tsx', 'src/pages/ConversationTurnNavigator.css', 'src/pages/conversationTiming.ts', 'src/pages/ConversationActivity.tsx', 'src/pages/ManagedConversationTimeline.tsx', 'src/pages/ManagedConversationTimeline.css');
+paths.push('src/pages/ConversationOverview.tsx','src/pages/ConversationOverview.css','src/pages/overviewResults.ts');
 const before=hashes(),checks=[],geometry=[],errors=[],started=Date.now();
 const server=await createServer({root,configFile:false,cacheDir:runtime.cache,plugins:[react()],server:{host:'127.0.0.1',port:0,hmr:false}});await server.listen();
 const browser=await chromium.launch({headless:true,channel:'msedge'}),context=await browser.newContext({viewport:{width:1440,height:1030},reducedMotion:'reduce'}),page=await context.newPage();
@@ -26,6 +27,82 @@ const readingAnchor=()=>log.evaluate(node=>{const top=node.getBoundingClientRect
 const openDetails=async()=>{await page.getByRole('button',{name:'会话操作',exact:true}).click();await page.getByRole('menuitem',{name:'会话详情',exact:true}).click();await page.getByRole('dialog',{name:'会话详情',exact:true}).waitFor();};
 try{
  await page.goto(url,{timeout:120000,waitUntil:'domcontentloaded'});await message.waitFor();await log.locator('[data-sequence]').first().waitFor();
+ const headerActions=page.getByRole('group',{name:'会话快捷操作',exact:true});
+ const headerButtons=headerActions.getByRole('button');
+ assert.equal(await headerButtons.first().getAttribute('aria-label'),'会话操作');
+ assert.equal(await headerButtons.last().getAttribute('aria-label'),'打开右侧栏');
+ assert.equal(await headerButtons.count(),2);
+ await headerButtons.first().click();
+ await page.getByRole('menuitem',{name:'导出对话…',exact:true}).click();
+ await page.keyboard.press('ArrowLeft');
+ await page.getByRole('menuitem',{name:'导出对话…',exact:true}).waitFor();
+ await page.keyboard.press('Escape');
+ assert.equal(await headerButtons.first().evaluate(node=>node===document.activeElement),true);
+ const manage=page.getByRole('button',{name:'管理会话',exact:true});
+ await manage.click();await page.getByRole('menuitem',{name:'重命名',exact:true}).click();
+ const titleEdit=page.getByRole('textbox',{name:'会话标题',exact:true});
+ const originalTitle=await titleEdit.inputValue();
+ await titleEdit.fill('取消测试的临时标题');await titleEdit.press('Escape');
+ await page.locator('.conversation-reading-header').getByRole('heading',{name:originalTitle,exact:true}).waitFor();
+ assert.equal(await page.getByRole('dialog',{name:'重命名对话',exact:true}).count(),0);
+ await page.locator('.conversation-reading-header').getByRole('heading',{name:originalTitle,exact:true}).press('F2');
+ await titleEdit.fill('复核发布前检查');await titleEdit.press('Enter');
+ const renamed=page.locator('.conversation-reading-header').getByRole('heading',{name:'复核发布前检查',exact:true});
+ await renamed.waitFor();await renamed.press('F2');await titleEdit.fill(originalTitle);await titleEdit.press('Enter');
+ await page.locator('.conversation-reading-header').getByRole('heading',{name:originalTitle,exact:true}).waitFor();
+ await headerButtons.first().click();await shot('compact-header-actions');await page.keyboard.press('Escape');
+ checks.push('compact header separates management and navigation with nested export and inline rename');
+ const reviewPage=await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce',colorScheme:'light'});
+ reviewPage.on('pageerror',error=>errors.push(error.message));
+ await reviewPage.goto(url.split('&reading-polish')[0]);
+ const actions=reviewPage.getByRole('group',{name:'会话快捷操作',exact:true});
+ const changeButton=actions.getByRole('button',{name:'查看变更',exact:true});
+ await changeButton.waitFor();
+ const buttons=actions.getByRole('button');
+ const appearance=()=>buttons.evaluateAll(items=>items.map(node=>{
+   const style=getComputedStyle(node),rect=node.getBoundingClientRect();
+   return {name:node.getAttribute('aria-label'),width:rect.width,height:rect.height,radius:style.borderRadius,
+     background:style.backgroundColor,border:style.borderColor,shadow:style.boxShadow};
+ }));
+ const idle=await appearance(),clear='rgba(0, 0, 0, 0)';
+ assert.deepEqual(idle.map(item=>item.name),['会话操作','查看变更','隐藏会话速览','打开右侧栏']);
+ assert.ok(idle.every(item=>item.width===28 && item.height===28 && item.radius==='50%' &&
+   item.background===clear && item.border===clear && item.shadow==='none'),JSON.stringify(idle));
+ const clip={x:1440-346,y:(await rect(reviewPage.locator('.conversation-reading-header'))).y,width:346,height:82};
+ await reviewPage.screenshot({path:resolve(runtime.directory,'header-idle.png'),clip,animations:'disabled'});
+ await changeButton.hover();
+ await reviewPage.screenshot({path:resolve(runtime.directory,'header-hover.png'),clip,animations:'disabled'});
+ await changeButton.click();
+ await reviewPage.getByRole('tab',{name:'变更',exact:true}).waitFor();
+ await reviewPage.mouse.move(0,0);
+ await reviewPage.screenshot({path:resolve(runtime.directory,'header-review.png'),animations:'disabled'});
+ const opened=await appearance();
+ assert.deepEqual(opened.map(item=>item.background!==clear),[false,true,false,false]);
+ geometry.push({header:{idle,opened}});
+ await actions.locator('.conversation-result-toggle').click();await reviewPage.getByRole('tab',{name:'变更',exact:true}).waitFor({state:'hidden'});
+ const toggle=actions.locator('.overview-toggle'), island=reviewPage.locator('.conversation-overview');
+ for (const [width,height,layout] of [[1440,900,'shift'],[1800,900,'gutter'],[360,680,'overlay']]) {
+   await reviewPage.setViewportSize({width,height});
+   if(layout==='overlay') { await island.waitFor({state:'hidden'});await toggle.press('Enter'); }
+   await reviewPage.locator(`.conversation-overview[data-layout="${layout}"]`).waitFor();
+   const box=await rect(island), text=await rect(reviewPage.locator('.workspace-conversation-transcript')), composer=await rect(reviewPage.locator('.workspace-conversation-compose'));
+   geometry.push({layout,width,box,text,composer});
+   assert.ok(box.x>=0 && box.right<=width && box.bottom<=height,JSON.stringify(box));
+   if(layout!=='overlay') assert.ok(text.right<=box.x && composer.right<=box.x,JSON.stringify({text,composer,box}));
+   await reviewPage.screenshot({path:resolve(runtime.directory,`overview-${layout}.png`),animations:'disabled'});
+ }
+ await reviewPage.keyboard.press('Escape');await island.waitFor({state:'hidden'});
+ assert.ok(await toggle.evaluate(node=>node===document.activeElement));
+ await toggle.click();await island.waitFor();await reviewPage.getByRole('textbox',{name:'消息',exact:true}).click();await island.waitFor({state:'hidden'});
+ await reviewPage.setViewportSize({width:1440,height:900});await island.waitFor();
+ await toggle.click();await island.waitFor({state:'hidden'});
+ await reviewPage.reload();await toggle.waitFor();
+ assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+ await toggle.click();await island.getByRole('button',{name:/最近变更.*2 个文件/}).click();
+ await reviewPage.getByRole('tab',{name:'变更',exact:true}).waitFor();
+ checks.push('overview layout, preference, dismissal and review navigation');
+ await reviewPage.close();
+ checks.push('review adds one lightweight header shortcut and highlights only the active change view');
  await page.waitForFunction(()=>Number(document.querySelector('.conversation-projects')?.dataset.projectCapacity)>6);
  assert.equal(await sidebar.locator('.main-new-conversation svg.lucide-square-pen').count(),1);
  assert.equal(await sidebar.locator('.conversation-project-new,.conversation-project-add').count(),0);
@@ -66,7 +143,8 @@ try{
  await log.locator('[data-find-match=true]').getByText('阅读回归 001',{exact:true}).waitFor();
  await scroll(true);await jump.waitFor();await shot('older-page-bottom-still-offers-latest');await jump.click();await jump.waitFor({state:'hidden'});checks.push('old-page-bottom-is-not-global-latest');
  await input.press('Escape');
- await page.getByRole('button',{name:'轮次导航',exact:true}).click();
+ await page.getByRole('button',{name:'会话操作',exact:true}).click();
+ await page.getByRole('menuitem',{name:'轮次导航',exact:true}).click();
  const turns=page.getByRole('dialog',{name:'轮次导航',exact:true});
  await turns.waitFor();
  assert.equal(await turns.getAttribute('aria-modal'),null);
@@ -85,7 +163,8 @@ try{
  assert.equal(await log.evaluate(node=>node===document.activeElement),true);
  await jump.click();await jump.waitFor({state:'hidden'});
  checks.push('turn navigator pages from the host and jumps directly to an older user prompt');
- await page.getByRole('button',{name:'轮次导航',exact:true}).click();
+ await page.getByRole('button',{name:'会话操作',exact:true}).click();
+ await page.getByRole('menuitem',{name:'轮次导航',exact:true}).click();
  await turns.getByRole('button',{name:'更早的轮次',exact:true}).click();
  await turns.getByRole('button',{name:'产物 · 历史验收记录.md',exact:true}).click();
  await log.locator('.managed-artifact-reference[data-find-match=true]').getByText('历史验收记录.md',{exact:true}).waitFor();
@@ -93,7 +172,8 @@ try{
  await shot('history-result-navigation');
  await jump.click();await jump.waitFor({state:'hidden'});
  checks.push('turn navigator opens the linked result directly in an earlier transcript page');
- await page.getByRole('button',{name:'轮次导航',exact:true}).click();
+ await page.getByRole('button',{name:'会话操作',exact:true}).click();
+ await page.getByRole('menuitem',{name:'轮次导航',exact:true}).click();
  await turns.getByRole('button',{name:'更早的轮次',exact:true}).click();
  await turns.getByRole('button',{name:'阅读回归 001',exact:true}).click();
  const firstPrompt=log.locator('[data-find-match=true]').filter({hasText:'阅读回归 001'});
@@ -106,7 +186,8 @@ try{
  await actionMenu.getByRole('menuitem',{name:'移除书签',exact:true}).waitFor();
  await page.keyboard.press('Escape');
  await page.reload({waitUntil:'domcontentloaded'});
- await page.getByRole('button',{name:'轮次导航',exact:true}).click();
+ await page.getByRole('button',{name:'会话操作',exact:true}).click();
+ await page.getByRole('menuitem',{name:'轮次导航',exact:true}).click();
  await turns.getByRole('button',{name:`书签 #${firstSequence}`,exact:true}).click();
  await firstPrompt.getByText('阅读回归 001',{exact:true}).waitFor();
  await jump.click();await jump.waitFor({state:'hidden'});
@@ -126,6 +207,8 @@ try{
  await jump.waitFor({state:'hidden'});
  checks.push('left rail preserves the highlighted prompt through prepending and jumps to that same prompt');
  await page.getByRole('button',{name:'会话操作',exact:true}).click();
+ assert.equal(await page.getByRole('menuitem',{name:'重命名'}).count(),0);
+ await page.getByRole('menuitem',{name:'导出对话…'}).click();
  const jsonDownload=page.waitForEvent('download');
  await page.getByRole('menuitem',{name:'导出 JSON',exact:true}).click();
  const downloaded=JSON.parse(readFileSync(await (await jsonDownload).path(),'utf8'));
@@ -134,6 +217,7 @@ try{
  assert.ok(downloaded.messages.some(row=>row.sequence===firstSequence && row.role==='user' && row.content==='阅读回归 001' && row.observed_at));
  assert.ok(downloaded.messages.every((row,index,rows)=>row.sequence<=downloaded.through && (index===0 || rows[index-1].sequence<row.sequence)));
  await page.getByRole('button',{name:'会话操作',exact:true}).click();
+ await page.getByRole('menuitem',{name:'导出对话…'}).click();
  const markdownDownload=page.waitForEvent('download');
  await page.getByRole('menuitem',{name:'导出 Markdown',exact:true}).click();
  const markdown=readFileSync(await (await markdownDownload).path(),'utf8');
@@ -244,11 +328,11 @@ try{
    assert.equal(await markers.getByText(/今天/).count()>0,true);
    if(touch) await oldTime.tap();else { await oldTime.focus(); await oldTime.press('Enter'); }
    await oldMenu.getByText(/消息时间 .*14:32:12/).waitFor();
-   await oldMenu.getByRole('menuitem',{name:'编辑消息',exact:true}).waitFor();
+   assert.equal(await oldMenu.getByRole('menuitem',{name:'编辑消息',exact:true}).count(),0);
    await oldMenu.getByRole('menuitem',{name:'添加书签',exact:true}).waitFor();
-   assert.equal(await actionRow.getByRole('button').count(), 2);
+   await actionRow.getByRole('button',{name:'编辑消息',exact:true}).waitFor();
    assert.match(await actionRow.locator('time').textContent(), /^\d{2}:\d{2}$/);
-   await oldMenu.getByRole('menuitem',{name:'引用到草稿',exact:true}).waitFor();
+   await oldMenu.getByRole('menuitem',{name:'引用为文本',exact:true}).waitFor();
    if(width<400) {
     assert.ok((await rect(actionRow)).height<=40);
     await timePage.screenshot({path:resolve(runtime.directory,'message-actions-360-'+(touch?'touch':'mouse')+'.png'),animations:'disabled'});
@@ -258,7 +342,35 @@ try{
    assert.equal(await oldTime.evaluate(node=>node===document.activeElement),true);
    const short=log.locator('article.assistant').filter({hasText:'简短的回复'});
    const answerActions=short.locator('.managed-message-actions');
-   assert.equal(await answerActions.getByRole('button').count(),2);
+   await answerActions.getByRole('button',{name:'复制回复',exact:true}).waitFor();
+   const answerMenu=answerActions.getByRole('button',{name:'更多回复操作',exact:true});
+   await answerMenu.press('Enter');
+   assert.equal(await timePage.getByRole('menu',{name:'更多回复操作',exact:true}).getByRole('menuitem',{name:'复制回复',exact:true}).count(),0);
+   await timePage.keyboard.press('Escape');
+   if(!touch && width>=1000) {
+    const composer=timePage.getByRole('textbox',{name:'消息',exact:true});
+    await composer.fill('');
+    const reply=short.locator('.managed-markdown');
+    await reply.scrollIntoViewIfNeeded();
+    const points=await reply.evaluate(node=>{
+      const walker=document.createTreeWalker(node,NodeFilter.SHOW_TEXT);
+      let text;
+      while((text=walker.nextNode())){
+        const offset=text.data.indexOf('简短');
+        if(offset<0) continue;
+        const range=document.createRange();range.setStart(text,offset);range.setEnd(text,offset+2);
+        const rect=range.getBoundingClientRect();
+        return{left:rect.left,right:rect.right,y:rect.y+rect.height/2};
+      }
+      throw new Error('Missing selection sample');
+    });
+    await timePage.mouse.move(points.left+1,points.y);await timePage.mouse.down();
+    await timePage.mouse.move(points.right-1,points.y,{steps:8});await timePage.mouse.up();
+    assert.equal(await timePage.evaluate(()=>getSelection()?.toString()),'简短');
+    await timePage.getByRole('button',{name:'引用选中文本',exact:true}).click();
+    assert.equal((await composer.inputValue()).trim(),'> 简短');
+    await composer.fill('');
+   }
    const responseBox=await rect(short.locator('.managed-markdown')), actionBox=await rect(answerActions);
    assert.ok(actionBox.y>=responseBox.bottom && Math.abs(actionBox.x-responseBox.x)<=1);
    assert.match(await answerActions.locator('time').textContent(), /^\d{2}:\d{2}$/);
@@ -302,14 +414,16 @@ try{
     await timePage.getByRole('button',{name:'返回最新消息',exact:true}).click();
    } else {
     await rail.waitFor({state:'hidden'});
-    const opener=timePage.getByRole('button',{name:'轮次导航',exact:true});
+    const headerMenu=timePage.getByRole('button',{name:'会话操作',exact:true});
+    await headerMenu.click();
+    const opener=timePage.getByRole('menuitem',{name:'轮次导航',exact:true});
     await opener.click();
     const list=timePage.getByRole('dialog',{name:'轮次导航',exact:true});
     await list.waitFor();
     const bounds=await rect(list);
     assert.ok(bounds.x >= 0 && bounds.right <= width + 0.5, JSON.stringify({ width, touch, bounds }));
     await list.getByRole('button',{name:'关闭轮次导航',exact:true}).click();
-    assert.equal(await opener.evaluate(node=>node===document.activeElement),true);
+    await timePage.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='会话操作');
    }
    await timePage.getByText(/运行中 · (?:\d+ (?:小时|分) )?\d+ (?:分|秒)/).waitFor();
    await timePage.evaluate(()=>window.dispatchEvent(new Event('fixture-stop-timing')));

@@ -57,7 +57,7 @@ try {
 
   await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();
   const header = page.locator('.conversation-reading-header');
-  const current = header.getByRole('button', { name: '当前工作区 · trunk', exact: true });
+  const current = header.getByRole('button', { name: '会话操作', exact: true });
   await current.waitFor();
   await page.setViewportSize({ width: 360, height: 720 });
   await page.evaluate(async () => {
@@ -65,6 +65,8 @@ try {
     appearance.updateAppearance({ styleId: 'graphite', colorMode: 'dark', density: 'compact' });
   });
   await current.click();
+  await page.getByRole('menuitem', { name: '工具与工作区', exact: true }).click();
+  await page.getByRole('menuitem', { name: '当前工作区', exact: true }).click();
   await drawer.getByRole('heading', { name: '关联对话（2）', exact: true }).waitFor();
   await drawer.getByRole('button', { name: '发布前检查', exact: true }).waitFor();
   const bounds = await drawer.boundingBox();
@@ -72,7 +74,7 @@ try {
   assert.equal(await drawer.evaluate(node => node.scrollWidth > node.clientWidth), false);
   await shot('workspace-conversations-dark-360');
   await page.keyboard.press('Escape');
-  await current.waitFor();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '会话操作');
   checks.push('current-workspace details associate both conversations in a narrow dark window');
 
   await page.setViewportSize({ width: 1280, height: 820 });
@@ -107,7 +109,7 @@ try {
   checks.push('PR intent uses the latest review, and remote merge stays separate from local sync');
   await page.goto(origin + '/scripts/fixtures/conversation-entry.html?shell-entry&workspace-preview&git-workspaces&archive-completed',
     { timeout: 120000, waitUntil: 'domcontentloaded' });
-  const conversationActions = page.getByRole('button', {name:'会话操作', exact:true});
+  const conversationActions = page.getByRole('button', {name:'管理会话', exact:true});
   await conversationActions.click();
   await page.getByRole('menuitem', {name:'交付记录', exact:true}).click();
   let delivery = page.getByRole('dialog', {name:'交付记录', exact:true});

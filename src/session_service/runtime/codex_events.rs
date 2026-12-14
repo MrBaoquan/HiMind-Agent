@@ -156,6 +156,7 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
             | "turn/completed"
             | "item/started"
             | "item/completed"
+            | "turn/plan/updated"
             | "thread/tokenUsage/updated"
     ) {
         return Ok(None);
@@ -175,6 +176,30 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                 .and_then(Value::as_str)
         })
         .ok_or("CODEX_EVENT_INVALID")?;
+    if method == "turn/plan/updated" {
+        // Keep snapshots atomic: a partial list could misrepresent progress.
+        let Some(entries) = params["plan"].as_array().filter(|rows| rows.len() <= 64) else {
+            return Ok(None);
+        };
+        let mut plan = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(step) = entry["step"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(None);
+            };
+            let Some(status @ ("pending" | "inProgress" | "completed")) = entry["status"].as_str()
+            else {
+                return Ok(None);
+            };
+            plan.push(json!({"step":text(step, 512),"status":status}));
+        }
+        let payload = json!({"plan":plan});
+        let identity = payload.to_string();
+        return observation(native, turn, "plan.updated", &identity, payload).map(Some);
+    }
     if method == "thread/tokenUsage/updated" {
         let usage = &params["tokenUsage"];
         let bounded_tokens = |value: &Value| {
@@ -734,6 +759,34 @@ mod tests {
             turn_failure(&json!({"message":direct.to_string(),"codexErrorInfo":"other"})),
             Some(diagnostic)
         );
+    }
+
+    #[test]
+    fn plan_updates_only_keep_public_steps_and_distinguish_progress() {
+        let mut frame = json!({"method":"turn/plan/updated","params":{
+            "threadId":"native","turnId":"turn-1","explanation":"PRIVATE","plan":[
+                {"step":"Read","status":"completed","command":"PRIVATE"},
+                {"step":"Edit","status":"inProgress"},
+                {"step":"Test","status":"pending"}
+            ]
+        }});
+        let event = project(&frame).unwrap().unwrap();
+        assert_eq!(event.event_type, "plan.updated");
+        assert_eq!(event.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(
+            event.payload,
+            json!({"plan":[
+                {"step":"Read","status":"completed"},
+                {"step":"Edit","status":"inProgress"},
+                {"step":"Test","status":"pending"}
+            ]})
+        );
+        assert_eq!(project(&frame).unwrap().unwrap(), event);
+        frame["params"]["plan"][1]["status"] = json!("completed");
+        let next = project(&frame).unwrap().unwrap();
+        assert_ne!(event.provider_event_id, next.provider_event_id);
+        frame["params"]["plan"][1]["status"] = json!("unknown");
+        assert!(project(&frame).unwrap().is_none());
     }
 
     #[test]

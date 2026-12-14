@@ -1,4 +1,4 @@
-import { Bookmark, ChevronDown, List, Paperclip, X } from 'lucide-react';
+import { Bookmark, ChevronDown, Paperclip, X } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import { managedSessions, type ManagedEvent, type ManagedMessageMatch } from '../services/managedSessions';
 import { ConversationDetailsPopover } from './ConversationDetailsPopover';
@@ -7,18 +7,19 @@ import './ConversationTurnNavigator.css';
 
 type Locate = (sequence: number, eventType?: 'host.workflow_artifact') => void;
 
-export function ConversationTurnNavigator({ session, revision, bookmarks, onLocate }: {
+export function ConversationTurnNavigator({ session, revision, bookmarks, onLocate, anchor, onClose, onDismiss }: {
   session: string;
   revision: number;
   bookmarks?: readonly number[];
   onLocate: Locate;
+  anchor: HTMLElement;
+  onClose: () => void;
+  onDismiss: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [items, setItems] = useState<ManagedMessageMatch[]>([]);
   const [next, setNext] = useState<number | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const generation = useRef(0);
-  const trigger = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const title = useId();
 
@@ -36,38 +37,27 @@ export function ConversationTurnNavigator({ session, revision, bookmarks, onLoca
   }
 
   useEffect(() => {
-    if (!open) return;
     const token = ++generation.current;
     setItems([]);
     setNext(null);
     void read(token);
     return () => { generation.current += 1; };
-  }, [open, session, revision]);
+  }, [session, revision]);
 
   useEffect(() => {
-    if (open) heading.current?.focus({ preventScroll: true });
-  }, [open]);
-
-  function close() {
-    setOpen(false);
-    trigger.current?.focus({ preventScroll: true });
-  }
+    heading.current?.focus({ preventScroll: true });
+  }, []);
 
   function locate(sequence: number, kind?: 'host.workflow_artifact') {
-    close();
+    onDismiss();
     onLocate(sequence, kind);
   }
 
-  return <>
-    <button ref={trigger} type="button" className="btn btn-icon conversation-subtle-action" aria-label="轮次导航"
-      title="轮次导航" aria-haspopup="dialog" aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>
-      <List size={16} aria-hidden="true" />
-    </button>
-    {open ? <ConversationDetailsPopover anchor={trigger.current} titleId={title} onClose={close} onDismiss={() => setOpen(false)}>
+  return <ConversationDetailsPopover anchor={anchor} titleId={title} onClose={onClose} onDismiss={onDismiss}>
       <div className="conversation-turn-history">
         <header>
           <h2 id={title} ref={heading} tabIndex={-1}>轮次导航</h2>
-          <button type="button" className="btn btn-icon" aria-label="关闭轮次导航" onClick={close}><X size={15} aria-hidden="true" /></button>
+          <button type="button" className="btn btn-icon" aria-label="关闭轮次导航" onClick={onClose}><X size={15} aria-hidden="true" /></button>
         </header>
         <div className="conversation-turn-history-items" aria-busy={status === 'loading'}>
           {bookmarks?.length ? <div className="conversation-turn-bookmarks" aria-label="书签">
@@ -89,8 +79,7 @@ export function ConversationTurnNavigator({ session, revision, bookmarks, onLoca
         {next !== null && status !== 'error' ? <footer><button type="button" disabled={status === 'loading'}
           onClick={() => void read(generation.current, next)}>更早的轮次<ChevronDown size={13} aria-hidden="true" /></button></footer> : null}
       </div>
-    </ConversationDetailsPopover> : null}
-  </>;
+    </ConversationDetailsPopover>;
 }
 
 const railPreview = (text: string, limit: number) => {

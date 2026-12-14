@@ -137,18 +137,34 @@
 .managed-markdown > :first-child { margin-block-start: var(--space-1); }
 .managed-markdown-code { border-radius: var(--radius-lg); }
 .managed-message-actions {
-  display: flex; align-items: center; gap: 2px; min-height: 28px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-height: 28px;
   margin-block-start: 4px; color: var(--text-muted); font-size: 12px; line-height: 1.4;
 }
 .managed-message-actions .btn {
   width: 28px; min-width: 28px; min-height: 28px; padding: 0;
   border: 0; border-radius: var(--radius-control, var(--radius)); background: transparent; color: var(--text-muted);
 }
-.managed-message-actions .btn:is(:hover, [aria-expanded="true"]) { background: var(--neutral-soft); color: var(--text); }
+.managed-message-actions .btn:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--neutral-soft); color: var(--text); }
 .managed-message-actions .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .managed-message-action-time { margin-inline-start: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .managed-message-menu-time { display: flex; align-items: center; gap: 8px; padding: 8px; margin-block-start: 4px; border-block-start: 1px solid var(--border); color: var(--text-muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
 .managed-message-menu-time svg { flex: none; }
+.row-context-menu:has(> .managed-message-menu-item) { width: min(188px, calc(100vw - 16px)); gap: 1px; }
+.row-context-menu > button.managed-message-menu-item { min-height: 28px; padding: 3px 7px; }
+.managed-message-selection {
+  position: fixed; z-index: 1400; transform: translateX(-50%); display: flex; padding: 3px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow-2); user-select: none;
+}
+.managed-message-selection button {
+  display: flex; align-items: center; gap: 5px; min-height: 30px; padding: 3px 8px; white-space: nowrap;
+  border: none; border-radius: 6px; background: transparent; color: inherit; font-size: 13px; cursor: pointer;
+}
+.managed-message-selection button:is(:hover, :focus-visible) { background: var(--neutral-soft); }
+.managed-message-selection button:focus-visible { outline: 2px solid var(--primary); }
+@media (hover: none), (pointer: coarse) {
+  .row-context-menu > button.managed-message-menu-item, .managed-message-selection button { min-height: 36px; }
+}
 .managed-message-copy-error { padding: 4px 8px; border-radius: var(--radius); background: var(--surface); color: var(--danger-strong); }
 .managed-markdown-code-bar .managed-code-copy { min-width: 32px; min-height: 28px; padding: 0; border-color: transparent; background: transparent; color: var(--text-muted); }
 .managed-markdown-code-bar .managed-code-copy:hover { background: var(--neutral-soft); color: var(--text); }

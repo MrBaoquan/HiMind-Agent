@@ -23,20 +23,23 @@ try {
     const url = 'http://127.0.0.1:' + server.httpServer.address().port
       + '/scripts/fixtures/conversation-entry.html?shell-entry&workspace-preview&conversation-tools';
     await page.goto(url, { waitUntil:'domcontentloaded', timeout:120000 });
-    const trigger = page.getByLabel('技能与工具', { exact:true });
+    const trigger = page.getByRole('button', { name:'会话操作', exact:true });
     const inspector = page.getByRole('region', { name:'技能与工具详情' });
     assert.equal(await inspector.isVisible(),false);
     await trigger.click();
+    await page.getByRole('menuitem', { name:'工具与工作区', exact:true }).click();
+    await page.getByRole('menuitem', { name:'技能与工具', exact:true }).click();
+    assert.equal(await inspector.getByRole('searchbox', { name:'搜索技能与工具', exact:true }).evaluate(el => el === document.activeElement),true);
     await inspector.getByText('Codex 已发现').waitFor();
     await inspector.getByText('工作区 · v1.2.0 · HiMind').waitFor();
     await inspector.getByRole('button', { name:'项目工具' }).click();
     const check = inspector.getByRole('button', { name:'检查连接' });
     await check.click();
     await inspector.getByText('连接失败').waitFor();
-    assert.equal(await trigger.getAttribute('aria-description'), '1 项待处理');
+    await inspector.getByText('1 项待处理', { exact:true }).waitFor();
     await check.click();
     await inspector.getByText('已连接', { exact:true }).waitFor();
-    assert.equal(await trigger.getAttribute('aria-description'), null);
+    await inspector.getByText('1 项待处理', { exact:true }).waitFor({ state:'hidden' });
     const panel = await inspector.boundingBox();
     assert.ok(panel.x >= 0 && panel.x + panel.width <= width);
     await page.screenshot({ path:resolve(runtime.directory,`tools-${width}-${colorScheme}.png`) });

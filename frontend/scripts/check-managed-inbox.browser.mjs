@@ -176,7 +176,8 @@ try {
   await sidePage.goto(origin + '/__inbox?queue=1&side-chat=1&side-scroll=1&workspace-preview=1');
   const mainDraft = sidePage.getByRole('textbox', {name:'消息', exact:true});
   await mainDraft.fill('主会话草稿');
-  await sidePage.getByRole('button', {name:'新建侧会话', exact:true}).click();
+  await sidePage.getByRole('button', {name:'会话操作', exact:true}).click();
+  await sidePage.getByRole('menuitem', {name:'新建侧会话', exact:true}).click();
   const sideDraft = sidePage.getByRole('textbox', {name:'侧会话消息', exact:true});
   await sideDraft.fill('右栏独立草稿');
   assert.equal(await mainDraft.inputValue(), '主会话草稿');
@@ -192,8 +193,9 @@ try {
     return state.some(item => Object.values(item?.reading ?? {}).some(position => position.top === 320 && !position.follow));
   }), 'independent reading position must persist');
   await sidePage.getByRole('button', {name:'关闭标签页 侧会话', exact:true}).click();
-  await sidePage.locator('summary[aria-label="侧会话"]').click();
-  await sidePage.getByRole('group', {name:'侧会话', exact:true}).getByRole('button', {name:'侧会话', exact:true}).click();
+  await sidePage.getByRole('button', {name:'会话操作', exact:true}).click();
+  await sidePage.getByRole('menuitem', {name:'侧会话', exact:true}).click();
+  await sidePage.getByRole('menuitem', {name:'侧会话', exact:true}).click();
   assert.equal(await sideDraft.inputValue(), '右栏独立草稿');
   await eventually(async () => Math.abs(await sideLog.evaluate(log => log.scrollTop) - 320) < 4, 'side pane restores its reading position');
   assert.equal(await sourceLog.evaluate(log => log.scrollTop), sourceTop);
@@ -251,8 +253,7 @@ try {
   cases.push('Ctrl+F finds current-session messages across unloaded pages, preserves the draft and restores focus');
   const oldMessage = findPage.getByText('分页查找目标 17', {exact:true});
   await oldMessage.hover();
-  await oldMessage.locator('xpath=ancestor::article').getByRole('button', {name:/^更多(?:消息|回复)操作$/}).press('Enter');
-  await findPage.getByRole('menuitem', {name:'插入消息引用'}).click();
+  await oldMessage.locator('xpath=ancestor::article').getByRole('button', {name:'引用', exact:true}).click();
   assert.match(await findDraft.inputValue(), /消息引用 #18/);
   await findPage.getByRole('button', {name:'返回最新消息'}).click();
   await findPage.getByText('分页查找目标 256', {exact:true}).waitFor();
@@ -287,7 +288,7 @@ try {
   const answer = handoffPage.locator('article.assistant').first();
   await answer.hover();
   await answer.getByRole('button', {name:'更多回复操作'}).press('Enter');
-  await handoffPage.getByRole('menuitem', {name:'从这里新建对话（带摘要）'}).click();
+  await handoffPage.getByRole('menuitem', {name:'带摘要新建对话', exact:true}).click();
   const handoff = handoffPage.getByRole('dialog', {name:'从这里新建对话'});
   await handoff.getByLabel('草稿预览').waitFor();
   const preview = await handoff.getByLabel('草稿预览').textContent();
@@ -407,8 +408,7 @@ try {
   await revertPage.goto(origin + '/__inbox?queue=1&workspace-preview=1&native-fork=1&native-revert=1&revert-reply-lost=1');
   const original = revertPage.locator('article.user').first();
   await original.hover();
-  await original.getByRole('button', {name:'更多消息操作'}).press('Enter');
-  await revertPage.getByRole('menuitem', {name:'从这里编辑'}).click();
+  await original.getByRole('button', {name:'从这里编辑', exact:true}).click();
   const revert = revertPage.getByRole('dialog', {name:'从这里编辑'});
   const edited = await revert.locator('.conversation-revert-preview').textContent();
   assert.ok(edited?.trim());
@@ -458,8 +458,8 @@ try {
   await acpInput.press('Enter');
   await acpPage.evaluate(() => sessionStorage.setItem('fixture-acp-command-withdrawn', '2'.repeat(64)));
   await acpInput.press('Enter');
-  await acpPage.getByText('执行器已更新这条指令，请重新选择。', {exact:true}).waitFor();
-  await acpPage.getByRole('button', {name:'编辑消息', exact:true}).click();
+  const withdrawnCommand = acpPage.locator('.conversation-inline-feedback').filter({hasText:'执行器已更新这条指令，请重新选择。'});
+  await withdrawnCommand.getByRole('button', {name:'编辑消息', exact:true}).click();
   assert.equal(await acpInput.inputValue(), '/review');
   assert.equal((await backend(acpPage)).inbox.filter(item => item.native_command === 'acp').length, 2);
   cases.push('ACP slash menu uses the bound provider and arguments, preserves paths and busy state, and restores withdrawn commands');
@@ -507,15 +507,15 @@ try {
   await conversation.getByText('上下文压缩', {exact:true}).waitFor();
   assert.equal(await conversation.evaluate(() => sessionStorage.getItem('fixture-send-attempts')), null);
   cases.push('native compaction survives reload and records completion without submitting the draft');
-  if (await conversation.getByRole('button', {name:'会话操作', exact:true}).count()) {
-    await conversation.getByRole('button', {name:'会话操作', exact:true}).click();
+  if (await conversation.getByRole('button', {name:'管理会话', exact:true}).count()) {
+    await conversation.getByRole('button', {name:'管理会话', exact:true}).click();
     await conversation.getByRole('menuitem', {name:'压缩前保留交接', exact:true}).click();
     const compactHandoff = conversation.getByRole('dialog', {name:'压缩前保留交接', exact:true});
     await compactHandoff.getByRole('button', {name:'编辑交接内容', exact:true}).click();
     await compactHandoff.getByRole('textbox', {name:'交接内容', exact:true}).fill('压缩前手动保留这项约束。');
     await compactHandoff.getByRole('button', {name:'保留并压缩', exact:true}).click();
     await compactHandoff.waitFor({state:'detached'});
-    await conversation.getByRole('button', {name:'会话操作', exact:true}).click();
+    await conversation.getByRole('button', {name:'管理会话', exact:true}).click();
     await conversation.getByRole('menuitem', {name:'取回压缩前的交接', exact:true}).click();
     await conversation.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]').value.includes('压缩前手动保留这项约束。'));
     assert.equal(await conversation.evaluate(() => sessionStorage.getItem('fixture-send-attempts')), null);
@@ -596,8 +596,8 @@ try {
   await conversation.getByText('发布前检查', {exact:true}).click();
   await conversation.evaluate(() => window.dispatchEvent(new Event('fixture-seed-failed-attachment')));
   const failedInbox = conversation.getByRole('log', {name:'对话消息'});
-  await failedInbox.getByText('消息未发送，请重新添加附件', {exact:true}).waitFor();
-  await failedInbox.getByRole('button', {name:'编辑消息'}).click();
+  const failedAttachment = failedInbox.locator('.conversation-inline-feedback').filter({hasText:'消息未发送，请重新添加附件'});
+  await failedAttachment.getByRole('button', {name:'编辑消息', exact:true}).click();
   assert.equal(await composer.inputValue(), '检查刚才选的截图');
   await conversation.getByText('消息已放回草稿，原附件未保留，请重新添加后发送。', {exact:true}).waitFor();
   await composer.press('Control+A');

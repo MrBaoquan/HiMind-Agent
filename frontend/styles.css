@@ -6806,3 +6806,19 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .workflow-artifact-preview-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .workflow-artifact-preview .conversation-workspace-document { max-height: min(50vh, 380px); overflow: auto; }
 .workflow-artifact-preview .conversation-workspace-artifact-image { max-width: 100%; }
+
+/* Desktop chrome is not a document. Keep selectable text in reading surfaces. */
+body { user-select: none; }
+:where(input, textarea, [contenteditable]:not([contenteditable="false"]), [data-selectable],
+       pre, code, [role="alert"], .help-markdown, .log-list, .managed-diff-line,
+       .managed-message-text, .managed-markdown, .xterm, .cm-editor, .monaco-editor) {
+  user-select: text;
+}
+:where(button, [role="button"], [role="menuitem"], [role="tab"], .managed-markdown-code-bar,
+       .managed-markdown-code-footer, button code, [role="button"] code) { user-select: none; }
+img:not([draggable="true"]):not([draggable="true"] *):not([contenteditable] *) {
+  -webkit-user-drag: none;
+}
+:where(.workspace-conversation-messages, .managed-markdown-code pre, .log-list) {
+  overscroll-behavior: contain;
+}

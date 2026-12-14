@@ -1,3 +1,4 @@
+import '../../src/desktopBootstrap';
 import { useGlobalSearchShortcut } from '/src/search/useGlobalSearchShortcut';
 // Browser-only UI fixture. Never used as production or native-runtime evidence.
 import { createRoot } from 'react-dom/client';
@@ -908,6 +909,7 @@ if (new URLSearchParams(location.search).has('context-preview')) {
 }
 if (sideChatPreview) {
   managedSessions.createSideChat = async (id, request) => {
+    sessionStorage.setItem('fixture-side-creates', String(Number(sessionStorage.getItem('fixture-side-creates')) + 1));
     const source = backend.sessions.find(session => session.session_id === id);
     if (!source || source.runtime_provider !== 'personal.codex') throw new Error('SESSION_SIDE_CHAT_UNAVAILABLE');
     const previous = backend.receipts[request];

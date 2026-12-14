@@ -34,7 +34,9 @@ export async function showHistory(page) {
 export async function sessionAction(page, name, row = sessionRows(page).and(page.locator('[aria-pressed="true"]'))) {
   const menu = page.getByRole('menu', { name: /^对话操作 · / });
   if (!await menu.isVisible()) {
-    const titleMenu = page.getByRole('button', { name: '会话操作', exact: true });
+    const manage = ['重命名','置顶','取消置顶','归档','恢复会话','删除对话','恢复已删除的对话',
+      '标记任务完成','交付记录','重新打开任务','交接到另一对话','压缩前保留交接','取回压缩前的交接'].includes(name);
+    const titleMenu = page.getByRole('button', { name: manage ? '管理会话' : '会话操作', exact: true });
     if (await titleMenu.isVisible() && await row.and(page.locator('[aria-pressed="true"]')).count()) {
       await titleMenu.click();
     } else {
@@ -42,6 +44,7 @@ export async function sessionAction(page, name, row = sessionRows(page).and(page
       await row.first().press('Shift+F10');
     }
   }
+  if (/^导出 (Markdown|JSON)$/.test(name)) await menu.getByRole('menuitem', { name: '导出对话…' }).click();
   return menu.getByRole('menuitem', { name, exact: true });
 }
 

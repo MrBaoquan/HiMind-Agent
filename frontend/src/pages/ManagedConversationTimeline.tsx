@@ -1,4 +1,5 @@
 import { createContext, isValidElement, memo, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Bookmark, Check, ChevronRight, CircleAlert, Clock, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, MoreHorizontal, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -138,9 +139,9 @@ function fullMessageTime(time: Date, recorded: boolean) {
   return (recorded ? '记录时间 ' : '消息时间 ') + messageTimeDetails.format(time);
 }
 
-function MessageActions({ row, content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
+function MessageActions({ row, content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked, recoveryOwnsEdit }: {
   row: ManagedEvent;
-  content: string; user: boolean; onStage?: (mode: 'edit' | 'quote') => void; onRegenerate?: () => void;
+  content: string; user: boolean; onStage?: (mode: 'edit' | 'quote', selectedText?: string) => void; onRegenerate?: () => void;
   onLinkArtifact?: (button: HTMLButtonElement) => void;
   onReturnSideReply?: () => void;
   onInsertMessageReference?: () => void;
@@ -150,47 +151,121 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
   onRevert?: () => void;
   onBookmark?: () => void;
   bookmarked?: boolean;
+  recoveryOwnsEdit?: boolean;
 }) {
   const [result, setResult] = useState<'copied' | 'failed' | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
-  async function copy() {
-    setResult(await copyText(content).catch(() => false) ? 'copied' : 'failed');
+  async function copy(text = content) {
+    setResult(await copyText(text).catch(() => false) ? 'copied' : 'failed');
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setResult(null), 2500);
   }
-  const [menu, setMenu] = useState<{ x: number; y: number; trigger: HTMLButtonElement }>();
+  const [menu, setMenu] = useState<{ x: number; y: number; trigger: HTMLButtonElement; context?: boolean; text?: string }>();
+  const [selection, setSelection] = useState<{ x: number; y: number; text: string }>();
+  const group = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const article = group.current?.closest('article');
+    const body = article?.querySelector(user ? '.managed-message-text' : '.managed-markdown');
+    if (!article || !body) return;
+    function handle(event: MouseEvent) {
+      const target = event.target;
+      if (!(target instanceof Element) || event.defaultPrevented || !body?.contains(target)
+        || target.closest('a,button,input,textarea,select,summary,img,[contenteditable],[role="button"]')) return;
+      const selected = window.getSelection();
+      const range = selected?.rangeCount === 1 && !selected.isCollapsed ? selected.getRangeAt(0) : null;
+      if (range && !body.contains(range.commonAncestorContainer)) return;
+      const text = range ? selected?.toString() : undefined;
+      if (event.type === 'contextmenu') {
+        const button = trigger.current ?? group.current?.querySelector('button');
+        if (!button) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setSelection(undefined);
+        setMenu({ trigger: button, x: event.clientX, y: event.clientY, context: true, text: text?.trim() ? text : undefined });
+      } else if (event.button === 0 && range && text?.trim()) {
+        const box = range.getBoundingClientRect();
+        setSelection({ text, x: box.left + box.width / 2, y: box.top > 48 ? box.top - 44 : box.bottom + 6 });
+      }
+    }
+    article.addEventListener('contextmenu', handle);
+    article.addEventListener('mouseup', handle);
+    return () => {
+      article.removeEventListener('contextmenu', handle);
+      article.removeEventListener('mouseup', handle);
+    };
+  }, [user, content]);
+  useEffect(() => {
+    if (!selection) return;
+    const dismiss = () => setSelection(undefined);
+    const outside = (event: PointerEvent) => {
+      if (!(event.target instanceof Element && event.target.closest('.managed-message-selection'))) dismiss();
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') dismiss(); };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('keydown', escape);
+    const changed = () => { if (window.getSelection()?.toString() !== selection.text) dismiss(); };
+    document.addEventListener('selectionchange', changed);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('resize', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('keydown', escape);
+      document.removeEventListener('selectionchange', changed);
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [selection]);
   function showMenu(button: HTMLButtonElement) {
     const box = button.getBoundingClientRect();
-    setMenu({ trigger: button, x: user ? box.right - 224 : box.left, y: box.bottom + 4 });
+    setMenu({ trigger: button, x: user ? box.right - 188 : box.left, y: box.bottom + 4 });
   }
   const copyLabel = user ? '复制消息' : '复制回复';
-  const actions = [
-    onStage ? { label: '引用到草稿', icon: <Quote size={15} />, run: () => onStage('quote') } : null,
-    onInsertMessageReference ? { label: '插入消息引用', icon: <Link2 size={15} />, run: onInsertMessageReference } : null,
+  const draftEdit = user && onStage && !onEditRevert ? () => onStage('edit') : undefined;
+  const edit = recoveryOwnsEdit ? undefined : onEditRevert ?? draftEdit;
+  const editLabel = onEditRevert ? '从这里编辑' : '编辑消息';
+  const overflow = [
+    onStage ? { label: '引用为文本', icon: <Quote size={15} />, run: () => onStage('quote') } : null,
     onBookmark ? { label: bookmarked ? '移除书签' : '添加书签', icon: <Bookmark size={15} />, run: onBookmark } : null,
-    user && onStage && !onEditRevert ? { label: '编辑消息', icon: <Pencil size={15} />, run: () => onStage('edit') } : null,
-    onRegenerate ? { label: '重新生成回复', icon: <RotateCcw size={15} />, run: onRegenerate } : null,
-    onLinkArtifact ? { label: '关联工作流产物', icon: <Link2 size={15} />, run: () => { if (trigger.current) onLinkArtifact(trigger.current); } } : null,
+    onRegenerate ? { label: '重新生成', icon: <RotateCcw size={15} />, run: onRegenerate } : null,
+    onLinkArtifact ? { label: '关联产物', icon: <Link2 size={15} />, run: () => { if (trigger.current) onLinkArtifact(trigger.current); } } : null,
     onReturnSideReply ? { label: '带回来源草稿', icon: <CornerUpLeft size={15} />, run: onReturnSideReply } : null,
-    onFork ? { label: '从这里新建对话', icon: <GitFork size={15} />, run: onFork } : null,
-    onHandoff ? { label: '从这里新建对话（带摘要）', icon: <CornerUpLeft size={15} />, run: onHandoff } : null,
-    onEditRevert ? { label: '从这里编辑', icon: <History size={15} />, run: onEditRevert } : null,
+    onFork ? { label: '从这里分支', icon: <GitFork size={15} />, run: onFork } : null,
+    onHandoff ? { label: '带摘要新建对话', icon: <CornerUpLeft size={15} />, run: onHandoff } : null,
     onRevert ? { label: '回到这一轮前', icon: <History size={15} />, run: onRevert } : null,
   ];
+  const selectedActions = (text: string) => [
+    onStage ? { label: '引用选中文本', short: '引用', icon: <Quote size={15} />, run: () => onStage('quote', text) } : null,
+    { label: '复制选中文本', short: '复制', icon: <Copy size={15} />, run: () => void copy(text) },
+  ];
+  const actions = menu?.text ? selectedActions(menu.text) : menu?.context ? [
+    content ? { label: copyLabel, icon: <Copy size={15} />, run: () => void copy() } : null,
+    onInsertMessageReference ? { label: '插入消息引用', icon: <Link2 size={15} />, run: onInsertMessageReference } : null,
+    user && edit ? { label: editLabel, icon: <Pencil size={15} />, run: edit } : null,
+    ...overflow,
+  ] : overflow;
   const { value, recorded } = conversationTimestamp(row);
   const time = value === undefined ? undefined : new Date(value);
   const timeLabel = time ? fullMessageTime(time, recorded) : undefined;
   const menuLabel = user ? '更多消息操作' : '更多回复操作';
-  if (!content && !time && !actions.some(Boolean)) return null;
+  const hasMore = overflow.some(Boolean);
+  if (!content && !time && !hasMore && !onInsertMessageReference && !edit) return null;
 
-  return <div className="managed-message-actions" role="group" aria-label={user ? '消息操作' : '回复操作'}>
+  return <div ref={group} className="managed-message-actions" role="group" aria-label={user ? '消息操作' : '回复操作'}>
     {content ? <button type="button" className="btn btn-icon managed-message-quick"
       aria-label={copyLabel} title={copyLabel} onClick={() => void copy()}>
       {result === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
     </button> : null}
-    <button ref={trigger} type="button" className="btn btn-icon managed-message-more" aria-label={menuLabel} title={menuLabel}
+    {onInsertMessageReference ? <button type="button" className="btn btn-icon managed-message-quick"
+      aria-label="引用" title="插入消息引用" onClick={onInsertMessageReference}>
+      <Link2 size={14} aria-hidden="true" />
+    </button> : null}
+    {user && edit ? <button type="button" className="btn btn-icon managed-message-quick"
+      aria-label={editLabel} title={editLabel} onClick={edit}>
+      <Pencil size={14} aria-hidden="true" />
+    </button> : null}
+    {hasMore ? <button ref={trigger} type="button" className="btn btn-icon managed-message-more" aria-label={menuLabel} title={menuLabel}
       aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={event => showMenu(event.currentTarget)}
       onKeyDown={event => {
         if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
@@ -198,13 +273,18 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
           event.stopPropagation();
           showMenu(event.currentTarget);
         }
-      }}><MoreHorizontal size={15} aria-hidden="true" /></button>
+      }}><MoreHorizontal size={15} aria-hidden="true" /></button> : null}
     {time ? <time className="managed-message-action-time" dateTime={time.toISOString()} title={timeLabel}
       aria-label={timeLabel}>{formatMessageClock(time)}</time> : null}
-    {menu ? <ContextMenuSurface label={menuLabel} anchor={menu} onClose={() => setMenu(undefined)}>{close => <>
-      {actions.map(action => action ? <button key={action.label} type="button" role="menuitem"
+    {selection ? createPortal(<div className="managed-message-selection" role="group" aria-label="选中文本操作"
+      style={{ left: `clamp(78px, ${selection.x}px, 100vw - 78px)`, top: `clamp(6px, ${selection.y}px, 100dvh - 50px)` }} onMouseDown={event => event.preventDefault()}>
+      {selectedActions(selection.text).map(action => action && <button key={action.label} type="button" aria-label={action.label}
+        onClick={() => { setSelection(undefined); action.run(); }}>{action.icon}{action.short}</button>)}
+    </div>, group.current?.closest('dialog:modal') ?? document.body) : null}
+    {menu && actions.some(Boolean) ? <ContextMenuSurface label={menu.text ? '选中文本操作' : menuLabel} anchor={menu} onClose={() => setMenu(undefined)}>{close => <>
+      {actions.map(action => action ? <button key={action.label} className="managed-message-menu-item" type="button" role="menuitem"
         onClick={() => { close(); action.run(); }}>{action.icon}<span>{action.label}</span></button> : null)}
-      {time ? <div className="managed-message-menu-time" role="presentation">
+      {time && !menu.text ? <div className="managed-message-menu-time" role="presentation">
         <Clock size={13} aria-hidden="true" /><time dateTime={time.toISOString()}>{timeLabel}</time>
       </div> : null}
     </>}</ContextMenuSurface> : null}
@@ -389,7 +469,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   provider: string;
   activeTurn: string;
   resources?: ConversationResourceAccess;
-  onStageMessage?: (row: ManagedEvent, mode: 'edit' | 'quote') => void;
+  onStageMessage?: (row: ManagedEvent, mode: 'edit' | 'quote', selectedText?: string) => void;
   onInsertMessageReference?: (row: ManagedEvent) => void;
   onLocateMessageReference?: (reference: MessageReference) => void;
   regenerate?: { answerSequence: number; run: () => void };
@@ -469,7 +549,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   function renderRow(row: ManagedEvent) {
       const { session_id, sequence, event } = row;
       const { event_type: kind, payload, turn_id: turn } = event;
-      const stage = onStageMessage ? (mode: 'edit' | 'quote') => onStageMessage(row, mode) : undefined;
+      const stage = onStageMessage ? (mode: 'edit' | 'quote', selectedText?: string) => onStageMessage(row, mode, selectedText) : undefined;
       if (kind === 'host.executor.switched' && payload.from && payload.to) {
         return <div key={sequence} data-sequence={sequence} className="workspace-conversations-feedback">
           {managedProviderNames[payload.from] || payload.from} → {managedProviderNames[payload.to] || payload.to}
@@ -490,7 +570,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
             {skill.delivery === 'guidance' ? '指导已随消息接收' : '已接收原生技能引用'} · {skill.name}{skill.package ? ` · v${skill.package.version}` : ''}
           </small>)}
         </div>
-        <MessageActions row={row} content={payload.content ?? ''} user onStage={payload.content ? stage : undefined}
+        <MessageActions row={row} content={payload.content ?? ''} user onStage={payload.content ? stage : undefined} recoveryOwnsEdit={messageFeedback?.has(sequence)}
           bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onEditRevert={onEditRevert && turn && completedTurns?.has(turn) && !payload.image_count ? () => onEditRevert(row) : undefined}

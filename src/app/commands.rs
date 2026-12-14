@@ -10984,7 +10984,8 @@ mod tests {
                 "manifest_name": "tools.json",
                 "size_bytes": 1024,
                 "sha256": "a".repeat(64),
-                "authorized": true
+                "authorized": true,
+                "can_push": true
             },
             "workbench": {
                 "catalog_id": "catalog-1",

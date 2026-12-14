@@ -115,7 +115,7 @@ try {
     await harness.getByRole('button', { name: '发送', exact: true }).click();
     const reconnect = harness.getByRole('button', { name: '重新连接', exact: true });
     if (outcome === 'unknown') {
-      await harness.getByText('连接中断，结果未知。', { exact: false }).waitFor();
+      await harness.getByRole('status').filter({ hasText: '连接中断，回复暂不可用' }).waitFor();
       await reconnect.first().waitFor();
     } else {
       await harness.getByText('Harness 未通过认证，请在官方客户端检查登录后再试。', { exact: true }).waitFor();
@@ -433,9 +433,12 @@ try {
   await organizeDraft.fill('归档恢复保留中文草稿');
   async function renameConversation(title) {
     await (await sessionAction(organize, '重命名')).click();
-    await organize.getByRole('textbox', { name: '会话标题', exact: true }).fill(title);
-    await organize.getByRole('button', { name: '保存', exact: true }).click();
-    await organize.getByRole('textbox', { name: '会话标题', exact: true }).waitFor({ state: 'detached' });
+    const titleInput = organize.getByRole('textbox', { name: '会话标题', exact: true });
+    await titleInput.fill(title);
+    assert.equal(await organize.getByRole('dialog', { name: '重命名对话', exact: true }).count(), 0);
+    await titleInput.press('Enter');
+    await titleInput.waitFor({ state: 'detached' });
+    await organize.getByRole('heading', { name: title, exact: true }).waitFor();
   }
   await renameConversation('ÉTÉ 中文复核');
   await prepareConversation(organize);
@@ -896,7 +899,7 @@ try {
     return backend.events.length;
   });
   await claudePage.reload();
-  await claudePage.getByRole('status').filter({ hasText: '连接中断，结果未知。' }).waitFor();
+  await claudePage.getByRole('status').filter({ hasText: '连接中断，回复暂不可用' }).waitFor();
   assert.equal(await claudePage.getByRole('button', { name: '停止本轮', exact: true }).count(), 0);
   assert.ok(await claudePage.locator('[data-sequence]').evaluateAll(elements => Math.max(...elements.map(e => Number(e.getAttribute('data-sequence'))))) < lossBefore, 'unknown control state remains visible outside the loaded history window');
   await claudePage.getByRole('textbox', { name: '消息', exact: true }).fill('核对结果后才发送的新草稿');

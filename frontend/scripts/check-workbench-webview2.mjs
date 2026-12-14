@@ -249,7 +249,8 @@ async function checkWorkbenchUi(page, invoke, session, model) {
   const refreshBefore = reports.length;
   await button('刷新网页').click();
   await until(() => reports.slice(refreshBefore).some(entry => entry.path === '/first' && entry.result === 'Accepted workspace update'), 'reload the annotated page after Codex updates the workspace');
-  await button('新建侧会话').click();
+  await button('会话操作').click();
+  await page.getByRole('menuitem', { name: '新建侧会话', exact: true }).click();
   const side = page.getByRole('region', { name: '侧会话对话' });
   await side.getByRole('textbox', { name: '侧会话消息' }).fill('Reply exactly WORKBENCH-SIDE-4381.');
   await side.getByRole('button', { name: '发送', exact: true }).click();

@@ -43,7 +43,7 @@ const measure = page => page.evaluate(() => {
     conversation: box('.workspace-conversation'),
     workspace: box('.conversation-result-panel'),
     editor: box('.workspace-conversation-composer-card'),
-    splitters: [...document.querySelectorAll('.workspace-conversation-stage-grid > .panel-splitter, .workspace-conversations-body > .panel-splitter')].map(element => element.getAttribute('aria-label')),
+    splitters: [...document.querySelectorAll('.shell-body > .panel-splitter, .workspace-conversation-stage-grid > .panel-splitter, .workspace-conversations-body > .panel-splitter')].map(element => element.getAttribute('aria-label')),
     overflow: document.documentElement.scrollWidth > innerWidth,
   };
 });
@@ -57,7 +57,7 @@ async function checkHistoryActions() {
   await branchReply.scrollIntoViewIfNeeded();
   await branchReply.hover();
   await branchReply.getByRole('button', { name: '更多回复操作', exact: true }).press('Enter');
-  await branchPage.getByRole('menuitem', { name: '从这里新建对话', exact: true }).click();
+  await branchPage.getByRole('menuitem', { name: '从这里分支', exact: true }).click();
   await branchPage.getByRole('heading', { name: '对话分支', exact: true }).waitFor();
   await branchReply.waitFor();
   assert.equal(await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).count(), 0);
@@ -103,8 +103,7 @@ async function checkHistoryActions() {
   const editLog = editPage.getByRole('log', { name: '对话消息' });
   const editUser = editLog.locator('article.user').filter({ hasText: '验证撤回边界' });
   const input = editPage.getByRole('textbox', { name: '消息', exact: true });
-  await editUser.getByRole('button', { name: '更多消息操作', exact: true }).press('Enter');
-  await editPage.getByRole('menuitem', { name: '从这里编辑', exact: true }).click();
+  await editUser.getByRole('button', { name: '从这里编辑', exact: true }).click();
   const editDialog = editPage.getByRole('dialog', { name: '从这里编辑' });
   await editDialog.getByText('验证撤回边界', { exact: false }).waitFor();
   await editPage.screenshot({ path: resolve(evidence, 'edit-from-here-narrow.png') });
@@ -123,7 +122,7 @@ async function checkHistoryActions() {
   await summaryLog.getByText('只留在来源会话的后续回复', { exact: true }).waitFor();
   await summaryLog.locator('article.assistant').filter({ hasText: '构建检查已更新。' })
     .getByRole('button', { name: '更多回复操作', exact: true }).press('Enter');
-  await summaryPage.getByRole('menuitem', { name: '从这里新建对话（带摘要）', exact: true }).click();
+  await summaryPage.getByRole('menuitem', { name: '带摘要新建对话', exact: true }).click();
   const summaryDialog = summaryPage.getByRole('dialog', { name: '从这里新建对话' });
   await summaryDialog.getByText('构建检查已更新。', { exact: false }).waitFor();
   assert.equal(await summaryDialog.getByText('只留在来源会话的后续回复', { exact: false }).count(), 0);
@@ -155,7 +154,7 @@ try {
   const initial = await measure(page);
   assert.equal(initial.overflow, false);
   assert.ok(initial.history.width >= 180 && initial.conversation.width >= 480 && initial.workspace.width >= 345, JSON.stringify(initial));
-  assert.deepEqual(initial.splitters, ['调整对话历史宽度', '调整结果审阅宽度']);
+  assert.deepEqual(initial.splitters, ['调整主侧栏宽度', '调整结果审阅宽度']);
   await page.screenshot({ path: resolve(evidence, 'conversation-review-1440.png') });
   cases.push('turn-review-opens-beside-the-conversation');
 
@@ -178,8 +177,10 @@ try {
   if (await gitFile.isVisible()) await gitFile.click();
   else await panel.getByRole('combobox', { name: '工作区变更文件' }).selectOption('src/draft.md');
   await panel.getByLabel('未跟踪文件内容').getByText('工作区草稿', { exact: false }).waitFor();
-  await panel.getByRole('button', { name: '轮次变更', exact: true }).click();
-  await panel.getByText('本轮变更', { exact: true }).waitFor();
+  const turnChanges = panel.getByRole('button', { name: '轮次变更', exact: true });
+  await turnChanges.click();
+  assert.equal(await turnChanges.getAttribute('aria-pressed'), 'true');
+  await panel.getByRole('region', { name: '已暂存', exact: true }).waitFor({ state: 'hidden' });
   for (const tool of ['文件', '浏览器', '终端']) {
     await page.getByRole('button', { name: '新建标签页' }).click();
     await page.getByRole('menuitem', { name: tool, exact: true }).click();
@@ -211,19 +212,23 @@ try {
   rowPage.on('pageerror', error => errors.push(error.message));
   await rowPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview`);
   await rowPage.getByRole('log', { name: '对话消息' }).waitFor();
-  const initialSelection = await rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link').innerText();
-  const row = rowPage.locator('.conversation-session-item').filter({ has: rowPage.locator('.conversation-session-link', { hasText: '优化项目筛选体验' }) });
+  const selectedRows = rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link');
+  const selectedIds = () => selectedRows.evaluateAll(rows => [...new Set(rows.map(row => row.dataset.sessionRow))]);
+  await selectedRows.first().waitFor();
+  assert.deepEqual(await selectedIds(), ['managed:workspace-preview']);
+  const recentRows = rowPage.locator('.workspace-conversations-list-section').filter({ has: rowPage.locator('summary', { hasText: /^最近$/ }) });
+  const row = recentRows.locator('.conversation-session-item').filter({ has: rowPage.locator('.conversation-session-link', { hasText: '优化项目筛选体验' }) });
   await row.locator('.conversation-session-link').click({ button: 'right' });
   const rowMenu = rowPage.getByRole('menu', { name: /对话操作 ·/ });
   await rowMenu.waitFor();
-  assert.equal(await rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link').innerText(), initialSelection);
+  assert.deepEqual(await selectedIds(), ['managed:workspace-preview']);
   await rowPage.screenshot({ path: resolve(evidence, 'conversation-row-context-menu-1200.png') });
   await rowMenu.getByRole('menuitem', { name: '重命名', exact: true }).click();
   await rowPage.getByRole('textbox', { name: '会话标题', exact: true }).fill('项目筛选改进');
   await rowPage.getByRole('dialog', { name: '重命名对话' }).getByRole('button', { name: '保存', exact: true }).click();
-  await rowPage.getByText('项目筛选改进', { exact: true }).waitFor();
-  assert.equal(await rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link').innerText(), initialSelection);
-  const firstRow = rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link');
+  await recentRows.getByText('项目筛选改进', { exact: true }).waitFor();
+  assert.deepEqual(await selectedIds(), ['managed:workspace-preview']);
+  const firstRow = selectedRows.first();
   await firstRow.press('Shift+F10');
   await rowPage.getByRole('menuitem', { name: '置顶', exact: true }).waitFor();
   await rowPage.keyboard.press('Escape');
@@ -466,11 +471,13 @@ try {
     const composer = sidePage.getByRole('textbox', { name: '消息', exact: true });
     await sourceMessage.waitFor();
     await composer.fill('来源草稿');
-    await sidePage.getByRole('button', { name: '新建侧会话', exact: true }).click();
+    await sidePage.getByRole('button', { name: '会话操作', exact: true }).click();
+    await sidePage.getByRole('menuitem', { name: '新建侧会话', exact: true }).click();
     if (lostReply) {
-      await sidePage.getByRole('button', { name: '核对侧会话', exact: true }).waitFor();
+      assert.equal(await sidePage.getByText(/侧会话创建结果待核对/).count(), 0);
       await sidePage.reload();
-      await sidePage.getByRole('button', { name: '核对侧会话', exact: true }).click();
+      await sideMessage.waitFor({ timeout: 6000 });
+      assert.equal(await sidePage.evaluate(() => sessionStorage.getItem('fixture-side-creates')), '1');
     }
     await sideMessage.waitFor();
     assert.equal(await sourceMessage.count(), 0);
@@ -482,9 +489,9 @@ try {
     assert.equal(await composer.inputValue(), '来源草稿');
     assert.equal(await sideMessage.count(), 0);
     await sidePage.setViewportSize({ width: 360, height: 680 });
-    const sideMenu = sidePage.locator('summary[aria-label="侧会话"]');
-    await sideMenu.click();
-    const chooseSide = sidePage.getByRole('button', { name: '侧会话', exact: true }).filter({ hasText: '侧会话' });
+    await sidePage.getByRole('button', { name: '会话操作', exact: true }).click();
+    await sidePage.getByRole('menuitem', { name: '侧会话', exact: true }).click();
+    const chooseSide = sidePage.getByRole('menuitem', { name: '侧会话', exact: true });
     const box = await chooseSide.boundingBox();
     assert.ok(box && box.x >= 0 && box.x + box.width <= 360, JSON.stringify(box));
     await sidePage.screenshot({ path: resolve(evidence, 'side-chat-list-360.png') });

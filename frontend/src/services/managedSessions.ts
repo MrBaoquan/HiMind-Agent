@@ -111,7 +111,7 @@ export type ManagedEvent = {
     runtime_provider?: ManagedProvider;
     provider_session_id?: string;
     occurred_at_ms?: number | null;
-    payload: { content?: string; label?: string; outcome?: string; request_id?: string; activity_id?: string; image_count?: number; skills?: ManagedSkillDelivery[]; review?: ManagedToolReview; artifact?: ManagedWorkflowArtifact; message_sequence?: number; from?: ManagedProvider; to?: ManagedProvider; failure?: ManagedTurnFailure; turn_duration_ms?: number };
+    payload: { plan?: { step: string; status: 'pending' | 'inProgress' | 'completed' }[]; content?: string; label?: string; outcome?: string; request_id?: string; activity_id?: string; image_count?: number; skills?: ManagedSkillDelivery[]; review?: ManagedToolReview; artifact?: ManagedWorkflowArtifact; message_sequence?: number; from?: ManagedProvider; to?: ManagedProvider; failure?: ManagedTurnFailure; turn_duration_ms?: number };
   };
 };
 export type ManagedPreview = {
@@ -221,7 +221,7 @@ export type ManagedFileReference = { path: string; identity: string };
 export type WorkspaceDirectoryEntry = { name: string; path: string; directory: boolean };
 export type WorkspaceListing<T> = { entries: T[]; truncated: boolean };
 export type WorkspaceGitEntry = { path: string; staged: string; unstaged: string };
-export type WorkspaceGitChanges = WorkspaceListing<WorkspaceGitEntry> & { repository: boolean };
+export type WorkspaceGitChanges = WorkspaceListing<WorkspaceGitEntry> & { repository: boolean; lines?: { added: number; deleted: number } };
 export type WorkspaceGitDiff = { staged: string; unstaged: string; truncated: boolean };
 export type ManagedArtifactPreview = { kind: 'text' | 'markdown'; text: string }
   | { kind: 'image'; url: string } | { kind: 'pdf'; base64: string };
@@ -447,7 +447,7 @@ export const managedSessions = {
     call<ManagedWorkspaceIntegration>('workspace.git.pr.refresh', { project_id, workspace_root }),
   synchronizeWorkspacePullRequest: (project_id: string, workspace_root: string) =>
     call<ManagedWorkspaceIntegration>('workspace.git.pr.sync', { project_id, workspace_root }),
-  workspaceChanges: (workspace_root: string) => call<WorkspaceGitChanges>('workspace.changes', { workspace_root, query: '' }),
+  workspaceChanges: (workspace_root: string, query: '' | 'summary' = '') => call<WorkspaceGitChanges>('workspace.changes', { workspace_root, query }),
   workspaceDiff: (workspace_root: string, query: string) => call<WorkspaceGitDiff>('workspace.diff', { workspace_root, query }),
   terminalOpen: (terminal_id: string, workspace_root: string, rows: number, cols: number) =>
     call<{ opened: boolean }>('terminal.open', { terminal_id, workspace_root, rows, cols }),

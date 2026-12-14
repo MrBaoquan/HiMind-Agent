@@ -1,0 +1,52 @@
+.overview-toggle[data-urgent="true"] { color: var(--conversation-accent); position: relative; }
+.overview-toggle[data-urgent="true"]::after {
+  content: ""; position: absolute; inset-block-start: 5px; inset-inline-end: 5px;
+  width: 6px; height: 6px; border-radius: 50%; background: var(--conversation-accent);
+}
+.conversation-overview {
+  --overview-shadow: 0 10px 34px rgb(0 0 0 / 14%);
+  position: absolute; inset-block-start: 10px; inset-inline-end: 16px; z-index: 15;
+  box-sizing: border-box; width: min(220px, calc(100% - 32px)); max-height: min(calc(100% - 20px), 420px);
+  overflow: auto; padding: 10px; border: 1px solid var(--conversation-divider); border-radius: 12px;
+  background: var(--conversation-surface); color: var(--conversation-text); box-shadow: var(--overview-shadow);
+  font-size: var(--fs-meta); backdrop-filter: blur(18px);
+}
+.workspace-conversation-reading:has(> .conversation-overview[data-layout="shift"]) .workspace-conversation-transcript,
+.workspace-conversation:has(.conversation-overview[data-layout="shift"]) .workspace-conversation-compose {
+  width: min(720px, calc(100% - 282px));
+  margin-inline: clamp(24px, calc(100% - 970px), calc((100% - 720px) / 2)) auto;
+}
+.conversation-overview[data-layout="overlay"] { width: min(288px, calc(100% - 32px)); }
+.conversation-overview > div:not(.overview-head) { display:flex; align-items:center; gap:8px; padding:7px 6px; }
+.conversation-overview small { overflow:hidden; text-overflow:ellipsis; max-width:54%; white-space:nowrap; }
+.conversation-overview .overview-head button { width:auto; padding:5px; }
+.conversation-overview [data-urgent="true"] { color:var(--conversation-accent); }
+.conversation-overview button:focus-visible { outline:2px solid var(--conversation-accent); outline-offset:-2px; }
+.overview-head, .conversation-overview section > div { display:flex; align-items:center; gap:8px; color:var(--conversation-muted); }
+.overview-head { justify-content:space-between; padding:3px 4px 8px; font-weight:600; color:var(--conversation-text); }
+.conversation-overview section { padding:7px 0; border-top:1px solid var(--conversation-divider); }
+.conversation-overview section > div { padding:0 4px 4px; }
+.conversation-overview section > div svg, .conversation-overview > button > svg { flex:none; }
+.conversation-overview button { min-width:0; width:100%; display:flex; align-items:center; gap:8px; padding:7px 6px; border:0; border-radius:7px; background:transparent; color:inherit; font:inherit; text-align:start; cursor:pointer; }
+.conversation-overview button:hover:not(:disabled), .conversation-overview button:focus-visible { background:var(--conversation-neutral); }
+.conversation-overview button:disabled { cursor:wait; opacity:.55; }
+.conversation-overview button span { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.conversation-overview button small, .conversation-overview section small { margin-inline-start:auto; color:var(--conversation-muted); white-space:nowrap; font-size:var(--fs-caption); }
+.conversation-overview button[data-urgent="true"] > small { color:var(--conversation-accent); font-weight:600; }
+.conversation-overview > button > svg { color:var(--conversation-muted); }
+@media (prefers-reduced-motion:no-preference) {
+  .conversation-overview { animation:conversation-overview-in 140ms ease-out both; }
+  @keyframes conversation-overview-in { from { opacity:0; transform:translateY(-3px); } to { opacity:1; transform:translateY(0); } }
+}
+.conversation-overview summary { padding: 7px 6px; cursor: pointer; border-radius: 7px; }
+.conversation-overview summary:hover { background: var(--conversation-neutral); }
+.conversation-overview summary:focus-visible { outline: 2px solid var(--conversation-accent); }
+.conversation-overview details button { padding-inline-start: 16px; }
+.overview-plan progress { width: 100%; height: 5px; accent-color: var(--conversation-accent); }
+.overview-plan ol { margin: 6px 4px 0; padding: 0; list-style: none; }
+.overview-plan li { display: flex; gap: 7px; padding-block: 3px; overflow-wrap: anywhere; color: var(--conversation-muted); }
+.overview-plan li span { flex: 0 0 14px; text-align: center; }
+.overview-plan li[aria-current] { font-weight: 600; color: var(--conversation-text); }
+.overview-plan li[aria-current] span { color: var(--conversation-accent); }
+.conversation-overview .overview-git { flex-direction: column; align-items: start; gap: 3px; }
+.conversation-overview .overview-git span { color: var(--conversation-muted); white-space: normal; overflow-wrap: anywhere; }

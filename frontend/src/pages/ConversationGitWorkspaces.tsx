@@ -40,31 +40,53 @@ function activity(row: ManagedWorkspaceObservation, snapshot?: ConversationWorkS
     ?? statuses?.find(status => status.lifecycle === 'queued' || status.lifecycle === 'unknown');
 }
 
-export function ConversationGitWorkspaceButton({ project, revision = '', label, workspace, active = true, snapshot, onSelect }: {
+export function ConversationGitWorkspaceButton({ project, revision = '', label, workspace, active = true, snapshot, onSelect, menuPanel }: {
   project: string; revision?: string; label: string; workspace?: string; active?: boolean;
   snapshot?: ConversationWorkSnapshot | null; onSelect: (selection: ConversationSelection) => void;
+  menuPanel?: { anchor: HTMLElement; onClose: () => void; onDismiss: () => void };
 }) {
   const [inventory, setInventory] = useState<{ project: string; revision: string; value: ManagedWorkspaceInventory }>();
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [opened, setOpened] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
+  const statusHeading = useRef<HTMLHeadingElement>(null);
+  const statusTitle = useId();
   useEffect(() => { setOpened(false); }, [active, project, workspace]);
   const close = () => { setOpened(false); trigger.current?.focus({ preventScroll: true }); };
   useEffect(() => {
     if (!active || !project) return;
     let canceled = false;
     function load() {
+      if (menuPanel) setFailed(false);
       void readInventory(project, revision).then(value => {
         if (!canceled) setInventory({ project, revision, value });
-      }).catch(() => { /* An unavailable Git inventory has no navigation action. */ });
+      }).catch(() => { if (!canceled && menuPanel) setFailed(true); });
     }
     load();
     window.addEventListener('focus', load);
     return () => { canceled = true; window.removeEventListener('focus', load); };
-  }, [active, project, revision]);
+  }, [active, project, revision, retry, Boolean(menuPanel)]);
   const data = inventory?.project === project && inventory.revision === revision ? inventory.value : undefined;
   const rows = data?.workspaces ?? [];
   const current = position(workspace, rows);
-  if (!active || !rows.length || (workspace !== undefined && !current)) return null;
+  const hasWorkspace = Boolean(rows.length && (workspace === undefined || current));
+  useEffect(() => { if (menuPanel && !hasWorkspace) statusHeading.current?.focus({ preventScroll: true }); }, [hasWorkspace, Boolean(menuPanel)]);
+  if (!active) return null;
+  if (menuPanel) return hasWorkspace ? <WorkspaceInventory key={project} project={project} title={label} revision={revision}
+    initial={data!} current={current} anchor={menuPanel.anchor} sidebar={false} snapshot={snapshot}
+    onClose={menuPanel.onClose} onDismiss={menuPanel.onDismiss} onSelect={selection => { menuPanel.onDismiss(); onSelect(selection); }} />
+    : <ConversationDetailsPopover className="conversation-git-popover" anchor={menuPanel.anchor} titleId={statusTitle}
+        onClose={menuPanel.onClose} onDismiss={menuPanel.onDismiss}>
+      <header className="conversation-git-head">
+        <h2 id={statusTitle} ref={statusHeading} tabIndex={-1}>当前工作区</h2>
+        <button type="button" className="btn btn-icon" aria-label="关闭工作区" onClick={menuPanel.onClose}><X size={16} aria-hidden="true" /></button>
+      </header>
+      <p role="status">{failed ? '暂未读取工作区。' : data ? '未找到当前 Git 工作区。' : '正在读取工作区…'}
+        {failed ? <button className="btn btn-quiet" type="button" onClick={() => setRetry(value => value + 1)}>重试</button> : null}
+      </p>
+    </ConversationDetailsPopover>;
+  if (!hasWorkspace) return null;
   const activeStatus = current && activity(current, snapshot, project);
   const title = workspace === undefined ? '工作区 · ' + label
     : ['当前工作区', current?.branch, current?.target_branch && '目标 ' + current.target_branch, activeStatus?.statusLabel].filter(Boolean).join(' · ');

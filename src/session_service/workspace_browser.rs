@@ -385,6 +385,8 @@ pub(crate) struct GitChanges {
     repository: bool,
     #[serde(flatten)]
     files: Listing<GitEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lines: Option<LineTotals>,
 }
 
 impl GitChanges {
@@ -393,7 +395,63 @@ impl GitChanges {
     }
 }
 
+#[derive(Default, Serialize)]
+struct LineTotals {
+    added: u64,
+    deleted: u64,
+}
+
+fn parse_numstat(bytes: &[u8]) -> Option<LineTotals> {
+    let mut lines = LineTotals::default();
+    for record in bytes.split_inclusive(|byte| *byte == 0) {
+        let mut fields = record.strip_suffix(b"\0")?.splitn(3, |byte| *byte == b'\t');
+        let added = fields.next()?;
+        let deleted = fields.next()?;
+        if fields.next()?.is_empty() {
+            return None;
+        }
+        if added == b"-" && deleted == b"-" {
+            continue;
+        }
+        lines.added = lines
+            .added
+            .checked_add(std::str::from_utf8(added).ok()?.parse().ok()?)?;
+        lines.deleted = lines
+            .deleted
+            .checked_add(std::str::from_utf8(deleted).ok()?.parse().ok()?)?;
+    }
+    Some(lines)
+}
+
+fn tracked_lines(root: &Path, filters: &[String]) -> Option<LineTotals> {
+    let mut command = git(root, filters).ok()?;
+    command.args([
+        "diff",
+        "HEAD",
+        "--numstat",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--ignore-submodules=all",
+        "--",
+        ".",
+    ]);
+    let output = git_output(command, MAX_STATUS).ok()?;
+    if output.truncated || !output.status.success() {
+        return None;
+    }
+    parse_numstat(&output.bytes)
+}
+
 pub(crate) fn changes(workspace: &str) -> Result<GitChanges, &'static str> {
+    changes_with_summary(workspace, false)
+}
+
+pub(crate) fn changes_with_summary(
+    workspace: &str,
+    summary: bool,
+) -> Result<GitChanges, &'static str> {
     let Some(GitWorkspace {
         root,
         prefix,
@@ -402,6 +460,7 @@ pub(crate) fn changes(workspace: &str) -> Result<GitChanges, &'static str> {
     else {
         return Ok(GitChanges {
             repository: false,
+            lines: None,
             files: Listing {
                 entries: vec![],
                 truncated: false,
@@ -456,6 +515,11 @@ pub(crate) fn changes(workspace: &str) -> Result<GitChanges, &'static str> {
     }
     Ok(GitChanges {
         repository: true,
+        lines: if summary {
+            tracked_lines(&root, &filters)
+        } else {
+            None
+        },
         files: Listing { entries, truncated },
     })
 }
@@ -575,6 +639,13 @@ mod tests {
     }
 
     #[test]
+    fn numstat_counts_only_text_and_rejects_partial_records() {
+        let lines = parse_numstat(b"2\t1\ta\tb\0-\t-\tbin\x003\t4\tfile\0").unwrap();
+        assert_eq!((lines.added, lines.deleted), (5, 5));
+        assert!(parse_numstat(b"1\t2\tpartial").is_none());
+    }
+
+    #[test]
     fn keeps_staged_and_unstaged_diffs_separate_in_nested_workspace() {
         let workspace = TestWorkspace::new();
         let root = workspace.0.to_str().unwrap();
@@ -588,6 +659,7 @@ mod tests {
             );
         };
         run(&["init", "-q"]);
+        assert!(changes_with_summary(root, true).unwrap().lines.is_none());
         let nested = workspace.0.join("工作 目录");
         fs::create_dir(&nested).unwrap();
         let file = nested.join("a [file].txt");
@@ -613,7 +685,15 @@ mod tests {
         fs::write(nested.join("新文件.txt"), "new\n").unwrap();
         fs::write(workspace.0.join("outside.txt"), "outside\n").unwrap();
         let root = nested.to_str().unwrap();
+        run(&["add", "outside.txt"]);
+        let summary = changes_with_summary(root, true).unwrap();
+        let lines = summary.lines.unwrap();
+        assert_eq!((lines.added, lines.deleted), (1, 2));
         let changes = changes(root).unwrap();
+        assert!(serde_json::to_value(&changes)
+            .unwrap()
+            .get("lines")
+            .is_none());
         assert!(changes.repository && !changes.files.truncated);
         assert_eq!(
             changes

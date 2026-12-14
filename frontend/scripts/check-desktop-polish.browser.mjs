@@ -255,8 +255,12 @@ try {
       checks.push({ scene: 'capability-picker', width, height, theme, area: pickerArea });
 
       await open(conversation + '&conversation-tools', theme);
-      const tools = page.getByLabel('技能与工具', { exact: true });
+      const tools = baseline ? page.getByLabel('技能与工具', { exact: true }) : page.getByRole('button', { name: '会话操作', exact: true });
       await tools.click();
+      if (!baseline) {
+        await page.getByRole('menuitem', { name: '工具与工作区', exact: true }).click();
+        await page.getByRole('menuitem', { name: '技能与工具', exact: true }).click();
+      }
       const inspector = page.getByRole('region', { name: '技能与工具详情' });
       await inspector.getByText('未发现的诊断技能', { exact: true }).waitFor();
       const toolsArea = await dimensions(inspector);

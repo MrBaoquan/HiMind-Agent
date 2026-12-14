@@ -38,8 +38,7 @@ async function failedFixture(query = '', viewport = { width: 1200, height: 850 }
   }
   await input.fill(original);
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByRole('button', { name: '编辑消息', exact: true })
-    .or(page.getByRole('button', { name: '重试回复', exact: true })).waitFor();
+  await page.getByRole('region', { name: '本轮失败', exact: true }).waitFor();
   return { page, input };
 }
 async function messages(page) { return page.locator('article.user .managed-message-text').allTextContents(); }
@@ -104,7 +103,8 @@ try {
 
   await input.fill('修改后的新需求');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByRole('button', { name: '编辑消息', exact: true }).waitFor();
+  await page.locator('article.user').filter({ hasText: '修改后的新需求' })
+    .getByRole('region', { name: '本轮失败', exact: true }).getByRole('button', { name: '编辑消息', exact: true }).waitFor();
   assert.deepEqual(await messages(page), [original, '修改后的新需求']);
   const afterSend = await backend(page);
   const sendReceipts = Object.values(afterSend.receipts).filter(receipt => receipt.turn_id);
@@ -204,7 +204,8 @@ try {
   await attachment.page.getByRole('button', { name: '编辑消息', exact: true }).click();
   await attachment.page.getByText('已放入草稿。原消息的图片和文件权限需重新选择，确认后再发送。', { exact: true }).waitFor();
   await attachment.page.getByRole('button', { name: '发送', exact: true }).click();
-  await attachment.page.getByRole('button', { name: '编辑消息', exact: true }).waitFor();
+  await attachment.page.locator('article.user').nth(1).getByRole('region', { name: '本轮失败', exact: true })
+    .getByRole('button', { name: '编辑消息', exact: true }).waitFor();
   assert.equal(await attachment.page.evaluate(() => sessionStorage.getItem('fixture-last-image-grant')), '');
   assert.equal((await backend(attachment.page)).events.filter(row => row.event.event_type === 'message.user').at(-1).event.payload.image_count, undefined);
   cases.push('recovery-does-not-reuse-original-attachment-grant');
@@ -245,7 +246,10 @@ try {
   await delayed.page.evaluate(() => window.dispatchEvent(new Event('fixture-settle-retry')));
   await delayed.page.waitForFunction(() => !document.querySelector('textarea[aria-label="消息"]').disabled);
   assert.equal(await delayed.input.inputValue(), '');
-  assert.equal(await delayed.page.getByRole('button', { name: '编辑消息', exact: true }).count(), 0);
+  // The ordinary draft action remains available. The old request must lose its recovery controls.
+  assert.equal(await delayed.page.getByRole('region', { name: '本轮失败', exact: true }).count(), 0);
+  assert.equal(await delayed.page.locator('.conversation-inline-feedback').getByRole('button', { name: '编辑消息', exact: true }).count(), 0);
+  assert.equal(await delayed.page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads')).length), 1);
   cases.push('late-request-check-cannot-restore-old-message-into-new-active-turn');
 
   const lateReveal = await failedFixture('result-actions=1&reveal-delayed=1');
@@ -273,19 +277,20 @@ try {
     await article.getByRole('button', { name: menu, exact: true }).press('Enter');
     await actions.getByRole('menu', { name: menu, exact: true }).getByRole('menuitem', { name: label, exact: true }).press('Enter');
   };
-  await openMessageAction(reply, false, '重新生成回复');
+  await openMessageAction(reply, false, '重新生成');
   await actions.waitForFunction(() => document.querySelectorAll('article.assistant').length === 2);
   assert.deepEqual(await messages(actions), ['请解释这个构建步骤。', '请解释这个构建步骤。']);
   cases.push('regenerate-adds-a-new-text-turn-and-keeps-original');
 
-  await openMessageAction(actions.locator('article.assistant').last(), false, '引用到草稿');
+  await openMessageAction(actions.locator('article.assistant').last(), false, '引用为文本');
   assert.equal(await draft.inputValue(), '> 这是可以重新生成的文字回复。\n\n');
   await actions.waitForFunction(() => document.activeElement === document.querySelector('textarea[aria-label="消息"]'));
-  await openMessageAction(actions.locator('article.user').first(), true, '编辑消息');
+  const editMessage = actions.locator('article.user').first().getByRole('button', { name: '编辑消息', exact: true });
+  await editMessage.press('Enter');
   await actions.getByRole('group', { name: '保留当前草稿' }).getByRole('button', { name: '取消' }).click();
   assert.ok((await draft.inputValue()).startsWith('> '));
   await draft.fill('');
-  await openMessageAction(actions.locator('article.user').first(), true, '编辑消息');
+  await editMessage.press('Enter');
   assert.equal(await draft.inputValue(), '请解释这个构建步骤。');
   await draft.fill('请用两句话解释这个构建步骤。');
   await post.click();

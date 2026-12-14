@@ -642,9 +642,9 @@ pub(crate) async fn invoke_managed_session(
                 "workspace.preview_media" => {
                     return workspace_browser::preview_media(&workspace, &request.query)
                 }
-                "workspace.changes" => Some(serde_json::to_value(workspace_browser::changes(
-                    &workspace,
-                )?)),
+                "workspace.changes" => Some(serde_json::to_value(
+                    workspace_browser::changes_with_summary(&workspace, request.query == "summary")?,
+                )),
                 "workspace.diff" => Some(serde_json::to_value(workspace_browser::diff(
                     &workspace,
                     &request.query,
