@@ -712,33 +712,85 @@ mod tests {
         .unwrap();
         let endpoint = discovery.endpoint.clone();
         let server = thread::spawn(move || {
-            let mut stream = crate::mcp_pipe::accept(&endpoint).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let _: ServiceFrame = read_frame(&mut reader).unwrap().unwrap();
-            write_frame(
-                &mut stream,
-                &ServiceEvent::HelloOk {
-                    protocol_version: IPC_PROTOCOL_VERSION,
-                    service_pid: 1234,
-                    agent_version: "0.3.76".to_string(),
-                    session_id: "fake-session".to_string(),
-                    registry_watchers: 1,
-                },
-            )
-            .unwrap();
-            let request: ServiceFrame = read_frame(&mut reader).unwrap().unwrap();
-            assert!(matches!(request, ServiceFrame::Mcp { .. }));
-            drop(stream);
+            // Lose a write response, then a read response. Every new connection
+            // must initialize. Only the read may be observed a second time.
+            for attempt in 0..3 {
+                let mut stream = crate::mcp_pipe::accept(&endpoint).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let hello: ServiceFrame = read_frame(&mut reader).unwrap().unwrap();
+                assert!(matches!(hello, ServiceFrame::Hello { .. }));
+                let session_id = format!("session-{attempt}");
+                write_frame(
+                    &mut stream,
+                    &ServiceEvent::HelloOk {
+                        protocol_version: IPC_PROTOCOL_VERSION,
+                        service_pid: 1234,
+                        agent_version: "0.3.76".into(),
+                        session_id: session_id.clone(),
+                        registry_watchers: 1,
+                    },
+                )
+                .unwrap();
+                for index in 0..3 {
+                    let frame: ServiceFrame = read_frame(&mut reader).unwrap().unwrap();
+                    let ServiceFrame::Mcp {
+                        request_id,
+                        payload,
+                        session_id: actual,
+                    } = frame
+                    else {
+                        panic!("expected MCP")
+                    };
+                    assert_eq!(actual, session_id);
+                    match index {
+                        0 => assert_eq!(payload["method"], "initialize"),
+                        1 => {
+                            assert_eq!(payload["method"], "notifications/initialized");
+                            continue;
+                        }
+                        _ => {
+                            let expected = if attempt == 0 {
+                                "media.workbench.render.start"
+                            } else {
+                                "media.workbench.render.status"
+                            };
+                            assert_eq!(payload["params"]["arguments"]["id"], expected);
+                            if attempt < 2 {
+                                break;
+                            }
+                        }
+                    }
+                    write_frame(&mut stream,&ServiceEvent::Mcp{
+                        session_id:session_id.clone(),request_id,
+                        payload:serde_json::json!({"jsonrpc":"2.0","id":payload["id"],"result":{"ok":true}}),
+                    }).unwrap();
+                }
+                if attempt == 2 {
+                    let end: ServiceFrame = read_frame(&mut reader).unwrap().unwrap();
+                    assert!(matches!(end, ServiceFrame::Close { .. }));
+                }
+            }
         });
-        let input = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"plugin.install\",\"arguments\":{}}}\n"
+        let input=concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"system.capability.invoke\",\"arguments\":{\"id\":\"media.workbench.render.start\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"system.capability.invoke\",\"arguments\":{\"id\":\"media.workbench.render.status\"}}}\n"
         );
         let mut input = Cursor::new(input.as_bytes());
         let mut output = Vec::new();
-        let error = crate::mcp_bridge::run_bridge_io(&scope, &root, &mut input, &mut output)
-            .expect_err("service disconnect must surface as an error");
-        assert!(error.to_string().contains("closed before returning"));
-        assert!(output.is_empty());
+        crate::mcp_bridge::run_bridge_io(&scope, &root, &mut input, &mut output).unwrap();
+        let lines = String::from_utf8(output).unwrap();
+        let replies: Vec<Value> = lines
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[1]["id"], 9);
+        assert_eq!(replies[1]["error"]["data"]["retryable"], false);
+        assert_eq!(replies[1]["error"]["data"]["reason"], "response_lost");
+        assert_eq!(replies[2]["id"], 10);
+        assert_eq!(replies[2]["result"]["ok"], true);
         server.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
