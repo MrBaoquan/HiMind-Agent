@@ -220,6 +220,12 @@ pub(crate) fn output_directory(
     )
 }
 
+fn is_extension_authoring_dir(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        ancestor.join("extensions.json").is_file() || ancestor.join("plugin.json").is_file()
+    })
+}
+
 fn output_directory_at(
     home: &Path,
     plugin_id: &str,
@@ -250,6 +256,10 @@ fn output_directory_at(
         return Err("输出默认值必须是工作区内的相对子目录".into());
     }
     let root = canonical_directory(workspace_root)?;
+    if is_extension_authoring_dir(&root) {
+        let private = private_directories(home, plugin_id, None)?;
+        return crate::path_guard::resolve_real_path(&private.data.join(default_relative));
+    }
     crate::path_guard::resolve_real_path(&root.join(default_relative))
 }
 
@@ -399,6 +409,47 @@ mod tests {
             .as_ref()
             .unwrap()
             .starts_with(&default.workspaces));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_output_directory_never_targets_extension_authoring_repo() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".himind")
+            .join("test-tmp")
+            .join(format!(
+                "himind-storage-ext-guard-{}-{}",
+                std::process::id(),
+                crate::capability::plugin::next_request_id()
+            ));
+        let home = root.join("agent-state");
+        let ext_repo = root.join("himind-short-video");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ext_repo).unwrap();
+        fs::write(ext_repo.join("extensions.json"), "{}").unwrap();
+        let resolved = output_directory_at(
+            &home,
+            "com.himind.video-cover",
+            &ext_repo,
+            None,
+            Path::new("输出/封面"),
+        )
+        .unwrap();
+        assert!(
+            !resolved.starts_with(&ext_repo),
+            "default output leaked into extension authoring repo: {}",
+            resolved.display()
+        );
+        let expected_prefix = private_directories(&home, "com.himind.video-cover", None)
+            .unwrap()
+            .data;
+        let resolved_display = PathBuf::from(crate::skill::target::display_path(&resolved));
+        assert!(
+            resolved_display.starts_with(&expected_prefix),
+            "expected output under plugin private data dir {}, got {}",
+            expected_prefix.display(),
+            resolved_display.display()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

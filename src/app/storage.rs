@@ -16,6 +16,7 @@
 use crate::path_guard::TrustedRoot;
 use crate::store::paths;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -234,10 +235,11 @@ pub(crate) fn report(keep: usize) -> Result<StorageReport, Box<dyn Error>> {
                 "拓展开发版本槽",
                 &development_versions_path,
                 &format!("每个插件保留当前激活、上一版与最近 {keep} 个激活"),
-                plan_development_versions_in(
+                plan_development_versions_with_known_in(
                     &development_versions_path,
                     keep,
                     &crate::plugin_authoring::protected_development_slots(),
+                    active_development_plugin_ids().as_ref(),
                 ),
             ),
             cleanup_option(
@@ -320,12 +322,14 @@ pub(crate) fn cleanup_cache() -> Result<CleanupOutcome, Box<dyn Error>> {
     run(plan, DRAFT_KEEP_DEFAULT)
 }
 
-/// 清理 `plugin-development-versions` 里的历史激活槽位。
+/// 清理 `plugin-development-versions` 里的历史激活槽位（含已下线/移除插件的孤儿槽位）。
 pub(crate) fn cleanup_development_versions(keep: usize) -> Result<CleanupOutcome, Box<dyn Error>> {
-    let plan = plan_development_versions_in(
+    let protected = crate::plugin_authoring::protected_development_slots();
+    let plan = plan_development_versions_with_known_in(
         &crate::plugin_authoring::development_versions_root(),
         keep,
-        &crate::plugin_authoring::protected_development_slots(),
+        &protected,
+        active_development_plugin_ids().as_ref(),
     )?;
     run(plan, DRAFT_KEEP_DEFAULT)
 }
@@ -508,18 +512,60 @@ fn canonical_or_self(path: PathBuf) -> PathBuf {
 // 拓展开发版本槽
 // ---------------------------------------------------------------------------
 
+/// 当前所有已注册工作区中仍存在的插件 ID 集合；若尚未发现任何扩展则返回 `None`
+/// 以避免在工作区暂时未绑定时误回收。
+fn active_development_plugin_ids() -> Option<HashSet<String>> {
+    let discovered = crate::extension_workspace::discover();
+    if discovered.is_empty() {
+        return None;
+    }
+    let mut ids: HashSet<String> = discovered
+        .into_iter()
+        .filter(|item| item.kind == "plugin")
+        .map(|item| item.id)
+        .collect();
+    for (plugin_id, _) in crate::capability::plugin::development_plugin_entries() {
+        ids.insert(plugin_id);
+    }
+    Some(ids)
+}
+
 /// `plugin-development-versions/<插件ID>/<候选SHA256>/`：每次激活把整份构建复制进来。
 /// 只有激活台账里登记的当前激活与 `previous_sha256` 会被回滚用到，其余都是历史。
+#[cfg_attr(not(test), allow(dead_code))]
 fn plan_development_versions_in(
     root: &Path,
     keep: usize,
     protected: &[PathBuf],
 ) -> Result<CleanupPlan, Box<dyn Error>> {
+    plan_development_versions_with_known_in(root, keep, protected, None)
+}
+
+fn plan_development_versions_with_known_in(
+    root: &Path,
+    keep: usize,
+    protected: &[PathBuf],
+    known_plugins: Option<&HashSet<String>>,
+) -> Result<CleanupPlan, Box<dyn Error>> {
     let mut plan = CleanupPlan::default();
     if !root.is_dir() {
         return Ok(plan);
     }
+    let trusted_root = TrustedRoot::new(root)?;
     for plugin in child_dirs(root) {
+        let plugin_id = file_name(&plugin);
+        let orphaned = known_plugins.is_some_and(|known| !known.contains(&plugin_id));
+        if orphaned {
+            let children = child_dirs(&plugin);
+            let has_staging = children.iter().any(|path| file_name(path).starts_with('.'));
+            let has_protected = children.iter().any(|path| is_protected(path, protected));
+            if !has_staging && !has_protected {
+                let bytes = path_size(&plugin);
+                let resolved = trusted_root.ensure_within(&plugin, "清理已下线插件开发版本槽")?;
+                plan.items.push((resolved, bytes));
+                continue;
+            }
+        }
         plan.items
             .extend(plan_development_slots_in(&plugin, keep, protected)?.items);
     }
@@ -987,6 +1033,28 @@ mod tests {
         write_slot(&root, "com.example.plugin", ".staging-123");
         let plan = plan_development_versions_in(&root, 1, &[]).unwrap();
         assert!(plan.items.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 已下线/移出工作区的孤儿插件目录在没有任何受保护或 staging 槽位时整目录回收。
+    #[test]
+    fn development_version_plan_reclaims_orphaned_retired_plugins() {
+        let root = scratch("dev-versions-orphan");
+        write_slot(&root, "com.example.active", "aaaa");
+        write_slot(&root, "com.example.retired", "bbbb");
+        write_slot(&root, "com.example.protected-retired", "cccc");
+        let known: std::collections::HashSet<String> =
+            ["com.example.active".to_string()].into_iter().collect();
+        let protected = vec![root.join("com.example.protected-retired/cccc")];
+        let plan =
+            super::plan_development_versions_with_known_in(&root, 1, &protected, Some(&known))
+                .unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert!(
+            plan.items[0].0.ends_with(Path::new("com.example.retired")),
+            "expected orphaned retired plugin dir to be reclaimed, got {:?}",
+            plan.items
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
