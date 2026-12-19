@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { buildLocalProject } from '../src/services/extensionBuild.ts';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -6,6 +7,7 @@ import { dirname, join } from 'node:path';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const page = readFileSync(join(root, 'src/pages/ExtensionDevelopmentPage.tsx'), 'utf8');
 const main = readFileSync(join(root, 'src/main.tsx'), 'utf8');
+const builder = readFileSync(join(root, 'src/services/extensionBuild.ts'), 'utf8');
 const css = readFileSync(join(root, 'styles.css'), 'utf8');
 
 // A frozen indeterminate spinner looks like a stalled build. Keep its
@@ -48,8 +50,8 @@ assert.doesNotMatch(page, /运行时：\{active/, 'activation facts must not rep
 assert.match(css, /\.development-build-summary > \.development-activation-facts > span \{[^}]*color: var\(--text\);[^}]*line-height: 1\.5;/, 'fact entries must be plain text, not pills');
 assert.doesNotMatch(css, /\.development-activation-facts > span \{[^}]*border-radius: 999px/, 'fact entries must not fall back to pill styling');
 assert.ok(page.includes('title={`${project.name} · ${listMeta(project)}`}'), 'truncated project rows must expose the full name on hover');
-assert.match(page, /replace\(\/\^\\\/\\\/\\\?\\\/UNC\\\//, 'Windows verbatim UNC paths must normalize');
-assert.match(page, /replace\(\/\^\\\/\\\/\\\?\\\//, 'Windows verbatim drive paths must normalize');
+assert.match(builder, /replace\(\/\^\\\/\\\/\\\?\\\/UNC\\\//, 'Windows verbatim UNC paths must normalize');
+assert.match(builder, /replace\(\/\^\\\/\\\/\\\?\\\//, 'Windows verbatim drive paths must normalize');
 assert.match(page, /clients\.length \? `\$\{clients\.length\} 个客户端`/, 'visibility facts must summarize clients instead of listing every client');
 assert.match(page, /title=\{visibilityTitle \|\| undefined\}/, 'visibility facts must keep the complete surface list in a tooltip');
 assert.ok(!page.includes('恢复上一开发版'), 'development detail must not expose the rollback action');
@@ -62,5 +64,53 @@ assert.match(css, /@container agent-main \(max-width: 880px\) \{[\s\S]*?\.develo
 assert.match(css, /@container agent-main \(max-width: 880px\) \{[\s\S]*?\.instruction-panel-head \{ min-height: 36px; \}/, 'compact project rules must retain a usable detail viewport');
 assert.match(css, /@container detail-pane \(min-width: 500px\) and \(max-width: 640px\) \{[\s\S]*?\.development-detail-header \{[^}]*flex-direction: row;/, 'minimum desktop detail header must keep title and actions on one row');
 assert.match(css, /@container detail-pane \(min-width: 500px\) and \(max-width: 640px\) \{[\s\S]*?\.development-detail-actions \{[^}]*width: auto;[^}]*margin: 0 0 0 auto;/, 'minimum desktop actions must not reserve a second row');
+
+assert.match(page, /progress\.stage === 'activating'.*正在启用本机开发版/);
+assert.match(main, /await buildLocalProject\(agentApi, projectId, onProgress\)/);
+
+async function localBuild(kind: string, fault = '') {
+  const calls: string[] = [];
+  const progress: string[] = [];
+  const sha = 'a'.repeat(64);
+  const workspace = 'F:\\repo';
+  const source = workspace + '\\project';
+  const manifest = { id: 'sample', version: '1.2.3' };
+  const api = new Proxy({}, {
+    get(_, method: string) {
+      return async (...args: unknown[]) => {
+        calls.push(method);
+        if (method === 'buildExtensionProject') {
+          return { kind, draft: { manifest, definition: manifest, package_id: manifest.id, version: manifest.version,
+            candidate_sha256: sha, workspace_path: workspace, source_root: source, workspace_root: workspace } };
+        }
+        if (method === 'activateExtensionCandidate') {
+          assert.deepEqual(args, [kind, { ...manifest, workspace_root: workspace, candidate_sha256: sha }]);
+          const target = kind === 'workflow' ? source : workspace;
+          return { activation: { kind, version: manifest.version, extension_id: manifest.id,
+            candidate_sha256: fault === 'wrong-sha' ? 'b'.repeat(64) : sha,
+            target: { workspace_root: fault === 'other-root' ? 'F:\\other' : '\\\\?\\' + target },
+            status: fault === 'partial' ? 'partial' : 'active' } };
+        }
+        assert.deepEqual(args, [manifest.id, manifest.version, sha]);
+        if (fault && method.startsWith(fault)) throw new Error(fault);
+      };
+    },
+  }) as Parameters<typeof buildLocalProject>[0];
+  const run = buildLocalProject(api, 'local', stage => progress.push(stage));
+  if (fault) await assert.rejects(run, /test|confirm|收据|未完全启用/);
+  else await run;
+  return { calls, progress };
+}
+
+for (const [kind, name] of [['plugin', 'Plugin'], ['skill', 'Skill'], ['workflow', 'Workflow'], ['expert', 'Expert'], ['instruction', 'InstructionPack']]) {
+  const auto = ['plugin', 'skill', 'workflow'].includes(kind);
+  const { calls, progress } = await localBuild(kind);
+  assert.deepEqual(calls, ['buildExtensionProject', 'test' + name + 'Draft', 'confirm' + name + 'Draft', ...(auto ? ['activateExtensionCandidate'] : [])]);
+  assert.deepEqual(progress, ['building', 'confirming', ...(auto ? ['activating'] : [])]);
+}
+for (const fault of ['test', 'confirm', 'wrong-sha', 'other-root', 'partial']) {
+  const { calls } = await localBuild('skill', fault);
+  assert.equal(calls.includes('activateExtensionCandidate'), !['test', 'confirm'].includes(fault));
+}
 
 console.log('extension activation UI checks passed');

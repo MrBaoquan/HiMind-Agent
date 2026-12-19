@@ -1,3 +1,4 @@
+import { mediaSection } from '../data/extensionScenarios';
 import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useState } from 'react';
 import { AppWindow, ArrowLeft, Blocks, Bot, Copy, Download, ExternalLink, FolderOpen, MonitorUp, Plus, RefreshCw, Search, ShieldCheck, Store, Trash2, X } from 'lucide-react';
@@ -326,6 +327,15 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
           <div className="plugin-view-list">
             {item.views?.map(view => <div className="plugin-view-row" key={view.id}><MonitorUp size={17} /><div><strong>{view.title}</strong></div><div className="actions-row"><button className="btn btn-primary" onClick={() => onOpenView(item.id, view.id)}><ExternalLink size={15} />打开</button><button className="btn" onClick={() => onCreateShortcut(item.id, view.id, view.title)}>创建快捷方式</button></div></div>)}
             {capabilities.length ? <div className="plugin-view-row"><Bot size={17} /><div><strong>AI 工具</strong><small>{capabilities.length} 个能力可供 AI 使用</small></div></div> : null}
+            {item.id === 'com.himind.media-library' && [...new Set(capabilities.map(tool => mediaSection(tool.id)))].map(label => {
+              const tools = capabilities.filter(tool => mediaSection(tool.id) === label);
+              return <details key={label} className="plugin-detail-section">
+                <summary>{label} · {tools.length}</summary>
+                {tools.map(tool => <div className="plugin-view-row" key={tool.id}><div>
+                  <strong>{tool.name || tool.id}</strong><small>{tool.description || tool.id}</small>
+                </div></div>)}
+              </details>;
+            })}
             {!item.views?.length && !capabilities.length ? <div className="plugin-section-empty">未声明可用功能</div> : null}
           </div>
         </section>

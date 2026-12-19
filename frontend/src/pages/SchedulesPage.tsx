@@ -1,14 +1,18 @@
 import { useSecondarySidebar } from '../components/SecondarySidebarContext';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { personalImApi, type PersonalImInstance } from '../services/personalIm';
-import { BookOpen, CalendarClock, CircleAlert, FolderOpen, Pause, Pencil, Play, Power, Search, Store, Trash2, X } from 'lucide-react';
+import { BookOpen, CalendarClock, CircleAlert, Ellipsis, FolderOpen, Pause, Pencil, Play, Plus, Power, Search, Store, Trash2, X } from 'lucide-react';
+import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
+import './ScheduleDetails.css';
+import { ScheduleTimePicker } from './ScheduleTimePicker';
+import { describeTime } from './scheduleTime';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState, PageHeader, Pill } from '../components/Common';
 import { WorkflowSplitView } from '../components/WorkflowSplitView';
 import { ThemeBudgetPreview, ThemeMultiSelect, TopicTagsInput } from '../components/WorkflowThemeInputs';
 import { TopicGroupsBudgetPreview, TopicGroupsEditor } from '../components/WorkflowTopicGroups';
 import type { MissionScheduleHistory, MissionScheduleOccurrence, Schedule, ScheduleInput, ScheduleList, SkillRun, WorkflowCenterSnapshot, WorkflowPreflight, WorkflowRunPreset, WorkspaceRegistrySnapshot } from '../services/agentApi';
-import { formatCompactStamp, formatCountdown, formatRelativeStamp, formatStamp, formatTimezone, useNowTick } from '../timeFormat';
+import { formatCountdown, formatRelativeStamp, formatStamp, formatTimezone, useNowTick } from '../timeFormat';
 import { formatElapsedCn, toEpochSeconds } from './workflowRunView';
 import { shortRunId } from './taskView';
 import {
@@ -92,93 +96,6 @@ const EMPTY_DRAFT: Draft = {
   form: {},
   presetId: '',
 };
-
-const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-
-/**
- * 预设表之外的表达式再做一次保守推断：只认「固定分 + 固定时」这种没有歧义的写法，
- * 于是 `0 3 * * *` 也能说成「每天 03:00」，而不是把 `0 3 * * *` 原样端给用户。
- * 只要出现步长、范围、列表，就返回空串——猜错一句中文说明，比让用户多看一次原始表达式更糟。
- */
-function describeSimpleCron(normalized: string) {
-  const [minute, hour, day, month, weekday] = normalized.split(' ');
-  if (month !== '*') return '';
-  if (!/^\d{1,2}$/.test(minute) || !/^\d{1,2}$/.test(hour)) return '';
-  if (Number(minute) > 59 || Number(hour) > 23) return '';
-  const time = `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
-  if (day === '*' && weekday === '*') return `每天 ${time}`;
-  if (day === '*' && /^[0-7]$/.test(weekday)) return `${WEEKDAY_NAMES[Number(weekday) % 7]} ${time}`;
-  if (weekday === '*' && /^\d{1,2}$/.test(day)) return `每月 ${Number(day)} 日 ${time}`;
-  return '';
-}
-
-/** 常见 cron 的中文说明；命中不了就只显示表达式，不猜语义。 */
-export function cronDescription(cron: string) {
-  const normalized = cron.trim().replace(/\s+/g, ' ');
-  const presets: Record<string, string> = {
-    '* * * * *': '每分钟',
-    '*/5 * * * *': '每 5 分钟',
-    '*/15 * * * *': '每 15 分钟',
-    '*/30 * * * *': '每 30 分钟',
-    '0 * * * *': '每小时整点',
-    '0 9 * * *': '每天 09:00',
-    '0 18 * * *': '每天 18:00',
-    '30 9 * * 1-5': '工作日 09:30',
-    '0 9 * * 1': '每周一 09:00',
-    '0 9 1 * *': '每月 1 日 09:00',
-  };
-  return presets[normalized] || describeSimpleCron(normalized);
-}
-
-const CRON_FIELD_NAMES = ['分钟', '小时', '日期', '月份', '星期'];
-const CRON_FIELD_RANGES: Array<[number, number]> = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
-
-/**
- * 前端只做语法和范围校验，真正的调度仍由 Agent 服务负责。
- * 这样用户在保存前就能知道「少了字段」还是「某一段超出范围」，而不是只收到一个通用失败提示。
- */
-export function validateCronExpression(value: string) {
-  const normalized = value.trim().replace(/\s+/g, ' ');
-  if (!normalized) return '请填写 Cron 表达式（分 时 日 月 周）';
-  const fields = normalized.split(' ');
-  if (fields.length !== 5) return 'Cron 需要 5 个字段：分 时 日 月 周，例如 0 9 * * *';
-
-  for (let index = 0; index < fields.length; index += 1) {
-    const field = fields[index];
-    const [minimum, maximum] = CRON_FIELD_RANGES[index];
-    if (!/^[0-9*/,-]+$/.test(field)) {
-      return `第 ${index + 1} 段（${CRON_FIELD_NAMES[index]}）包含不支持的字符`;
-    }
-    for (const part of field.split(',')) {
-      if (!part) return `第 ${index + 1} 段（${CRON_FIELD_NAMES[index]}）格式不完整`;
-      const [base, step] = part.split('/');
-      if (part.split('/').length > 2 || (step !== undefined && (!/^\d+$/.test(step) || Number(step) < 1))) {
-        return `第 ${index + 1} 段（${CRON_FIELD_NAMES[index]}）的步长必须是正整数`;
-      }
-      const range = base === '*' ? null : base.split('-');
-      if (range && range.length > 2) return `第 ${index + 1} 段（${CRON_FIELD_NAMES[index]}）范围格式不正确`;
-      if (range) {
-        for (const raw of range) {
-          if (!/^\d+$/.test(raw)) return `第 ${index + 1} 段（${CRON_FIELD_NAMES[index]}）只能使用数字`;
-          const number = Number(raw);
-          if (number < minimum || number > maximum) return `${CRON_FIELD_NAMES[index]}必须在 ${minimum}-${maximum} 之间`;
-        }
-        if (range.length === 2 && Number(range[0]) > Number(range[1])) {
-          return `第 ${index + 1} 段（${CRON_FIELD_NAMES[index]}）的起始值不能大于结束值`;
-        }
-      }
-    }
-  }
-  return '';
-}
-
-const CRON_PRESETS: Array<{ cron: string; label: string }> = [
-  { cron: '0 9 * * *', label: '每天 09:00' },
-  { cron: '30 9 * * 1-5', label: '工作日 09:30' },
-  { cron: '0 * * * *', label: '每小时' },
-  { cron: '*/15 * * * *', label: '每 15 分钟' },
-  { cron: '0 9 * * 1', label: '每周一 09:00' },
-];
 
 function targetLabel(kind: string) {
   return ({ workflow: '工作流', skill: '技能', mission: '协作任务' } as Record<string, string>)[kind] || kind;
@@ -650,7 +567,6 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
   // 换来的是空白和一次多余的视觉停留。计划少了就把位置还给列表本身。
   const showSummary = totalSchedules > 5;
   const showListTools = totalSchedules >= 8;
-  const cronError = validateCronExpression(draft.cron);
   // 这条计划引用的预设：只读详情要显示它的名字，让「参数从哪来」一眼可见。
   const selectedPreset = useMemo(
     () => (selected?.preset_id ? presets.find(item => item.id === selected.preset_id) || null : null),
@@ -708,7 +624,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
       if (scheduleStatusFilter === 'paused' && item.enabled) return false;
       if (scheduleStatusFilter === 'failed' && item.last_status !== 'failed') return false;
       if (!query) return true;
-      const haystack = [item.id, targetName(item.kind, item.target_id), item.target_id, item.cron].join(' ').toLocaleLowerCase();
+      const haystack = [item.id, targetName(item.kind, item.target_id), item.target_id, describeTime(item.cron)].join(' ').toLocaleLowerCase();
       return haystack.includes(query);
     });
   }, [list, scheduleSearch, scheduleStatusFilter, workflows, skills]);
@@ -754,6 +670,18 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
   // 计划是「等在那里」的能力：只要选中了计划或列表里有触发出来的运行，
   // 就用统一的秒级心跳推进「下次执行」倒计时和运行态文案，页面不再是一张静止快照。
   const nowMs = useNowTick(active && (Boolean(selected) || liveRuns.size > 0));
+  // The scheduler can use a different UTC offset from the machine viewing this plan.
+  const scheduleClock = useMemo(() => {
+    const zone = formatTimezone(list?.timezone);
+    if (!list?.timezone) return { label: zone, format: (stamp: unknown) => formatStamp(stamp) };
+    try {
+      const timeZone = zone.replace(/^UTC(?=[+-])/, '');
+      const label = new Intl.DateTimeFormat('zh-CN', { timeZone }).resolvedOptions().timeZone;
+      return { label: /^[+-]/.test(label) ? 'UTC' + label : label, format: (stamp: unknown) => formatStamp(stamp, { timeZone }) };
+    } catch {
+      return { label: '本机时区', format: (stamp: unknown) => formatStamp(stamp) };
+    }
+  }, [list?.timezone]);
 
   function applySchedule(item: Schedule) {
     setSelectedId(item.id);
@@ -1135,10 +1063,6 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
       setError('请选择要定时运行的目标');
       return;
     }
-    if (cronError) {
-      setError(cronError);
-      return;
-    }
     if (draft.kind === 'workflow' && !skipPreflight && !(await runWorkflowPreflight(parsed))) {
       // 运行条件没就绪不该阻止「先把计划建起来」：这里放行一次，但要用户明确再点一下，
       // 并且只对"这份没改动的草稿"有效，不会悄无声息地存下一条跑不起来的计划。
@@ -1379,7 +1303,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
             <strong>全部计划</strong>
             <span className="workflow-library-actions workflow-library-actions-primary">
               <span className="section-count">{filteredSchedules.length !== totalSchedules ? `${filteredSchedules.length} / ${totalSchedules} 条` : `${totalSchedules} 条`}</span>
-              <button type="button" className="btn btn-primary" onClick={beginNew}><CalendarClock size={14} />新建定时计划</button>
+              <button type="button" className="btn btn-quiet btn-icon" title="新建定时计划" aria-label="新建定时计划" onClick={beginNew}><Plus size={17} aria-hidden="true" /></button>
             </span>
           </div>
           {showListTools ? (
@@ -1426,10 +1350,10 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                     <small>{liveState
                       ? (liveSeconds !== null ? `已运行 ${formatElapsedCn(liveSeconds)}` : liveState.label)
                       : legacy && item.enabled
-                        ? `待升级 · ${cronDescription(item.cron) || item.cron}`
+                        ? `待升级 · ${describeTime(item.cron)}`
                         : item.enabled
-                        ? `${cronDescription(item.cron) || item.cron} · 下次 ${formatCompactStamp(item.next_run_at, nowMs)}`
-                        : `已停用 · ${cronDescription(item.cron) || item.cron}`}</small>
+                        ? `下次 ${scheduleClock.format(item.next_run_at)} · ${scheduleClock.label}`
+                        : `已停用 · ${describeTime(item.cron)}`}</small>
                   </span>
                   {/* 默认启用是常态，不用每行再挂一个「已启用」：异常状态才值得占一格。
                       「已停用」也不再挂胶囊——这一行只有 151–177px 放文字，62px 的胶囊
@@ -1504,25 +1428,10 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                       ? <Pill kind="danger">上次失败</Pill>
                       : null}
               </div>
-              {/* 编辑态跟着表单里的 Cron 走：改完表达式在这里就能看到「什么时候跑」。
-                  只剩一句「按时区运行」等于没告诉用户任何事。 */}
-              <p>{editMode
-                ? [
-                    cronDescription(draft.cron) || draft.cron.trim(),
-                    `时区 ${formatTimezone(list?.timezone)}`,
-                  ].filter(Boolean).join(' · ') || `时区 ${formatTimezone(list?.timezone)}`
-                : selected
-                  ? [
-                      cronDescription(selected.cron) || selected.cron,
-                      `时区 ${formatTimezone(list?.timezone)}`,
-                    ].filter(Boolean).join(' · ')
-                  : `时区 ${formatTimezone(list?.timezone)}`}</p>
+              <p>{[editMode ? describeTime(draft.cron) : selected && describeTime(selected.cron), scheduleClock.label].filter(Boolean).join(' · ')}</p>
             </div>
             <div className="workflow-detail-actions">
-              {/* 对象级动作跟对象走，位置与技能、插件、工作流一致：主操作 → 次要 → 危险，
-                  同一簇右对齐。
-                  启停不在这里：左侧列表行尾那枚开关已经是这个状态的唯一控件。
-                  删除和启停不同，是真的会把这条计划从存储里拿掉，所以按下先过一遍确认弹窗。 */}
+              {/* 启停仍在侧栏。删除由更多菜单进入，沿用二次确认。 */}
               {!editMode && selected ? (
                 <>
                   {!requiresUpgrade ? <button type="button" className="btn btn-primary" disabled={Boolean(busy)} onClick={() => void runNow(selected)}>
@@ -1532,22 +1441,17 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                       : busy.startsWith('run:') ? '启动中' : '立即运行'}
                   </button> : null}
                   <button type="button" className={requiresUpgrade ? 'btn btn-primary' : 'btn'} disabled={Boolean(busy)} onClick={beginEdit}><Pencil size={14} />{requiresUpgrade ? '升级执行权限' : '编辑'}</button>
-                  {!requiresUpgrade ? <button
-                    type="button"
-                    className="btn btn-danger-quiet"
-                    title="删除这条计划"
-                    disabled={Boolean(busy)}
-                    onClick={() => {
+                  {!requiresUpgrade ? <ActionMenu title="计划操作" variant="icon" disabled={Boolean(busy)} icon={<Ellipsis size={17} aria-hidden="true" />}>
+                    {close => <ActionMenuItem danger label="删除计划" icon={<Trash2 size={15} aria-hidden="true" />} onClick={() => {
+                      close();
                       setPendingConfirm({
                         title: '确认删除定时计划？',
                         description: `删除「${planDisplayName(selected, targetName)}」后它不再按周期运行，运行记录里已有的结果会保留。`,
                         confirmText: '确认删除',
                         run: () => void remove(selected.id),
                       });
-                    }}
-                  >
-                    <Trash2 size={14} />{busy.startsWith('delete:') ? '删除中' : '删除计划'}
-                  </button> : null}
+                    }} />}
+                  </ActionMenu> : null}
                 </>
               ) : null}
             </div>
@@ -1559,15 +1463,15 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                   {/* 停用的计划不会再跑，next_run_at 也不再推进：这一格说状态，不说一个不会发生的时刻。 */}
                   <div>
                     <span>{selected.kind === 'mission' ? '下次触发' : '下次执行'}</span>
-                    <strong>{requiresUpgrade ? (selected.enabled ? '待升级' : '已停用') : selected.enabled ? formatCompactStamp(selected.next_run_at, nowMs) : '已停用'}</strong>
+                    <strong>{requiresUpgrade ? (selected.enabled ? '待升级' : '已停用') : selected.enabled ? scheduleClock.format(selected.next_run_at) : '已停用'}</strong>
                     {/* 出路跟着状态写在这里，而不是再占一行说明：启停控件只在左侧列表行尾，
                         详情不再挂第二枚按钮，也没有第二处说「已停用」。 */}
-                    <small>{requiresUpgrade ? '旧计划需升级执行权限后才能启用或立即创建任务。' : selected.enabled ? formatCountdown(selected.next_run_at, nowMs) : '打开左侧的开关后恢复自动运行'}</small>
+                    <small>{requiresUpgrade ? '旧计划需升级执行权限后才能启用或立即创建任务。' : selected.enabled ? [scheduleClock.label, formatCountdown(selected.next_run_at, nowMs)].filter(Boolean).join(' · ') : '打开左侧的开关后恢复自动运行'}</small>
                   </div>
                   <div className="schedule-last-result">
                     <span>上次结果</span>
                     <strong>{lastResultLabel(selected)}</strong>
-                    {selected.last_run_at ? <small>{formatStamp(selected.last_run_at)}</small> : null}
+                    {selected.last_run_at ? <small>{scheduleClock.format(selected.last_run_at)} · {scheduleClock.label}</small> : null}
                     {selected.last_error ? <ScheduleRunDiagnostic key={selected.id + ':' + selected.last_error} error={selected.last_error} /> : null}
                     {selected.kind === 'workflow' && onOpenWorkflowRun && selected.last_run_id
                       ? <button type="button" className="btn" onClick={() => onOpenWorkflowRun(selected.last_run_id)}>{selected.last_error ? '查看失败运行' : '查看上次运行'}</button>
@@ -1901,21 +1805,13 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
               </section>
             )}
             <section>
-              <h3>什么时候跑</h3>
-              <div className="workflow-start-fields">
-                <label className="workflow-start-field-wide schedule-cron-field">
-                  <span>运行计划（分 时 日 月 周）</span>
-                  <input value={draft.cron} placeholder="0 9 * * *" spellCheck={false} aria-invalid={Boolean(cronError)} onChange={event => setDraft(current => ({ ...current, cron: event.target.value }))} />
-                  <small className={cronError ? 'workflow-start-field-error' : 'workflow-start-hint'}>
-                    {cronError || cronDescription(draft.cron) || '格式：分 时 日 月 周 · 例如每天 09:00 可用 0 9 * * *'}
-                  </small>
-                </label>
-                <div className="workflow-start-field-wide schedule-presets">
-                  {CRON_PRESETS.map(preset => (
-                    <button type="button" key={preset.cron} className="btn" onClick={() => setDraft(current => ({ ...current, cron: preset.cron }))}>{preset.label}</button>
-                  ))}
-                </div>
-              </div>
+              <h3>执行时间</h3>
+              <ScheduleTimePicker
+                key={storedId}
+                value={draft.cron}
+                zone={scheduleClock.label}
+                onChange={cron => setDraft(current => ({ ...current, cron }))}
+              />
             </section>
             <section>
               <h3>其他</h3>
@@ -1952,9 +1848,8 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                 <div className="workflow-section-title"><strong>这条计划</strong></div>
                 <div className="schedule-facts">
                   <div>
-                    <span>运行周期</span>
-                    <strong>{cronDescription(selected.cron) || selected.cron}</strong>
-                    {cronDescription(selected.cron) ? <small>{selected.cron}</small> : null}
+                    <span>执行周期</span>
+                    <strong>{describeTime(selected.cron)}</strong>
                   </div>
                   <div><span>运行目标</span><strong>{targetLabel(selected.kind)} · {targetName(selected.kind, selected.target_id)}</strong></div>
                   {/*

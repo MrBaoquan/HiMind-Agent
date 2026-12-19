@@ -22,3 +22,12 @@
 .skill-browser.shared-search { grid-template-rows: 36px minmax(0, 1fr); }
 .workflow-library-filters.shared-search { grid-template-columns: minmax(0, 1fr); }
 .workflow-library-filters.shared-search > select { width: min(100%, 160px); }
+
+.market-page .market-tools[hidden] { display: none; }
+.market-page .market-browser:has(.market-tools[hidden]) { grid-template-rows: auto minmax(0, 1fr); }
+.market-kind-bar .extension-search-toolbar { align-items: center; }
+.market-kind-bar .extension-search-toolbar .market-clear-filters { max-width: 100%; color: var(--primary); }
+.market-clear-filters span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.market-kind-bar .extension-search-toolbar .btn[aria-expanded=true] { background: var(--color-selected); color: var(--text); }
+.market-page .market-tools select { min-height: var(--control-h); font-size: var(--fs-body); }
+.market-page .market-tools .market-refine { gap: 8px; }

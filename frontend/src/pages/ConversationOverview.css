@@ -1,4 +1,10 @@
+.overview-toggle[data-has-overview="true"] { position:relative; }
+.overview-toggle[data-has-overview="true"]:not([data-urgent="true"])::before {
+  content:""; position:absolute; inset-block-end:4px; inset-inline-end:4px;
+  width:4px; height:4px; border-radius:50%; background:var(--conversation-muted); opacity:.72;
+}
 .overview-toggle[data-urgent="true"] { color: var(--conversation-accent); position: relative; }
+
 .overview-toggle[data-urgent="true"]::after {
   content: ""; position: absolute; inset-block-start: 5px; inset-inline-end: 5px;
   width: 6px; height: 6px; border-radius: 50%; background: var(--conversation-accent);
@@ -11,11 +17,11 @@
   background: var(--conversation-surface); color: var(--conversation-text); box-shadow: var(--overview-shadow);
   font-size: var(--fs-meta); backdrop-filter: blur(18px);
 }
-.workspace-conversation-reading:has(> .conversation-overview[data-layout="shift"]) .workspace-conversation-transcript,
-.workspace-conversation:has(.conversation-overview[data-layout="shift"]) .workspace-conversation-compose {
-  width: min(720px, calc(100% - 282px));
-  margin-inline: clamp(24px, calc(100% - 970px), calc((100% - 720px) / 2)) auto;
+.workspace-conversation-actions .btn.btn-icon:is(.overview-toggle, .conversation-change-shortcut) { width: auto; padding-inline: 6px; gap: 4px; font-size: var(--fs-meta); white-space: nowrap; }
+@media (min-width: 961px) {
+  .workspace-conversation-actions .btn.btn-icon:is(.overview-toggle, .conversation-change-shortcut):has(span) { border-radius: var(--radius-control); }
 }
+@media (max-width: 960px) { .workspace-conversation-actions :is(.overview-toggle, .conversation-change-shortcut) span { display: none; } }
 .conversation-overview[data-layout="overlay"] { width: min(288px, calc(100% - 32px)); }
 .conversation-overview > div:not(.overview-head) { display:flex; align-items:center; gap:8px; padding:7px 6px; }
 .conversation-overview small { overflow:hidden; text-overflow:ellipsis; max-width:54%; white-space:nowrap; }
@@ -50,3 +56,5 @@
 .overview-plan li[aria-current] span { color: var(--conversation-accent); }
 .conversation-overview .overview-git { flex-direction: column; align-items: start; gap: 3px; }
 .conversation-overview .overview-git span { color: var(--conversation-muted); white-space: normal; overflow-wrap: anywhere; }
+
+@media (min-width: 961px) { .overview-toggle[data-has-overview="true"]:not([data-urgent="true"])::before { display: none; } }

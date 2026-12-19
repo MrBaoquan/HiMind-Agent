@@ -78,7 +78,8 @@ try {
   await page.close();
 
   await open('fifo');
-  await send('暂停期间的新消息');
+  await textbox(page).fill('暂停期间的新消息');
+  await button(page, '加入队尾').click();
   await inbox(page).getByText('暂停期间的新消息', { exact: true }).waitFor();
   assert.deepEqual((await ledger(page)).inbox.map(item => item.state), ['failed', 'queued', 'queued']);
   await button(page, '继续队列').click();
@@ -92,14 +93,14 @@ try {
   assert.equal(await button(page, '更多发送操作').count(), 1);
   await failedMessage(page).getByRole('button', { name: '复制消息', exact: true }).waitFor();
   assert.equal(await inbox(page).count(), 0);
-  assert.equal(await button(page, '刷新状态').count(), 0);
+  assert.equal(await button(page, '核对发送状态').count(), 1);
   await page.screenshot({ path: resolve(runtime.directory, 'unknown-collapsed-narrow.png') });
   assert.equal(await button(page, '继续队列').count(), 0);
   assert.equal(await button(page, '重试').count(), 0);
   assert.equal(await button(page, '移除失败消息').count(), 0);
   await button(page, '更多发送操作').click();
   assert.equal(await inbox(page).count(), 0);
-  await button(page, '刷新状态').click();
+  await button(page, '核对发送状态').click();
   assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads')).filter(call => call.reconcile)),
     [{ id: 'previous-request', reconcile: true }]);
   assert.equal((await ledger(page)).inbox[0].state, 'delivery_unknown');

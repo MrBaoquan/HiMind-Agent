@@ -501,7 +501,7 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
     if (inShell && !sidebarVisible) sidebar.open();
   }
   const detail = missionId ? <CollaborationTaskDetail key={missionId} missionId={missionId} openAssignmentRevision={missionNavigationRevision}
-    onMissionViewed={markMissionViewed}
+    onMissionViewed={markMissionViewed} onOpenConversation={onOpenConversation}
     resultTarget={missionId === initialMissionId ? missionResultTarget : undefined}
     initialMessageDraft={drafts.get(missionId)}
     onMessageDraftChange={message => {
@@ -618,6 +618,8 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
           })}</div> : !visibleConversations.length ? <EmptyState icon={Activity} title={rows.length?'没有匹配的任务':'还没有任务'} text={rows.length?'调整搜索或筛选条件。':'新建协作任务或运行工作流后，在这里跟踪进展。'}/> : null}
     </div>
   </section>;
+  const hasListedTasks = filtered.length > 0 || visibleConversations.length > 0;
+  const readingList = (loading || catalog.loading) && !rows.length && !visibleConversations.length;
   return <div className={missionId ? 'task-center-page is-mission-workspace' : 'task-center-page'} ref={pageRef} tabIndex={-1}>
     {inShell ? <SecondarySidebarPortal region="tasks">{list}</SecondarySidebarPortal> : !showingDetail ? list : null}
     {detail}
@@ -627,7 +629,11 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
       <button type="button" className="btn" onClick={() => { void load(); void dashboardHistory?.refresh(); }}>重新读取</button>
     </div> : null}
     {inShell && !showingDetail ? <div className="task-center-empty">
-      <EmptyState icon={List} title="选择任务" text="从左侧列表打开任务详情，或创建新的协作任务。" />
+      {readingList ? <div className="task-center-loading" role="status"><BusyIndicator />正在读取任务</div> :
+        <EmptyState icon={List} title={hasListedTasks
+          ? sidebarVisible ? '选择左侧任务查看进展' : '打开任务列表查看进展'
+          : rows.length ? '没有匹配的任务' : '还没有任务'}
+          text={hasListedTasks ? '在这里查看执行记录、待办与交付物。' : rows.length ? '调整搜索或筛选条件。' : '创建协作任务或运行工作流后，在这里查看进展。'} />}
       <button type="button" className="btn" onClick={() => setCreateOpen(true)}>新建协作任务</button>
       {!sidebarVisible ? <button type="button" className="btn" onClick={sidebar.open}>打开任务列表</button> : null}
     </div> : null}

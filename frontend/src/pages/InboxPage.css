@@ -1,5 +1,28 @@
 .inbox-page .page-header { align-items: center; }
-.inbox-page .inbox-summary { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); }
+.inbox-summary { display: grid; min-height: 76px; gap: 8px; margin-bottom: var(--space-3); }
+.inbox-summary:not(:has(.inbox-filters)) { margin-bottom: 0; }
+.inbox-title { min-width: 0; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.inbox-title .page-header { display: contents; }
+.inbox-title .page-actions { order: 1; width: auto; margin-inline-start: auto; }
+.inbox-total { font-size: var(--fs-body); color: var(--text-muted); }
+.inbox-total strong { color: var(--text); }
+.inbox-filters { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+.inbox-filters button {
+  background: transparent; border: 0; border-radius: var(--radius-control);
+  font-size: var(--fs-body); color: var(--text-muted); display: flex; align-items: baseline;
+  gap: 8px; min-height: var(--control-h); padding: 7px 12px; cursor: pointer;
+}
+.inbox-filters button:hover { background: var(--row-hover); }
+.inbox-filters button[aria-pressed=true] { background: var(--color-selected); color: var(--text); font-weight: 550; }
+.inbox-filters strong { font-size: var(--fs-meta); font-weight: 500; }
+.inbox-page .inbox-section { border: 0; border-radius: 0; box-shadow: none; }
+.inbox-page .inbox-section-header { padding-inline: 4px; }
+.inbox-page .inbox-section-header strong { font-size: var(--fs-section-title); }
+.inbox-page .inbox-section-header span { font-size: var(--fs-meta); }
+.inbox-page .inbox-item { border-color: var(--border-soft); min-height: var(--record-height); }
+.inbox-page .inbox-item-icon.workflow { background: var(--surface-quiet); color: var(--text-secondary); }
+.inbox-page .inbox-item-main strong { font-size: var(--fs-row); font-weight: 550; }
+.inbox-page .inbox-item-button:hover { background: var(--row-hover); }
 .inbox-header-actions { flex-wrap: nowrap; gap: 8px; }
 .inbox-header-actions .btn { min-height: 32px; }
 .inbox-header-actions .btn-icon { width: 32px; flex: 0 0 32px; }

@@ -1,0 +1,18 @@
+.diff-layout-choice {
+  display: flex;
+  position: sticky;
+  inset-inline-start: 0;
+  width: fit-content;
+  gap: 2px;
+  padding: 4px 8px;
+  user-select: none;
+}
+.diff-layout-choice .btn { min-height: 26px; padding: 2px 8px; font: 12px var(--font-sans); }
+.diff-layout-choice .btn[aria-pressed="true"] { background: var(--neutral-soft); font-weight: 600; }
+.managed-unified-diff[data-split="true"] { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.diff-columns > :last-child { border-inline-start: 1px solid var(--border); }
+.diff-columns .managed-diff-line { grid-template-columns: 5ch minmax(0, 1fr); align-items: start; }
+.diff-headings { background: var(--neutral-soft); font: 12px var(--font-sans); user-select: none; }
+.diff-headings > span { padding: 4px 8px; }
+.managed-diff-line mark { background: color-mix(in srgb, currentColor 18%, transparent); color: inherit; text-decoration: underline; }

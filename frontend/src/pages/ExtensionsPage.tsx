@@ -1,3 +1,4 @@
+import { extensionScenarios } from '../data/extensionScenarios';
 import { ExtensionSearch, ExtensionSearchProvider, extensionSearchLabel } from '../components/ExtensionSearch';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
@@ -8,6 +9,7 @@ import {
   ImageUp,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Store,
   X,
 } from 'lucide-react';
@@ -386,6 +388,7 @@ function entrySearchText(entry: MarketEntry) {
     entry.sourceName || entry.sourceLabel,
     entry.sourceLabel,
     entry.capabilityIds.join(' '),
+    extensionScenarios.find(group => group.ids.includes(entry.id))?.name,
     categorySearchText(entry.categories),
     entry.dependencies.map(dependency => `${dependency.name} ${dependency.id}`).join(' '),
   ].join(' ').toLowerCase();
@@ -513,6 +516,10 @@ export function ExtensionsPage({
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [stateFilter, setStateFilter] = useState<MarketStateFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [scenarioName, setScenarioName] = useState('');
+  const scenario = extensionScenarios.find(item => item.name === scenarioName);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filterPanelId = useId();
   const [query, setQuery] = useState('');
   const [listing, setListing] = useState<{ filter: string; limit: number }>();
   const [selectedKey, setSelectedKey] = useState('');
@@ -642,12 +649,19 @@ export function ExtensionsPage({
 
   const uncategorizedCount = useMemo(() => entries.filter(isUncategorized).length, [entries]);
   const searchIndex = useMemo(() => entries.map(entrySearchText), [entries]);
-  const filterKey = JSON.stringify([kindFilter, sourceFilter, stateFilter, categoryFilter, query.trim().toLowerCase()]);
+  const appliedFilters = [
+    scenarioName,
+    categoryFilter !== 'all' && (FUNCTIONAL_CATEGORIES.find(item => item.id === categoryFilter)?.label || '未分类'),
+    sourceFilter !== 'all' && sourceOptions.find(item => item.id === sourceFilter)?.label,
+    stateFilter !== 'all' && stateFilters.find(item => item.id === stateFilter)?.label,
+  ].filter(Boolean);
+  const filterKey = JSON.stringify([scenarioName, kindFilter, sourceFilter, stateFilter, categoryFilter, query.trim().toLowerCase()]);
   const displayLimit = listing?.filter === filterKey ? listing.limit : MARKET_PAGE_SIZE;
 
   const visibleEntries = useMemo(() => {
     const normalized = query.trim().toLowerCase();
-    return entries.filter((entry, index) => {
+    const matches = entries.filter((entry, index) => {
+      if (scenario && !scenario.ids.includes(entry.id)) return false;
       if (kindFilter !== 'all' && entry.kind !== kindFilter) return false;
       if (sourceFilter !== 'all' && !(entry.sourceKeys || []).includes(sourceFilter)) return false;
       if (categoryFilter === 'uncategorized') { if (!isUncategorized(entry)) return false; }
@@ -658,7 +672,8 @@ export function ExtensionsPage({
       if (normalized && !searchIndex[index].includes(normalized)) return false;
       return true;
     });
-  }, [categoryFilter, entries, kindFilter, query, searchIndex, sourceFilter, stateFilter]);
+    return scenario ? matches.sort((a,b) => scenario.ids.indexOf(a.id) - scenario.ids.indexOf(b.id)) : matches;
+  }, [scenario, categoryFilter, entries, kindFilter, query, searchIndex, sourceFilter, stateFilter]);
   const kindCounts = useMemo(() => Object.fromEntries((['plugin', 'skill', 'workflow', 'expert', 'instruction'] as const).map(kind => [kind, entries.filter(entry => entry.kind === kind).length])) as Record<'plugin' | 'skill' | 'workflow' | 'expert' | 'instruction', number>, [entries]);
 
   const selectedEntry = detailOpen ? visibleEntries.find(entry => entry.key === selectedKey) : undefined;
@@ -788,7 +803,20 @@ export function ExtensionsPage({
                 return <button id={`market-tab-${kind}`} role="tab" key={kind} aria-selected={kindFilter === kind} aria-controls="market-panel" tabIndex={kindFilter === kind ? 0 : -1} className={kindFilter === kind ? 'active' : ''} onKeyDown={event => onMarketTabKeyDown(event, index + 1)} onClick={() => selectMarketKind(kind)}><KindIcon size={14} />{kind === 'mcp' || kind === 'asset_pack' ? capabilityKindLabels[kind] : marketKindLabels[kind]} <span>{count}</span></button>;
               })}
             </div>
-            <div className="extension-search-toolbar"><ExtensionSearch query={query} onQueryChange={setQuery} label={extensionSearchLabel(kindFilter)} /></div>
+            <div className="extension-search-toolbar">
+              <ExtensionSearch query={query} onQueryChange={setQuery} label={extensionSearchLabel(kindFilter)} />
+              {kindFilter !== 'mcp' && <>
+                <button type="button" className="btn btn-quiet" aria-expanded={filtersOpen} aria-controls={filterPanelId}
+                  onClick={() => setFiltersOpen(open => !open)}>
+                  <SlidersHorizontal size={15} aria-hidden="true" />筛选{appliedFilters.length ? ' · ' + appliedFilters.length : ''}
+                </button>
+                {appliedFilters.length > 0 && <button type="button" className="btn btn-quiet market-clear-filters"
+                  title="清除筛选" aria-label={'清除筛选 ' + appliedFilters.join('、')}
+                  onClick={() => { setScenarioName(''); setCategoryFilter('all'); setSourceFilter('all'); setStateFilter('all'); }}>
+                  <span>{appliedFilters.join(' · ')}</span><X size={14} aria-hidden="true" />
+                </button>}
+              </>}
+            </div>
             {visibleErrors.length ? <div className="market-inline-warning market-load-errors" role="status">
               <CircleAlert size={16} aria-hidden="true" />
               <details>
@@ -800,7 +828,7 @@ export function ExtensionsPage({
           </div>
           {kindFilter === 'asset_pack' ? <div id="market-panel" role="tabpanel" aria-labelledby="market-tab-asset_pack"><ExtensionSearchProvider query={query} onQueryChange={setQuery}><AssetPackPanel mode="market" onCount={setAssetPackCount} /></ExtensionSearchProvider></div> : <>
           <aside className="market-browser" id="market-panel" role="tabpanel" aria-labelledby={`market-tab-${kindFilter}`}>
-            <div className="market-tools">
+            <div className="market-tools" id={filterPanelId} hidden={!filtersOpen}>
               {/* MCP 工具没有功能分类、来源与安装状态这几层筛选，页签下面就不再铺一排用不上的控件。 */}
               {kindFilter === 'mcp' ? null : <div className="market-category-block">
                 <label className="market-category-select">
@@ -818,13 +846,18 @@ export function ExtensionsPage({
                 </nav>
               </div>}
               {kindFilter === 'mcp' ? null : <div className="market-refine">
+                <label><span className="sr-only">使用场景</span><select value={scenarioName} onChange={event => setScenarioName(event.target.value)}>
+                  <option value="">全部场景</option>
+                  {extensionScenarios.filter(group => group === scenario || entries.some(entry => group.ids.includes(entry.id))).map(group =>
+                    <option key={group.name} value={group.name}>{group.name}</option>)}
+                </select></label>
                 <label><span className="sr-only">扩展来源</span><select value={sourceFilter} onChange={event => setSourceFilter(event.target.value)}><option value="all">全部来源</option>{sourceOptions.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
                 <label><span className="sr-only">安装状态</span><select value={stateFilter} onChange={event => setStateFilter(event.target.value as MarketStateFilter)}>{stateFilters.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
               </div>}
             </div>
             {kindFilter === 'mcp' ? null : <>
             <div className="plugin-catalog-result">
-              <span>{visibleEntries.length} 个扩展</span>
+              <span>{visibleEntries.length} 个扩展{scenario && visibleEntries.length > 0 ? ' · 建议从「' + visibleEntries[0].name + '」开始' : ''}</span>
               <span className="market-result-meta">
                 {updateCount ? <button type="button" className={`market-update-chip${stateFilter === 'update' ? ' active' : ''}`} onClick={() => setStateFilter(stateFilter === 'update' ? 'all' : 'update')} title="只显示有可用更新的扩展">{updateCount} 项可更新</button> : null}
                 {updateCount ? <button type="button" className="market-update-action" onClick={() => setBatchOpen(true)} title="核对来源后批量更新扩展"><Download size={12} />全部更新</button> : null}

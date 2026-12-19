@@ -51,6 +51,21 @@
 .appearance-style-option { transition: border-color var(--motion-feedback) ease-out, box-shadow var(--motion-feedback) ease-out; }
 .appearance-style-option:hover { border-color: var(--primary); }
 .appearance-style-option:focus-visible { outline: 2px solid var(--primary); outline-offset: 4px; }
+/* Keep lists and floating controls consistent, including portals outside the workspace. */
+:root[data-visual-style] :is(.product-workspace, .settings-window-root, .modal-surface, [role="menu"]) :where(summary, [role="menuitem"], button:not(.btn), a):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) :where(.empty-state, [role="status"]) {
+  text-wrap: pretty;
+}
+:root[data-visual-style] :where(.work-row, .results-list article, .mission-overview-task-list li, [role="option"], [role="menuitem"]) {
+  transition: background-color var(--motion-feedback) ease-out, box-shadow var(--motion-control) var(--ease-control);
+}
+:root[data-visual-style] :where(.modal-surface, [role="menu"]) {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-floating);
+}
 @media (prefers-reduced-motion: reduce) {
   :root[data-visual-style] { --motion-feedback: 0ms; --motion-control: 0ms; --motion-overlay: 0ms; }
   :root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn:not(:disabled):active { transform: none; }

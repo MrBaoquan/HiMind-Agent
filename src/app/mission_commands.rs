@@ -1469,6 +1469,42 @@ pub(crate) async fn create_mission(input: MissionCreateInput) -> Result<MissionV
 }
 
 #[tauri::command]
+pub(crate) async fn conversation_missions(source: String) -> Result<Vec<MissionView>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        MissionStore::open_default()
+            .and_then(|store| store.conversation_missions(&source))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn revise_desktop_mission_draft(
+    mission_id: String,
+    expected_revision: u64,
+    expected_hash: String,
+    objective: String,
+    criteria: Vec<String>,
+) -> Result<MissionView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        MissionStore::open_default()
+            .and_then(|store| {
+                store.revise_desktop_draft(
+                    &mission_id,
+                    expected_revision,
+                    &expected_hash,
+                    &objective,
+                    &criteria,
+                )
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn list_missions(limit: Option<usize>) -> Result<Vec<MissionView>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         MissionStore::open_default()

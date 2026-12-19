@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, ChevronDown, ChevronRight, Folder, FolderOpen, MoreHorizontal, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronRight, Folder, FolderOpen, MessageSquare, MoreHorizontal, SlidersHorizontal, X } from 'lucide-react';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
+import { FirstWorkspaceTitle } from '../components/HiMindBrand';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { ModalSurface } from '../components/ModalSurface';
 import { agentApi, type WorkspaceRegistrySnapshot } from '../services/agentApi';
@@ -107,6 +108,27 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
       setProjectExpansion(current => ({ ...current, [id]: true }));
       chooseProject(id);
     });
+  }
+
+  async function startScratch() {
+    if (folderBusy) return;
+    applicationSidebar?.activate();
+    setFolderBusy(true); setFolderIssue(null);
+    try {
+      const project = await agentApi.createScratchConversationWorkspace();
+      const revision = ++registryRevision.current;
+      const fresh = await agentApi.workspaceRegistry();
+      if (revision !== registryRevision.current) return;
+      setRegistry(fresh);
+      const binding = fresh.workspaces.find(row => row.project_id === project.id);
+      if (!binding) throw new Error('临时目录未登记');
+      continueEntry(project.id, binding.path, () => {
+        setEntryMode(null); setNavigationTarget(null);
+        setOpenedFolder({ project: project.id, path: binding.path, request: requestKey });
+        onProjectChange(project.id);
+      });
+    } catch (error) { setFolderIssue(workspaceIssue(error, '未能打开临时目录。请先查看项目列表，草稿已保留。')); }
+    finally { setFolderBusy(false); }
   }
 
   async function openFolder(path?: string) {
@@ -218,8 +240,13 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
   const unresolvedDirectory = Boolean(workspacePath) && !targetBinding && Boolean(registry);
   const initialPath = targetBinding && workspacePath ? paths.find(binding => conversationPathKey(binding.path) === conversationPathKey(workspacePath))?.path : undefined;
 
+  const scratch = registry?.projects.some(project => project.id === activeProjectId && /^临时对话 [0-9a-f]{8}$/.test(project.name))
+    && paths.some(binding => /[\\/]conversation-workspaces[\\/][0-9a-f]{32}$/i.test(binding.path));
+  const scratchButton = <button type="button" className="btn btn-quiet" disabled={folderBusy} onClick={() => void startScratch()}
+    title="独立空目录，默认仅文字。可改名或移除登记。"><MessageSquare size={15} aria-hidden="true" />临时对话</button>;
   const picker = (directory?: ReactNode, showProject = true) => {
     const actions = <div className="conversation-context-actions">
+      {scratchButton}
       <button type="button" className="conversation-context-action" disabled={folderBusy} onClick={() => void openFolder()}><FolderOpen size={15} aria-hidden="true" /><span>{folderBusy ? '正在打开…' : '打开文件夹'}</span></button>
       {scopeIds.size > 1 ? <label className="conversation-context-scope"><span>包含子项目会话</span><input type="checkbox" role="switch" aria-label="包含子项目会话" checked={includeChildren} onChange={event => {
         const include = event.target.checked;
@@ -245,19 +272,24 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
     </div>;
   };
 
+  const firstWorkspace = registry && !unresolvedDirectory && !projects.length;
   const welcome = <div className="builtin-ai-project-welcome">
-    <h2 tabIndex={-1} data-conversation-entry>{unresolvedDirectory ? '为草稿关联工作目录' : '开始新对话'}</h2>
+    {firstWorkspace ? <FirstWorkspaceTitle title="开始新对话" /> : (
+      <h2 tabIndex={-1} data-conversation-entry>{unresolvedDirectory ? '为草稿关联工作目录' : '开始新对话'}</h2>
+    )}
     {!registry && !issue ? <p role="status"><BusyIndicator />正在读取项目…</p> : null}
     {unresolvedDirectory ? <code>{workspacePath}</code> : null}
+    <ConversationEntryDraft scope={entryScope} busy={folderBusy} label={unresolvedDirectory ? '关联此目录继续' : '选择工作目录'} onContinue={() => void openFolder(unresolvedDirectory ? workspacePath : undefined)} />
     <div className="conversation-start-actions">
       {projects.length && !unresolvedDirectory ? <label><span className="sr-only">项目</span><select aria-label="项目" value="" onChange={event => {
         if (event.target.value) openProjectDraft(event.target.value);
       }}>
-        <option value="">选择项目</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+        <option value="">最近项目</option>{navigationProjects.map(project => <option key={project.id} value={project.id}>{projectLabels.get(project.id)}</option>)}
       </select></label> : null}
-      <button type="button" className={projects.length && !unresolvedDirectory ? 'btn' : 'btn btn-primary'} disabled={folderBusy} onClick={() => void openFolder(unresolvedDirectory ? workspacePath : undefined)}><FolderOpen size={16} aria-hidden="true" />{folderBusy ? '正在打开…' : unresolvedDirectory ? '关联此目录' : '打开文件夹'}</button>
+      {!unresolvedDirectory && scratchButton}
+      {!unresolvedDirectory && <small>临时对话使用独立空目录，记录和文件会保留在本机。</small>}
     </div>
-    <ConversationEntryDraft scope={entryScope} busy={folderBusy} label={unresolvedDirectory ? '关联此目录继续' : '选择目录继续'} onContinue={() => void openFolder(unresolvedDirectory ? workspacePath : undefined)} />
+
   </div>;
 
   return <div className="builtin-ai-project-conversations conversation-first-page" aria-label="AI 项目对话">
@@ -267,6 +299,9 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
     {folderIssue && !folder ? <WorkspaceFeedback issue={folderIssue} onRetry={() => void openFolder()} /> : null}
     {issue ? <WorkspaceFeedback issue={issue} onRetry={() => { setIssue(null); setRetry(value => value + 1); }} /> : null}
     {entryIssue && !entryContinuation ? <p className="conversation-entry-notice" role="status">{entryIssue}</p> : null}
+    {scratch && <div className="conversation-entry-notice">临时目录 · 权限以输入框为准，关闭后保留内容。
+      {onManageProject ? <button type="button" className="btn btn-quiet" onClick={() => onManageProject(activeProjectId)}>改名转为项目或移除登记</button> : '在项目管理中改名转为项目或移除登记。'}
+      移除登记会保留磁盘文件。</div>}
     {selected && readEntryDraft(entryScope) ? <div className="conversation-entry-notice"><button className="btn btn-quiet" onClick={() => { setEntryMode(requestKey); setOpenedFolder(null); setNavigationTarget(null); }}>未关联草稿</button></div> : null}
     {resolvingHandoff ? <div className="builtin-ai-project-welcome">
       {!issue ? <p role="status"><BusyIndicator />正在读取项目…</p> : null}

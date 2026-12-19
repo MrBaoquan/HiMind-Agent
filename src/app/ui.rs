@@ -440,6 +440,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::plan_workspace_subprojects,
             super::commands::apply_workspace_subprojects,
             super::commands::restore_workspace_subprojects,
+            super::commands::create_scratch_conversation_workspace,
             super::commands::upsert_workspace_project,
             super::commands::delete_workspace_project,
             super::commands::preview_workspace_project_removal,
@@ -549,6 +550,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::mission_commands::list_mission_execution_options,
             super::mission_commands::create_mission_handoff,
             super::mission_commands::create_mission_intent,
+            super::mission_commands::conversation_missions,
+            super::mission_commands::revise_desktop_mission_draft,
             super::mission_commands::list_mission_assignment_options,
             super::mission_commands::assign_mission_roles,
             super::mission_commands::export_mission_workflow,
@@ -1183,8 +1186,9 @@ fn setup_tray(app: &tauri::App, port: u16) -> Result<(), Box<dyn std::error::Err
         ],
     )?;
 
-    let icon = make_tray_icon()?;
-    start_update_tray_watcher(handle.clone(), install_update_item.clone());
+    let update_menu = install_update_item.clone();
+    let appearance = tray_appearance();
+    let icon = make_tray_icon(appearance)?;
     start_approval_tray_watcher(handle.clone(), approval_item.clone());
 
     let tray = TrayIconBuilder::new()
@@ -1259,6 +1263,7 @@ fn setup_tray(app: &tauri::App, port: u16) -> Result<(), Box<dyn std::error::Err
         })
         .build(handle)?;
 
+    start_update_tray_watcher(handle.clone(), update_menu, tray.clone(), appearance);
     TRAY_ICON_HANDLE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1272,13 +1277,26 @@ fn setup_tray(app: &tauri::App, port: u16) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn start_update_tray_watcher(app: tauri::AppHandle, install_item: MenuItem<tauri::Wry>) {
+fn start_update_tray_watcher(
+    app: tauri::AppHandle,
+    install_item: MenuItem<tauri::Wry>,
+    tray: tauri::tray::TrayIcon<tauri::Wry>,
+    mut appearance: TrayAppearance,
+) {
     thread::spawn(move || {
         let mut previous = String::new();
         loop {
             let Some(state) = app.try_state::<AgentState>() else {
                 return;
             };
+            let current = tray_appearance();
+            if current != appearance {
+                if let Ok(icon) = make_tray_icon(current) {
+                    if tray.set_icon(Some(icon)).is_ok() {
+                        appearance = current;
+                    }
+                }
+            }
             let Ok(status) = crate::app::update_manager::load(&state.state_path) else {
                 thread::sleep(Duration::from_secs(5));
                 continue;
@@ -1966,19 +1984,99 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn make_tray_icon() -> tauri::Result<tauri::image::Image<'static>> {
-    tauri::image::Image::from_bytes(include_bytes!("../../icons/himind-tray.png"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrayAppearance {
+    size: i32,
+    light_taskbar: Option<bool>,
+}
+
+#[cfg(windows)]
+fn tray_appearance() -> TrayAppearance {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+
+    // Windows allows different themes for the taskbar and application windows.
+    let light_taskbar = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
+        .ok()
+        .map(|value| value != 0);
+    TrayAppearance {
+        // SAFETY: GetSystemMetrics only reads a system setting, no pointers.
+        size: unsafe { GetSystemMetrics(SM_CXSMICON) },
+        light_taskbar,
+    }
+}
+
+#[cfg(not(windows))]
+fn tray_appearance() -> TrayAppearance {
+    TrayAppearance {
+        size: 64,
+        light_taskbar: None,
+    }
+}
+
+fn make_tray_icon(appearance: TrayAppearance) -> tauri::Result<tauri::image::Image<'static>> {
+    use tauri::image::Image;
+    let Some(light) = appearance.light_taskbar else {
+        return Image::from_bytes(include_bytes!("../../icons/himind-tray.png"));
+    };
+    let bytes: &[u8] = match appearance.size {
+        ..=18 => include_bytes!("../../icons/tray-16.png"),
+        19..=22 => include_bytes!("../../icons/tray-20.png"),
+        23..=27 => include_bytes!("../../icons/tray-24.png"),
+        28..=36 => include_bytes!("../../icons/tray-32.png"),
+        _ => include_bytes!("../../icons/tray-48.png"),
+    };
+    let image = Image::from_bytes(bytes)?;
+    if light {
+        return Ok(image);
+    }
+    let mut pixels = image.rgba().to_vec();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[..3].fill(255);
+    }
+    Ok(Image::new_owned(pixels, image.width(), image.height()))
 }
 
 #[cfg(test)]
 mod tray_icon_tests {
-    use super::make_tray_icon;
+    use super::{make_tray_icon, TrayAppearance};
 
     #[test]
     fn embedded_tray_icon_is_valid_rgba() {
-        let icon = make_tray_icon().expect("embedded tray icon should decode");
+        let icon = make_tray_icon(TrayAppearance {
+            size: 64,
+            light_taskbar: None,
+        })
+        .unwrap();
         assert_eq!((icon.width(), icon.height()), (64, 64));
         assert_eq!(icon.rgba().len(), 64 * 64 * 4);
+        assert!(icon.rgba().chunks_exact(4).any(|p| p == [52, 74, 212, 255]));
+    }
+
+    #[test]
+    fn taskbar_theme_preserves_the_transparent_mark_at_each_scale() {
+        for size in [16, 20, 24, 32, 48] {
+            let render = |light| {
+                make_tray_icon(TrayAppearance {
+                    size,
+                    light_taskbar: Some(light),
+                })
+                .unwrap()
+            };
+            let ink = render(true);
+            let white = render(false);
+            assert_eq!(ink.width(), size as u32);
+            assert_eq!(white.height(), size as u32);
+            let pixels = ink.rgba().chunks_exact(4);
+            assert!(pixels.clone().any(|p| p[3] == 0));
+            assert!(pixels.clone().any(|p| p == [24, 35, 55, 255]));
+            for (a, b) in pixels.zip(white.rgba().chunks_exact(4)) {
+                assert_eq!(a[3], b[3]);
+                assert_eq!(b[..3], [255; 3]);
+            }
+        }
     }
 }
 

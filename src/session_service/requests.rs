@@ -692,9 +692,16 @@ pub(super) fn dispatch_next(
         Err(error) => (reference.clone(), String::new(), Err(error)),
     };
     let reference = &reference;
+    let mut snapshot = None;
     let delivery = (|| {
         preflight?;
         let route = route?;
+        snapshot = super::turn_snapshots::begin(
+            &root,
+            &reference.session_id,
+            reference.workspace_ref.as_deref(),
+            item.context[QUEUED_EXECUTION]["access"].as_str(),
+        )?;
         if item.context["native_command"] == "compact" {
             return super::provider::command(
                 reference,
@@ -791,8 +798,18 @@ pub(super) fn dispatch_next(
             route.as_ref(),
         )
     })();
+    if let Some(ticket) = snapshot {
+        let turn = delivery
+            .as_ref()
+            .ok()
+            .and_then(|ack| ack["result"]["value"]["turn_id"].as_str());
+        super::turn_snapshots::bind(ticket, turn);
+    }
     match delivery {
-        Err(error) if error == "SESSION_COMMAND_CATALOG_READING" => {
+        Err(error)
+            if error == "SESSION_COMMAND_CATALOG_READING"
+                || error == super::turn_snapshots::BUSY =>
+        {
             ledger
                 .defer_unsubmitted_managed_inbox_claim(&reference.session_id, &item.item_id, &owner)
                 .map_err(|error| error.to_string())?;

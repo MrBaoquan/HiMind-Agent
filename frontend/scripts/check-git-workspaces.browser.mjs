@@ -123,7 +123,7 @@ try {
   assert.equal(await delivery.getByRole('textbox', {name:'交付摘要', exact:true}).inputValue(), '变更已检查，三个验证完成。');
   await delivery.getByRole('button', {name:'取消', exact:true}).click();
   checks.push('a completed conversation can save and reopen its explicit delivery record');
-  await page.getByRole('button', { name: '查看全部会话', exact: true }).first().click();
+  await sidebar.getByRole('button', { name: '搜索对话', exact: true }).click();
   const directory = page.getByRole('dialog', { name: /全部会话/ });
   await directory.getByRole('button', { name: '任务已完成', exact: true }).click();
   await directory.getByRole('button', { name: '核对本页可归档会话', exact: true }).click();

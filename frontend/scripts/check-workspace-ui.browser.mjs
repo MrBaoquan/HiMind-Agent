@@ -96,7 +96,8 @@ try {
         assert.ok(Math.abs(geometry.head[side]-geometry.body[side])<=1);
         assert.ok(Math.abs(geometry.footer[side]-geometry.body[side])<=1);
       }
-      assert.equal(geometry.body.paddingLeft,16); assert.equal(geometry.body.paddingRight,16);
+      const inset = width <= 480 ? 16 : 20;
+      assert.equal(geometry.body.paddingLeft,inset); assert.equal(geometry.body.paddingRight,inset);
       assert.ok(geometry.body.scrollWidth<=geometry.body.clientWidth+1);
       assert.equal(geometry.documentWidth,width);
       await page.screenshot({path:resolve(evidence,`removal-preview-${width}.png`)});
@@ -246,7 +247,7 @@ try {
     assert.equal(await page.locator('.main-content').evaluate(e=>e.scrollTop),0);
     assert.equal(await page.locator('.workspace-registry-head').evaluate(e=>e.getBoundingClientRect().top),chromeBefore);
     assert.equal(await page.locator('.workspace-session-history-results > footer').evaluate(e=>e.getBoundingClientRect().top),footerBefore);
-    await page.getByRole('button',{name:/^项目目录/}).click();
+    await page.getByRole('navigation',{name:'项目内容'}).getByRole('button',{name:/^目录\s*\d+/}).click();
     await page.getByRole('button',{name:'外部会话历史',exact:true}).click();
     assert.ok(Math.abs(await list.evaluate(e=>e.scrollTop)-scroll)<=2);
     await list.focus(); await page.keyboard.press('PageDown');
@@ -262,7 +263,7 @@ try {
     await page.waitForFunction(()=>document.querySelector('.workspace-registry-tree').scrollTop > 0);
     assert.equal(await page.locator('.workspace-session-history-list').evaluate(e=>e.scrollTop),0);
     assert.equal(await page.getByRole('searchbox',{name:'搜索项目、别名或目录',exact:true}).isVisible(),true);
-    await page.getByRole('button',{name:/^项目目录/}).click();
+    await page.getByRole('navigation',{name:'项目内容'}).getByRole('button',{name:/^目录\s*\d+/}).click();
     const dirs=page.locator('.workspace-registry-detail-section');
     await dirs.hover(); await page.mouse.wheel(0,700);
     await page.waitForFunction(()=>document.querySelector('.workspace-registry-detail-section').scrollTop > 0);

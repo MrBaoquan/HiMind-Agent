@@ -38,8 +38,8 @@ pub(crate) use authoring::{
     confirm_with_capabilities as confirm_authoring_candidate_with_capabilities,
     ensure_release_preflight_ready, list as list_authoring_drafts,
     mark_submitted as mark_workflow_candidate_submitted, read as read_authoring_draft,
-    save_from_source as save_authoring_candidate,
-    save_from_source_with_workspace, submit as submit_authoring_candidate,
+    save_from_source as save_authoring_candidate, save_from_source_with_workspace,
+    submit as submit_authoring_candidate,
     submit_with_scope as submit_authoring_candidate_with_scope, test as test_authoring_candidate,
     test_with_capabilities as test_authoring_candidate_with_capabilities,
     validate_release_dependency_versions, WorkflowDraft,
@@ -858,6 +858,10 @@ pub(crate) struct WorkflowRuntimeStep {
     /// 体量无关，也不再把命令行当数据通道。
     #[serde(default)]
     pub input_artifacts: Vec<String>,
+    /// Persist the validated report (never the provider envelope) under this
+    /// strict, package-declared artifact. Paths are chosen by the host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_artifact: String,
     /// 允许该步骤使用哪些工具：`default`（沿用 Runtime 默认）或 `none`（不挂载任何
     /// 模型可见工具）。`none` 由 Runtime Provider 强制，无法保证时预检失败。
     /// 选择 `none` 时，平台会把声明的 input_artifacts 作为只读内容注入提示上下文，
@@ -1298,20 +1302,7 @@ impl WorkflowPackage {
             }
         }
         validate_candidate_actions(&self.steps, self.candidate.as_ref())?;
-        // Runtime 步骤引用上游 Artifact 时，id 必须在包里有声明。
-        for step in &self.steps {
-            let Some(runtime) = step.runtime.as_ref() else {
-                continue;
-            };
-            for artifact_id in &runtime.input_artifacts {
-                if !artifact_ids.contains(artifact_id.trim()) {
-                    return Err(format!(
-                        "workflow runtime step {} input_artifacts is not declared by the package: {}",
-                        step.id, artifact_id
-                    ));
-                }
-            }
-        }
+        validate_runtime_artifacts(self, &self.steps)?;
 
         if !matches!(self.ui.mode.as_str(), "standard" | "declarative" | "custom") {
             return Err("workflow ui mode is invalid".to_string());
@@ -2057,6 +2048,47 @@ pub(crate) fn validate_runtime_instance(
     } else {
         Err("WORKFLOW_EXECUTOR_INSTANCE_UNSUPPORTED".into())
     }
+}
+
+fn validate_runtime_artifacts(
+    package: &WorkflowPackage,
+    steps: &[WorkflowStep],
+) -> Result<(), String> {
+    let check = |id: &str, runtime: &WorkflowRuntimeStep| -> Result<(), String> {
+        for input in &runtime.input_artifacts {
+            if !package.artifacts.iter().any(|a| a.id == input.trim()) {
+                return Err(format!("workflow runtime step {id} input_artifacts is not declared by the package: {input}"));
+            }
+        }
+        let output = &runtime.output_artifact;
+        if !output.is_empty()
+            && !package.artifacts.iter().any(|a| {
+                a.id == *output
+                    && a.validation == "strict"
+                    && !a.schema.is_empty()
+                    && a.schema == runtime.result_schema
+            })
+        {
+            return Err(format!("workflow runtime step {id} output_artifact {output} must match a strict declared result schema"));
+        }
+        Ok(())
+    };
+    for step in steps {
+        if let Some(runtime) = &step.runtime {
+            check(&step.id, runtime)?;
+        }
+        if let Some(config) = &step.loop_config {
+            validate_runtime_artifacts(package, &config.steps)?;
+        }
+        if let Some(delegate) = &step.delegate {
+            for branch in &delegate.branches {
+                if let Some(runtime) = &branch.runtime {
+                    check(&branch.id, runtime)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_runtime_step(step: &WorkflowStep) -> Result<(), String> {
@@ -3026,6 +3058,7 @@ mod tests {
             result_schema: String::new(),
             allow_network: None,
             input_artifacts: Vec::new(),
+            output_artifact: String::new(),
             tool_policy: String::new(),
             model: String::new(),
             model_fallbacks: Vec::new(),
@@ -3066,6 +3099,7 @@ mod tests {
             result_schema: String::new(),
             allow_network: None,
             input_artifacts: Vec::new(),
+            output_artifact: String::new(),
             tool_policy: String::new(),
             model: String::new(),
             model_fallbacks: Vec::new(),
@@ -3178,6 +3212,7 @@ mod tests {
             result_schema: String::new(),
             allow_network: None,
             input_artifacts: Vec::new(),
+            output_artifact: String::new(),
             tool_policy: String::new(),
             model: "deepseek-chat".to_string(),
             model_fallbacks: Vec::new(),
@@ -3227,6 +3262,7 @@ mod tests {
             result_schema: String::new(),
             allow_network: None,
             input_artifacts: Vec::new(),
+            output_artifact: String::new(),
             tool_policy: String::new(),
             model: "himind:svc-a:deepseek-chat".to_string(),
             model_fallbacks: vec!["acp:claude:claude-sonnet-4-5".to_string()],

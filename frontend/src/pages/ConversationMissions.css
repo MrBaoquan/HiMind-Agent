@@ -1,0 +1,42 @@
+.mission-from-thread.collaboration-modal { width:min(640px,calc(100vw - 24px)); }
+.mission-from-thread .collaboration-create-dialog { gap:12px; padding:20px; }
+.mission-from-thread .collaboration-create-fields { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; min-width:0; border:0; padding:0; margin:0; }
+.mission-from-thread .collaboration-create-fields label { display:grid; gap:5px; font-size:13px; font-weight:500; }
+.mission-from-thread :is(textarea,input[type=search]) { min-width:0; width:100%; font:inherit; font-weight:400; box-sizing:border-box; background:var(--surface); color:var(--text); padding:8px; border:1px solid var(--border); border-radius:8px; }
+.mission-from-thread .collaboration-create-fields label.mission-pick { display:flex; align-items:flex-start; font-weight:400; line-height:1.55; padding-block:5px; }
+.mission-from-thread .mission-pick input { flex:none; width:16px; height:16px; }
+.mission-pick span { max-height:9em; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+.mission-from-thread summary { cursor:pointer; padding-block:5px; font-size:13px; overflow-wrap:anywhere; }
+.mission-source-path,.mission-from-thread small { color:var(--text-muted); font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.mission-from-thread .collaboration-create-dialog footer { flex-wrap:wrap; gap:8px; }
+.mission-from-thread .collaboration-create-dialog footer small { flex:1 1 120px; }
+.mission-from-thread [role=alert],.mission-from-thread [role=status] { margin:0; font-size:13px; overflow-wrap:anywhere; }
+.mission-reference-preview { white-space:pre-line; overflow-wrap:anywhere; }
+.conversation-missions,.mission-recommend { width:min(720px,calc(100% - 24px)); margin:4px auto; color:var(--text-muted); font-size:12px; }
+.conversation-missions { max-height:min(24vh,174px); overflow:auto; overscroll-behavior:contain; }
+.mission-recommend,.mission-stub-body > div { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
+.mission-stub { border-radius:10px; border:1px solid var(--border); background:var(--surface); margin-block-end:3px; }
+.mission-stub summary { padding:8px 12px; display:flex; gap:9px; align-items:center; cursor:pointer; }
+.mission-stub summary::before { content:"›"; color:var(--text-muted); font-size:16px; line-height:1; }
+.mission-stub[open] summary::before { transform:rotate(90deg); }
+.mission-stub strong { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--text); }
+.mission-stub summary span:first-of-type { color:var(--primary); }
+.mission-stub-body { padding:0 12px 9px; display:grid; gap:6px; }
+.mission-stub-body .btn,.mission-recommend .btn,.workspace-conversation-composer-card .conversation-first-mission { min-height:28px; font-size:12px; padding:3px 7px; }
+.workspace-conversation-composer-card .conversation-first-mission { grid-column:1/-1; grid-row:4; justify-self:start; color:var(--primary); }
+.mission-in-conversation.collaboration-modal { width:min(1180px,calc(100vw - 24px)); background:var(--surface); }
+.mission-in-conversation .mission-visual-workbench { height:min(850px,calc(100vh - 36px)); box-sizing:border-box; border:0; }
+.mission-visual-workbench > .mission-detail-head:has(.mission-origin) { grid-template-columns:auto minmax(0,1fr) auto auto auto; }
+.mission-in-conversation .mission-detail-head h2 { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+@media(max-width:580px){
+  .mission-visual-workbench > .mission-detail-head:has(.mission-origin) { grid-template-columns:auto minmax(0,1fr) auto auto; }
+  .mission-detail-head:has(.mission-origin) .collaboration-task-status { display:none; }
+  .mission-from-thread .collaboration-create-dialog { padding:14px; }
+  .mission-from-thread .collaboration-create-dialog footer small { flex-basis:100%; order:-1; }
+  .mission-in-conversation .mission-visual-workbench { padding:8px; }
+}
+
+@media(max-height:600px) {
+  .workspace-conversation-content:has(.conversation-questions) > .conversation-missions { display:none; }
+}
+fieldset.collaboration-create-fields { border:0; margin:0; padding:0; min-width:0; }

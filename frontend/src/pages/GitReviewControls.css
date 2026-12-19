@@ -1,0 +1,19 @@
+.git-review-controls, .git-review-controls label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+}
+.git-review-controls {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex-wrap: wrap;
+  padding: 2px 8px;
+  font-size: 12px;
+  background: var(--surface, Canvas);
+}
+.git-review-controls label { margin-inline-end: auto; cursor: pointer; }
+.conversation-workspace-git-diff [data-current] { background: var(--neutral-soft); font-weight: 600; }
+#conversation-workspace-git-files details { min-width: 0; }
+#conversation-workspace-git-files summary { cursor: pointer; min-height: 26px; }

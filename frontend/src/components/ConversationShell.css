@@ -22,6 +22,10 @@
 .codex-workspace .conversation-main-actions button:hover,
 .codex-workspace .conversation-main-actions button.active,
 .codex-workspace .main-settings-entry:hover { color: var(--conversation-text); background: var(--conversation-neutral); }
+.codex-workspace .conversation-search-scope {
+  margin-inline-start: auto; color: var(--conversation-muted); font-size: var(--fs-meta);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .codex-workspace .conversation-main-actions kbd { margin-inline-start: auto; color: var(--conversation-muted); font: inherit; font-size: 11px; opacity: .8; white-space: nowrap; }
 .codex-workspace .conversation-main-history { display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
 .codex-workspace .conversation-main-history > .workspace-conversations-list {

@@ -21,6 +21,9 @@ import { seedWorkItemDraft } from '../../src/pages/workItemConversation';
 import { conversationHandoff } from '../../src/pages/composeConversationHandoff';
 import type { ConversationWorkSnapshot } from '../../src/work/conversationActions';
 
+import { mockConversationMissions } from './conversation-mission.js';
+agentApi.conversationMissions = async () => [];
+if (new URLSearchParams(location.search).has('mission-handoff')) mockConversationMissions();
 const storage = 'managed-conversation-browser-backend';
 const queueEnabled = new URLSearchParams(location.search).has('queue');
 const sendRecovery = new URLSearchParams(location.search).get('send-recovery');
@@ -138,7 +141,8 @@ function recordImageAction(action: 'issued' | 'consumed' | 'released' | 'replace
 function save() { localStorage.setItem(storage, JSON.stringify(backend)); }
 function append(session: string, type: string, turn: string, content = '', payload: ManagedEvent['event']['payload'] = {}) {
   const sequence = backend.events.filter(event => event.session_id === session).length + 1;
-  backend.events.push({ session_id: session, sequence, observed_at: '1794981081', event: { provider_event_id: `${session}-${sequence}`, event_type: type, turn_id: turn, payload: { content, ...payload } } }); save();
+  const owner = backend.sessions.find(item => item.session_id === session);
+  backend.events.push({ session_id: session, sequence, observed_at: '1794981081', event: { runtime_provider: owner?.runtime_provider, provider_session_id: owner?.provider_session_id, provider_event_id: `${session}-${sequence}`, event_type: type, turn_id: turn, payload: { content, ...payload } } }); save();
   if (livePreview) window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session }));
 }
 if (acpCommandsPreview) {
@@ -208,9 +212,9 @@ function advanceFixtureInbox(id: string) {
   if (!item) return;
   item.state = 'accepted';
   item.turn_id = 'queue-turn-' + item.inbox_id;
-  backend.receipts[item.request_id] = { session: backend.sessions.find(session => session.session_id === id)!, request_id: item.request_id, turn_id: item.turn_id, delivery_state: 'accepted' };
+  backend.receipts[item.request_id] = { session: backend.sessions.find(session => session.session_id === id)!, request_id: item.request_id, provider_request_id: 'queue-provider-' + item.request_id, turn_id: item.turn_id, delivery_state: 'accepted' };
   append(id, 'turn.started', item.turn_id);
-  append(id, 'message.user', item.turn_id, item.content, item.image_count ? { image_count: item.image_count } : undefined);
+  append(id, 'message.user', item.turn_id, item.content, { request_id: 'queue-provider-' + item.request_id, image_count: item.image_count });
   if (sendRecovery && item.model_id === 'gpt-6-luna') {
     item.state = 'failed';
     (backend.pauses ||= {})[id] = 'failed';
@@ -565,6 +569,9 @@ if (new URLSearchParams(location.search).has('section-preview')) {
   }
 }
 agentApi.pickWorkspaceDirectory = async () => ({ path: new URLSearchParams(location.search).has('registered-folder') ? fixturePaths[0].path + '/已有子目录' : 'C:/新目录/我的项目' });
+agentApi.createScratchConversationWorkspace = async () => agentApi.upsertWorkspaceProject({
+  name: '临时对话 1234abcd', initial_path: 'C:/fixture/conversation-workspaces/1234abcd1234abcd1234abcd1234abcd', create_only: true,
+});
 agentApi.upsertWorkspaceProject = async input => {
   sessionStorage.setItem('fixture-register-input', JSON.stringify(input));
   if (new URLSearchParams(location.search).has('registration-conflict')) throw new Error('PATH_CONFLICT: 目录已关联');
@@ -739,6 +746,22 @@ const workspaceFiles = new Map([
 if (new URLSearchParams(location.search).has('context-instructions')) {
   workspaceFiles.set('AGENTS.md', '保留工作区验收记录。');
   workspaceFiles.set('nested/CLAUDE.md', '子目录示例。');
+}
+if (workspacePreview && !livePreview) {
+  const path = 'config/release.json';
+  const after = workspaceFiles.get(path)!;
+  managedSessions.searchContent = async (_, query) => ({ truncated: false, scanned_files: workspaceFiles.size,
+    matches: [...workspaceFiles].flatMap(([path, content]) => content.split('\n').flatMap((preview, row) =>
+      preview.includes(query) ? [{ path, line: row + 1, column: preview.indexOf(query) + 1, preview }] : [])) });
+  managedSessions.snapshots = async () => ({ turns: [{ turnId: 'fixture-1', concurrent: false, partial: false,
+    restoreEligible: true, files: [{ path, before: after.replace('true', 'false'), after }] }] });
+  managedSessions.restoreSnapshot = async () => { throw new Error('Read-only fixture'); };
+  managedSessions.branchDiff = async (_, base, file) => ({ base, merge_base: '1234567890', truncated: false,
+    files: [{ path, status: 'M' }], patch: file ? '@@ -2 +2 @@\n-  "verifyArtifacts": false\n+  "verifyArtifacts": true' : '' });
+  managedSessions.searchFiles = async (workspace, query) => {
+    if (workspace !== fixturePaths[0].path) return [];
+    return [...workspaceFiles.keys()].filter(path => path.toLowerCase().includes(query.toLowerCase()));
+  };
 }
 managedSessions.workspaceDirectory = async (_workspace, query) => {
   const prefix = query ? query + '/' : '';
@@ -1234,7 +1257,7 @@ managedSessions.send = async (id, content, request, grant, imageGrantIds = [], m
       inbox.push(item);
     }
     save();
-    const admission: ManagedReceipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, delivery_state: 'queued', inbox_item: { ...item } };
+    const admission: ManagedReceipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, provider_request_id: 'queue-provider-' + request, delivery_state: 'queued', inbox_item: { ...item } };
     advanceFixtureInbox(id);
     return admission;
   }

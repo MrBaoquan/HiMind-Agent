@@ -332,6 +332,33 @@ pub(crate) struct ActivationReceipt {
 }
 
 impl ActivationReceipt {
+    // A receipt describes a past activation. Never rewrite the ledger on a read.
+    pub(crate) fn development_live(&self) -> bool {
+        if self.target.scope != ActivationTargetScope::Workspace {
+            return true;
+        }
+        let id = &self.extension_id;
+        match self.kind {
+            ActivationKind::Workflow => crate::workflow::WorkflowStore::open_default_read_only()
+                .is_ok_and(|store| store.development_is_current(id, &self.version)),
+            ActivationKind::Plugin => crate::capability::plugin::find_plugin(id)
+                .ok()
+                .flatten()
+                .is_some_and(|item| {
+                    item.enabled
+                        && item.development
+                        && !item.circuit_open
+                        && item.version == self.version
+                }),
+            ActivationKind::Skill => crate::skill::store::SkillStore::new()
+                .get_record(id)
+                .ok()
+                .flatten()
+                .is_some_and(|item| item.development && item.manifest.version == self.version),
+            _ => true,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.schema_version != EXTENSION_ACTIVATION_SCHEMA_VERSION {
             return Err(format!("unsupported activation schema: {}", self.schema_version).into());

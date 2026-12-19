@@ -46,7 +46,107 @@ pub(crate) struct ExtensionBuildBlocker {
 
 pub(crate) fn plan(project_ids: &[String]) -> Result<ExtensionBuildPlan, Box<dyn Error>> {
     let projects = crate::extension_projects::list()?;
-    Ok(plan_from_projects(&projects, project_ids))
+    let store = crate::workflow::WorkflowStore::open_default_read_only()?;
+    let mut expanded = project_ids.to_vec();
+    let mut notices = Vec::new();
+    let mut installed = Vec::new();
+    let mut protected = HashSet::new();
+    for workflow in projects
+        .iter()
+        .filter(|p| p.kind == ExtensionProjectKind::Workflow)
+    {
+        let Some((version, requirements)) =
+            store.development_dependencies(&workflow.extension_id)?
+        else {
+            continue;
+        };
+        // A generated local variant owns its model routing and pinned payloads.
+        // Source builds must go through its configuration tool to replace it.
+        if is_local_variant(&version, &workflow.version) {
+            protected.insert(workflow.extension_id.clone());
+            protected.extend(requirements.iter().cloned());
+        }
+        installed.push((workflow, version, requirements));
+    }
+    let mut plan = plan_from_projects(&projects, project_ids);
+    for (workflow, version, requirements) in installed {
+        if plan.order.contains(&workflow.id) {
+            continue;
+        }
+        let changed: Vec<_> = plan
+            .nodes
+            .iter()
+            .filter(|node| requirements.contains(&node.extension_id))
+            .collect();
+        if changed.is_empty() {
+            continue;
+        }
+        let local = changed.iter().all(|node| {
+            projects
+                .iter()
+                .any(|p| p.id == node.project_id && same_source(p, workflow))
+        });
+        if local && workflow.workspace_available && workflow.version == version {
+            notices.push(format!("联动校验开发工作流 {} 的依赖锁", workflow.name));
+            expanded.push(workflow.id.clone());
+        } else {
+            notices.push(format!("依赖更新可能影响 {}@{}，请在 {} 使用对应版本重新构建并确认依赖锁，保留本机定制版本", workflow.name, version, workflow.workspace_path));
+        }
+    }
+    if expanded.len() != project_ids.len() {
+        plan = plan_from_projects(&projects, &expanded);
+    }
+    let mut omitted = HashSet::new();
+    plan.nodes.retain(|node| {
+        if protected.contains(&node.extension_id)
+            || node.dependencies.iter().any(|id| omitted.contains(id))
+        {
+            omitted.insert(node.extension_id.clone());
+            if project_ids.len() == 1 {
+                plan.blockers.push(ExtensionBuildBlocker {
+                    code: "local_variant_pinned".into(),
+                    project_id: node.project_id.clone(),
+                    dependency_kind: node.kind.as_str().into(),
+                    dependency_id: node.extension_id.clone(),
+                    message: format!("{} 关联本机定制工作流，已保留当前版本", node.name),
+                    remediation: "请通过定制配置工具重新生成工作流并一并校验依赖".into(),
+                });
+            } else {
+                notices.push(format!(
+                    "已跳过 {}，保留本机定制工作流及其依赖锁",
+                    node.name
+                ));
+            }
+            false
+        } else {
+            true
+        }
+    });
+    plan.order = plan
+        .nodes
+        .iter()
+        .map(|node| node.project_id.clone())
+        .collect();
+    plan.warnings.extend(notices);
+    Ok(plan)
+}
+
+fn is_local_variant(live: &str, source: &str) -> bool {
+    live != source && Version::parse(live).is_ok_and(|v| v.pre.as_str().starts_with("local."))
+}
+
+fn same_source(a: &ExtensionProject, b: &ExtensionProject) -> bool {
+    let root = |p: &ExtensionProject| {
+        std::path::Path::new(&p.workspace_path)
+            .ancestors()
+            .find(|path| path.join("extensions.json").is_file())
+            .map(|path| path.to_owned())
+    };
+    match (root(a), root(b)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => a.source_repository == b.source_repository,
+        _ => false,
+    }
 }
 
 fn plan_from_projects(projects: &[ExtensionProject], project_ids: &[String]) -> ExtensionBuildPlan {
@@ -59,6 +159,11 @@ fn plan_from_projects(projects: &[ExtensionProject], project_ids: &[String]) -> 
         .map(|project| (project.extension_id.as_str(), project))
         .collect();
     let mut planner = Planner {
+        explicit: projects
+            .iter()
+            .filter(|p| project_ids.contains(&p.id) || project_ids.contains(&p.extension_id))
+            .map(|p| p.id.clone())
+            .collect(),
         by_extension: by_extension.clone(),
         visited: HashSet::new(),
         visiting: HashSet::new(),
@@ -113,6 +218,7 @@ fn plan_from_projects(projects: &[ExtensionProject], project_ids: &[String]) -> 
 }
 
 struct Planner<'a> {
+    explicit: HashSet<String>,
     by_extension: HashMap<&'a str, &'a ExtensionProject>,
     visited: HashSet<String>,
     visiting: HashSet<String>,
@@ -200,14 +306,58 @@ impl Planner<'_> {
         project: &ExtensionProject,
         dependency: &ExtensionBuildDependency,
         dependencies: &mut Vec<String>,
-        node_warnings: &mut Vec<String>,
+        _node_warnings: &mut Vec<String>,
     ) -> bool {
         if let Some(local) = self.by_extension.get(dependency.id.as_str()).copied() {
+            let external = !same_source(project, local);
+            if external || !self.explicit.contains(&local.id) {
+                if let Ok(Some(version)) = resolved_dependency_version(dependency) {
+                    if version_meets(&version, &dependency.min_version)
+                        && (external
+                            || !local.workspace_available
+                            || version_meets(&version, &local.version))
+                    {
+                        self.reused.push(ExtensionBuildReuse {
+                            kind: dependency.kind,
+                            id: dependency.id.clone(),
+                            version,
+                            required: true,
+                        });
+                        return true;
+                    }
+                }
+            }
+            if external {
+                self.block(
+                    "dependency_external_workspace",
+                    &project.id,
+                    dependency.kind.as_str(),
+                    &dependency.id,
+                    format!(
+                        "跨源依赖 {} 没有满足 {} 的有效版本",
+                        dependency.id, dependency.min_version
+                    ),
+                    &format!(
+                        "请先在所属工作区 {} 构建并激活 {}",
+                        local.workspace_path, local.name
+                    ),
+                );
+                return false;
+            }
             if local.workspace_available {
-                if let Some(warning) =
-                    version_warning(&dependency.id, &local.version, &dependency.min_version)
-                {
-                    self.push_warning(node_warnings, warning);
+                if !version_meets(&local.version, &dependency.min_version) {
+                    self.block(
+                        "dependency_version_unmet",
+                        &project.id,
+                        dependency.kind.as_str(),
+                        &dependency.id,
+                        format!(
+                            "{} 源码版本 {} 不满足最低版本 {}",
+                            dependency.id, local.version, dependency.min_version
+                        ),
+                        "更新依赖源码后重试",
+                    );
+                    return false;
                 }
                 if self.visit(local) {
                     dependencies.push(local.extension_id.clone());
@@ -300,13 +450,6 @@ impl Planner<'_> {
         }
     }
 
-    fn push_warning(&mut self, node_warnings: &mut Vec<String>, warning: String) {
-        if !node_warnings.contains(&warning) {
-            node_warnings.push(warning.clone());
-        }
-        self.push_global_warning(warning);
-    }
-
     fn push_global_warning(&mut self, warning: String) {
         if !self.warnings.contains(&warning) {
             self.warnings.push(warning);
@@ -361,11 +504,8 @@ fn version_warning(id: &str, actual: &str, minimum: &str) -> Option<String> {
     ) else {
         return None;
     };
-    (actual < minimum).then(|| {
-        format!(
-            "依赖 {id} 的本地源码版本 {actual} 低于声明最低版本 {minimum}；本地构建将使用当前源码，发布前仍需修正版本"
-        )
-    })
+    (actual < minimum)
+        .then(|| format!("依赖 {id} 的本地源码版本 {actual} 低于声明最低版本 {minimum}"))
 }
 
 fn version_meets(actual: &str, minimum: &str) -> bool {
@@ -733,7 +873,15 @@ mod tests {
     }
 
     #[test]
-    fn plan_allows_local_source_below_declared_minimum_with_warning() {
+    fn plan_keeps_generated_variants_and_allows_matching_sources() {
+        assert!(is_local_variant("0.11.1-local.m123", "0.11.1"));
+        assert!(is_local_variant("0.11.1-local.m123", "0.12.0"));
+        assert!(!is_local_variant("0.11.1-local.m123", "0.11.1-local.m123"));
+        assert!(!is_local_variant("0.11.1", "0.12.0"));
+    }
+
+    #[test]
+    fn plan_rejects_source_below_declared_minimum() {
         let projects = vec![
             project(
                 "workflow.target",
@@ -756,12 +904,37 @@ mod tests {
             ),
         ];
         let plan = plan_from_projects(&projects, &["workflow:workflow.target".to_string()]);
-        assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
-        assert_eq!(plan.order.len(), 2);
-        assert!(plan
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("发布前仍需修正版本")));
+        assert!(plan.order.is_empty());
+        assert_eq!(plan.blockers[0].code, "dependency_version_unmet");
+    }
+
+    #[test]
+    fn plan_does_not_build_a_dependency_from_another_source() {
+        let mut target = project(
+            "workflow.target",
+            "目标",
+            ExtensionProjectKind::Workflow,
+            "1.0.0",
+            vec![dependency(
+                ExtensionAssetKind::Skill,
+                "skill.remote",
+                "1.0.0",
+                true,
+            )],
+        );
+        target.source_repository = "A".into();
+        let mut other = project(
+            "skill.remote",
+            "外部",
+            ExtensionProjectKind::Skill,
+            "1.0.0",
+            vec![],
+        );
+        other.source_repository = "B".into();
+        let plan = plan_from_projects(&[target, other], &["workflow.target".into()]);
+        assert!(plan.order.is_empty());
+        assert_eq!(plan.blockers[0].code, "dependency_external_workspace");
+        assert!(plan.blockers[0].remediation.contains("skill.remote"));
     }
 
     #[test]

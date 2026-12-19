@@ -373,6 +373,8 @@
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--conversation-text) 22%, transparent) transparent;
   scrollbar-gutter: stable;
+  padding-inline-end: 8px;
+  margin-inline-end: -4px;
 }
 .conversation-history-rows:hover, .conversation-history-rows:focus-within {
   scrollbar-color: color-mix(in srgb, var(--conversation-text) 36%, transparent) transparent;
@@ -404,7 +406,7 @@
   border-radius: 6px;
 }
 .conversation-session-item:is(:hover, :focus-within, [data-menu-open="true"]) { background: var(--neutral-soft); }
-.conversation-session-item[data-selected="true"] { background: var(--conversation-neutral); }
+.conversation-session-item[data-selected="true"] { background: var(--conversation-neutral); box-shadow: inset 2px 0 var(--conversation-accent); }
 .conversation-session-link {
   min-width: 0;
   min-height: 32px;
@@ -429,8 +431,10 @@
 .conversation-session-state.is-failed svg { color: var(--danger-strong); }
 .conversation-session-state.is-unread::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--conversation-accent); }
 .conversation-session-pin {
-  flex: 0 0 26px;
-  height: 26px;
+  min-width: 44px;
+  min-height: 44px;
+  flex: 0 0 44px;
+  height: 44px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -448,8 +452,10 @@
 .conversation-session-pin:is(:hover, :focus-visible) { background: var(--surface); color: var(--text); outline: 0; }
 .conversation-session-pin:focus-visible { box-shadow: var(--focus-ring); }
 .conversation-session-more {
-  flex: 0 0 27px;
-  height: 26px;
+  min-width: 44px;
+  min-height: 44px;
+  flex: 0 0 44px;
+  height: 44px;
   display: grid;
   place-items: center;
   margin-inline-end: 3px;
@@ -625,7 +631,7 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  min-height: 32px;
+  min-height: 36px;
   padding: 4px 8px;
   border: 0;
   border-radius: 5px;
@@ -1376,3 +1382,78 @@ button.conversation-toolbar-option:is(:hover, :focus-visible, [aria-pressed="tru
 .conversation-inline-title { flex: 1; min-width: 0; max-width: 56ch; font-weight: 600; color: var(--text); background: var(--surface); padding: 3px 6px; border-radius: 6px; border: 1px solid var(--primary); }
 .workspace-conversation-images .conversation-composer-model-trigger[aria-label="使用能力"] { width: auto; gap: 6px; margin-bottom: var(--space-2); }
 .workspace-conversation-images .conversation-composer-model-trigger[aria-label="使用能力"]::after { content: '使用能力'; }
+
+.workspace-conversation-composer-card[hidden] { display: none; }
+.workspace-conversation-composer-card > .workspace-conversation-send-action.has-send-label {
+  width: auto; padding: 0 12px; font-size: 13px; border-radius: 16px; white-space: nowrap;
+}
+.conversation-turn-actions { display: flex; align-items: center; justify-content: space-between; color: var(--text-muted); font-size: 12px; gap: 6px; }
+.conversation-turn-actions .btn { min-height: 28px; flex: none; color: var(--text); font-size: 12px; }
+.conversation-draft-disclosure { background: transparent; color: var(--text-muted); border: 0; padding: 4px 6px; font-size: 13px; cursor: pointer; }
+.conversation-draft-disclosure:hover { color: var(--text); }
+.conversation-composer-steer { white-space: nowrap; gap: 4px; }
+@media (hover:hover) and (pointer:fine) {
+  .conversation-session-item .conversation-session-pin, .conversation-session-item .conversation-session-more {
+    flex: 0 0 28px; min-width: 28px; min-height: 32px; width: 28px; height: 32px;
+  }
+  .conversation-session-item { position: relative; }
+  .conversation-session-item:not(:hover, :focus-within, [data-menu-open="true"]) :is(.conversation-session-pin, .conversation-session-more) { position: absolute; right: 0; }
+}
+@media (pointer:coarse) {
+  .conversation-session-item :is(.conversation-session-link, .conversation-session-more, .conversation-session-pin), .conversation-draft-disclosure, .conversation-turn-actions .btn { min-height: 44px; }
+}
+
+.conversation-state-filter { display: flex; flex-wrap: wrap; gap: 2px; margin-block: 4px 8px; }
+.conversation-state-filter button { flex: 1 0 auto; background: transparent; border: 0; padding: 5px 3px; border-radius: 6px; color: var(--text-muted); font-size: 12px; cursor: pointer; }
+.conversation-state-filter button:is(:hover,[aria-pressed=true]) { color: var(--conversation-accent); background: var(--conversation-neutral); }
+.conversation-session-item[data-selected=true][data-secondary=true] { background: transparent; box-shadow: inset 2px 0 var(--conversation-divider); }
+.conversation-project-hint { max-width: 32%; margin-inline-start: auto; text-align: end; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.conversation-return-summary { display: flex; align-items: center; justify-content: center; gap: 5px; color: var(--text-muted); font-size: 12px; }
+.conversation-return-summary .btn { min-height: 26px; font-size: inherit; }
+@media (max-height:600px) {
+  .conversation-questions { padding: 6px 9px; gap: 4px; margin: 0; }
+  .conversation-question-list { max-height: 22vh; }
+}
+
+.conversation-delivery-actions, .conversation-linked-reviews > div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; color: var(--text-muted); font-size: 12px; }
+.conversation-delivery-actions { padding-block: 6px; margin-block-start: 8px; }
+.conversation-delivery-actions[data-results=true] {
+  border: 1px solid var(--conversation-divider); background: var(--color-panel);
+  border-radius: var(--radius-panel); padding: 8px 12px 10px; gap: 8px;
+}
+.conversation-delivery-summary {
+  display: flex; flex-wrap: wrap; align-items: center; width: 100%; gap: 4px 10px;
+  padding-block-end: 7px; border-block-end: 1px solid var(--border-soft);
+}
+.conversation-delivery-actions .conversation-delivery-summary .btn { color: var(--text); font-size: var(--fs-body); font-weight: 550; }
+.conversation-delivery-verification { display: inline-flex; gap: 6px; align-items: center; margin-inline-start: auto; color: var(--warning-strong); font-size: var(--fs-status); }
+.conversation-delivery-verification[data-failed=true] { color: var(--danger-strong); }
+.conversation-delivery-actions[data-results=true] > .btn { min-height: var(--control-h); font-size: var(--fs-body); padding-inline: 8px; }
+.conversation-linked-reviews { align-self: center; margin-inline: auto; color: var(--text-muted); font-size: 12px; max-height: 20vh; overflow: auto; padding: 3px 8px; }
+.conversation-linked-reviews summary { cursor: pointer; }
+.conversation-linked-reviews > div, .conversation-return-summary { flex-wrap: wrap; }
+.conversation-delivery-actions .btn, .conversation-linked-reviews .btn { font-size: 12px; min-height: 28px; padding-inline: 6px; }
+.conversation-assignment .conversation-folder-body { max-height: 62vh; overflow-y: auto; overflow-wrap: anywhere; }
+.conversation-assignment label { display: grid; gap: 4px; }
+.conversation-assignment :is(select, textarea) { width: 100%; min-width: 0; background: var(--surface); color: var(--text); font: inherit; border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
+
+.conversation-saved-item { overflow-wrap: anywhere; border-block-start: 1px solid var(--border); padding: 8px; }
+.conversation-saved-item summary { cursor: pointer; }
+.conversation-saved-item p { white-space: pre-wrap; }
+.conversation-reference-link { cursor: pointer; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: inherit; border: 0; background: transparent; padding: 4px 0; color: inherit; }
+.conversation-reference-link:hover { color: var(--conversation-accent); text-decoration: underline; }
+.conversation-composer-controls .conversation-shelf-button { flex: none; width: 28px; min-height: 28px; padding: 0; }
+
+.conversation-turn-actions > span { flex: 1; min-width: 0; }
+.conversation-turn-actions .conversation-composer-steer { color: var(--conversation-accent); }
+.conversation-composer-controls .conversation-shelf-button { border-color: transparent; background: transparent; }
+@media (max-width: 480px) {
+  .conversation-turn-actions .btn { padding-inline: 6px; }
+  .conversation-turn-actions:has(.conversation-composer-steer) > span { font-size: 11px; }
+  .conversation-composer-controls { gap: 0; }
+}
+
+@media (pointer: coarse) {
+  .conversation-composer-controls .conversation-shelf-button, .conversation-file-reference > .btn, .conversation-state-filter button,
+  .conversation-delivery-actions .btn, .conversation-linked-reviews .btn { min-height: 44px; min-width: 44px; }
+}

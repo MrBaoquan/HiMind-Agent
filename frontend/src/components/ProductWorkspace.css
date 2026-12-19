@@ -181,8 +181,6 @@
   background: var(--conversation-neutral);
 }
 .product-workspace :is(.app-sidebar-toggle, .app-window-control):focus-visible { outline-color: var(--conversation-accent); }
-.product-workspace .app-menu-brand-mark { background: var(--conversation-accent); }
-.product-workspace .app-menu-brand-mark::before { border-color: var(--conversation-on-accent); }
 .product-workspace .app-menu-brand {
   min-width: 0;
   margin-right: var(--space-2);

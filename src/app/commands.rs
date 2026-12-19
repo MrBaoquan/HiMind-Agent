@@ -5167,8 +5167,16 @@ pub(crate) fn list_extension_activations(
             .join("data")
             .join("extension-activations.json"),
     );
-    extension_activation_receipts_for_profile(&store, &crate::store::paths::profile_name())
-        .map_err(|error| error.to_string())
+    use crate::app::extension_activation::ActivationStatus;
+    let mut receipts =
+        extension_activation_receipts_for_profile(&store, &crate::store::paths::profile_name())
+            .map_err(|error| error.to_string())?;
+    for receipt in &mut receipts {
+        if receipt.status == ActivationStatus::Active && !receipt.development_live() {
+            receipt.status = ActivationStatus::Partial;
+        }
+    }
+    Ok(receipts)
 }
 
 fn extension_activation_receipts_for_profile(
@@ -9983,6 +9991,51 @@ pub(crate) async fn cancel_workspace_session_inspection(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn scratch_workspace(root: &std::path::Path) -> Result<(String, std::path::PathBuf), String> {
+    std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let token = format!("{:032x}", rand::random::<u128>());
+    let folder = root.join(&token);
+    // Never reuse an existing folder, even if it looks like a scratch project.
+    std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
+    Ok((format!("临时对话 {}", &token[..8]), folder))
+}
+
+#[tauri::command]
+pub(crate) async fn create_scratch_conversation_workspace() -> Result<serde_json::Value, String> {
+    let (name, folder) = tauri::async_runtime::spawn_blocking(|| {
+        scratch_workspace(&crate::store::paths::agent_home().join("conversation-workspaces"))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let result = upsert_workspace_project(serde_json::json!({
+        "name": name, "initial_path": folder, "create_only": true
+    }))
+    .await;
+    if result.is_err() {
+        // Only the fresh, still empty directory can be removed.
+        let _ = std::fs::remove_dir(&folder);
+    }
+    result
+}
+
+#[test]
+fn scratch_conversation_directories_are_fresh_and_isolated() {
+    let root =
+        std::env::temp_dir().join(format!("conversation-test-{:032x}", rand::random::<u128>()));
+    let (name, first) = scratch_workspace(&root).unwrap();
+    std::fs::write(first.join("keep"), b"original").unwrap();
+    let (other, second) = scratch_workspace(&root).unwrap();
+    assert_ne!(name, other);
+    assert_eq!(first.parent(), Some(root.as_path()));
+    assert_eq!(second.parent(), Some(root.as_path()));
+    assert_eq!(second.read_dir().unwrap().count(), 0);
+    assert_eq!(std::fs::read(first.join("keep")).unwrap(), b"original");
+    std::fs::remove_file(first.join("keep")).unwrap();
+    std::fs::remove_dir(first).unwrap();
+    std::fs::remove_dir(second).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[tauri::command]

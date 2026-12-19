@@ -497,7 +497,7 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
           <button type="button" className="btn" title="检查目录" onClick={() => void validate()} disabled={loading || Boolean(busy)}>
             <CircleAlert size={15} /><span className="workspace-registry-action-label">检查目录</span>
           </button>
-          <button type="button" className="btn btn-primary" title="新建项目" onClick={() => startCreate()} disabled={loading || Boolean(busy)}>
+          <button type="button" className={projects.length ? 'btn btn-primary' : 'btn btn-quiet'} title="新建项目" onClick={() => startCreate()} disabled={loading || Boolean(busy)}>
             <Plus size={15} /><span className="workspace-registry-action-label">新建项目</span>
           </button>
         </div>
@@ -596,14 +596,14 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
                           {projectTechnicalName(selectedProject) ? <span className="workspace-registry-technical-name">{projectTechnicalName(selectedProject)}</span> : null}
                         </div>
                       </div>
-                      <div className="actions-row">
+                      <div className="actions-row project-object-actions">
                         {onOpenConversation ? <button type="button" className="btn" onClick={() => onOpenConversation(selectedProject, selectedPaths.length === 1 ? selectedPaths[0].path : undefined)}>打开对话</button> : null}
                         <button type="button" className="btn" title="新建子项目" onClick={() => startCreate(selectedProject.id)} disabled={loading || Boolean(busy)}><Plus size={14} /><span className="workspace-registry-action-label">新建子项目</span></button>
                         {selectedPaths.length ? <button type="button" className="btn" title={selectedPaths.length > 1 ? '选择要打开的项目目录' : selectedPaths[0].path} onClick={() => selectedPaths.length === 1 ? void accessDirectory(selectedPaths[0].path, 'open') : setProjectView('directories')} disabled={Boolean(busy)}><FolderOpen size={14} />打开目录</button> : null}
-                        <button type="button" className="btn" title="编辑项目" onClick={() => startEdit(selectedProject)} disabled={loading || Boolean(busy)}>
+                        <button type="button" className="btn project-edit" title="编辑项目" onClick={() => startEdit(selectedProject)} disabled={loading || Boolean(busy)}>
                           <Pencil size={14} /><span className="workspace-registry-action-label">编辑项目</span>
                         </button>
-                        <button type="button" className="btn" title="移除项目" disabled={loading || Boolean(busy)} onClick={() => void removeProject(selectedProject)}><Trash2 size={14} /><span className="workspace-registry-action-label">移除项目</span></button>
+                        <button type="button" className="btn btn-quiet project-remove" title="移除项目" disabled={loading || Boolean(busy)} onClick={() => void removeProject(selectedProject)}><Trash2 size={14} /><span className="workspace-registry-action-label">移除项目</span></button>
                       </div>
                     </header>
 
@@ -702,7 +702,7 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
                     </section>
                   </>
                 ) : (
-                  <div className="workspace-registry-detail-empty" id="workspace-selected-project-title"><p>选择项目以查看目录和活动。</p><button type="button" className="btn" onClick={() => startCreate()} disabled={loading || Boolean(busy)}>新建项目</button></div>
+                  <div className="workspace-registry-detail-empty" id="workspace-selected-project-title"><p>选择项目以查看目录和活动。</p></div>
                 )}
               </section>
             </>

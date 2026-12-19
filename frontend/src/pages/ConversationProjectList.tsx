@@ -21,6 +21,8 @@ export type ConversationSelection = {
   details?: boolean;
   fromProject?: boolean;
   messageSequence?: number;
+  action?: { requestId: string; turnId: string };
+  fromAttention?: boolean;
 };
 
 export type ConversationProjectNavigation = {

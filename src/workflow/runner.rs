@@ -1626,7 +1626,10 @@ impl WorkflowRunner {
                     loop_config,
                     &condition_context,
                 )
-            } else if step.capability_id.trim().is_empty() && step.approval_required {
+            } else if step.runtime.is_none()
+                && step.capability_id.trim().is_empty()
+                && step.approval_required
+            {
                 Ok(WorkflowStepOutcome::Execution(
                     WorkflowStepExecution::output(serde_json::json!({
                         "manual_approved": true,
@@ -1658,6 +1661,9 @@ impl WorkflowRunner {
                 };
                 executor
                     .execute_attempt(package, step, &step_input, &execution_attempt)
+                    .and_then(|execution| {
+                        register_runtime_report(&self.ledger, package, &run.run_id, step, execution)
+                    })
                     .map(WorkflowStepOutcome::Execution)
             };
             if let Some(uncertain) = result
@@ -2063,7 +2069,7 @@ impl WorkflowRunner {
         let approval = run
             .approvals
             .iter_mut()
-            .find(|approval| approval.approval_id.ends_with(step_id))
+            .find(|approval| approval.approval_id == workflow_approval_id(&run.run_id, step_id))
             .ok_or("workflow step has no approval record")?;
         if approval.status != LocalApprovalStatus::Pending {
             return Err(format!("workflow approval for {step_id} is not pending").into());
@@ -2417,7 +2423,7 @@ impl WorkflowRunner {
             parent_loops.insert(step.id.clone(), loop_context.clone());
             iteration_input["_workflow_parent_loops"] = Value::Object(parent_loops);
             let child_run_id = format!("workflow_run_{request_id}");
-            let child_run = if let Some(existing) = self.ledger.get_run(&child_run_id)? {
+            let mut child_run = if let Some(existing) = self.ledger.get_run(&child_run_id)? {
                 existing
             } else {
                 self.start_with_parent(
@@ -2428,6 +2434,38 @@ impl WorkflowRunner {
                     &parent_run.run_id,
                 )?
             };
+            if child_run.status == LocalRunStatus::Queued && child_run.artifacts.is_empty() {
+                // Only persisted receipts may seed a loop. A later revision wins over
+                // the parent when starting a new iteration, including after a restart.
+                let mut available = parent_run.artifacts.clone();
+                if let Some(previous) = history.last().and_then(|v| v["run_id"].as_str()) {
+                    let previous = self
+                        .ledger
+                        .get_run(previous)?
+                        .ok_or("previous loop iteration is missing")?;
+                    if previous.parent_run_id != parent_run.run_id
+                        || previous.status != LocalRunStatus::Succeeded
+                    {
+                        return Err("invalid previous loop iteration".into());
+                    }
+                    for artifact in previous.artifacts {
+                        merge_artifact(&mut available, artifact);
+                    }
+                }
+                child_run.artifacts = available
+                    .into_iter()
+                    .filter(|a| {
+                        loop_config.steps.iter().any(|s| {
+                            s.runtime
+                                .as_ref()
+                                .is_some_and(|r| r.input_artifacts.contains(&a.artifact_id))
+                        })
+                    })
+                    .collect();
+                if !child_run.artifacts.is_empty() {
+                    self.persist_run(&mut child_run)?;
+                }
+            }
             let outcome = if child_run.status.is_terminal() {
                 WorkflowRunOutcome {
                     run: child_run,
@@ -2458,7 +2496,9 @@ impl WorkflowRunner {
             let latest = loop_iteration_output(&outcome.run, &self.ledger)?;
             history.push(latest.clone());
             for artifact in &outcome.run.artifacts {
-                merge_artifact(&mut artifacts, artifact.clone());
+                if !parent_run.artifacts.contains(artifact) {
+                    merge_artifact(&mut artifacts, artifact.clone());
+                }
             }
             let mut evaluation_context = base_context.clone();
             if let Some(object) = evaluation_context.as_object_mut() {
@@ -3036,8 +3076,14 @@ impl WorkflowRunner {
             reset += 1;
         }
         // 目标步骤与下游的审批记录作废：输入变了，之前的批准不再适用。
-        run.approvals
-            .retain(|approval| !targets.iter().any(|id| approval.approval_id.ends_with(id)));
+        for approval in &mut run.approvals {
+            if targets
+                .iter()
+                .any(|id| approval.approval_id == workflow_approval_id(&run.run_id, id))
+            {
+                approval.status = LocalApprovalStatus::Pending;
+            }
+        }
         run.error.clear();
         run.pause_kind = RunPauseKind::None;
         run.status = LocalRunStatus::Queued;
@@ -3100,7 +3146,7 @@ impl WorkflowRunner {
         let approval = run
             .approvals
             .iter_mut()
-            .find(|approval| approval.approval_id.ends_with(step_id))
+            .find(|approval| approval.approval_id == workflow_approval_id(&run.run_id, step_id))
             .ok_or("workflow step has no approval record")?;
         if approval.status != LocalApprovalStatus::Pending {
             return Err(format!("workflow approval for {step_id} is not pending").into());
@@ -3316,6 +3362,64 @@ fn requirement_satisfied(requirement: &str, seed_artifacts: &[String], input: &V
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     })
+}
+
+/// Persist only explicitly declared, validated business JSON. The model cannot
+/// supply a host path, digest or artifact receipt. Each revision has its own URI.
+fn register_runtime_report(
+    ledger: &LocalRunLedger,
+    package: &WorkflowPackage,
+    run_id: &str,
+    step: &WorkflowStep,
+    mut execution: WorkflowStepExecution,
+) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+    let Some(runtime) = step
+        .runtime
+        .as_ref()
+        .filter(|r| !r.output_artifact.is_empty())
+    else {
+        return Ok(execution);
+    };
+    let definition = package
+        .artifacts
+        .iter()
+        .find(|a| {
+            a.id == runtime.output_artifact
+                && a.validation == "strict"
+                && a.schema == runtime.result_schema
+        })
+        .ok_or("workflow runtime output_artifact contract is missing")?;
+    let report = execution
+        .output
+        .get("report")
+        .ok_or("workflow runtime report is missing")?;
+    let bytes = serde_json::to_vec(report)?;
+    if !execution.artifacts.is_empty()
+        || bytes.len() as u64 > definition.max_bytes
+        || !super::ai_service::validated_schema(package, &definition.schema)?.is_valid(report)
+    {
+        return Err(format!("invalid runtime artifact {}", definition.id).into());
+    }
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let scope = format!("{:x}", Sha256::digest(run_id.as_bytes()));
+    let dir = ledger
+        .path()
+        .parent()
+        .ok_or("workflow ledger has no parent")?
+        .join("workflow-artifacts")
+        .join(scope);
+    std::fs::create_dir_all(&dir)?;
+    let path = std::path::absolute(dir.join(format!("{digest}.json")))?;
+    crate::store::atomic_file::atomic_write(&path, &bytes)?;
+    execution.artifacts.push(WorkflowArtifactOutput {
+        artifact_id: definition.id.clone(),
+        artifact_type: definition.artifact_type.clone(),
+        name: definition.name.clone(),
+        uri: path.to_string_lossy().into_owned(),
+        sha256: digest,
+        size_bytes: bytes.len() as u64,
+    });
+    Ok(execution)
 }
 
 fn normalize_artifacts(
@@ -4279,6 +4383,12 @@ fn execution_input_from_context(
                         step.id, artifact_id
                     )
                 })?;
+                let definition = package
+                    .artifacts
+                    .iter()
+                    .find(|a| a.id == artifact_id)
+                    .ok_or("workflow input artifact is undeclared")?;
+                validate_artifact_contract(package, definition, artifact)?;
                 if runtime.provider.trim() == super::ai_service::PROVIDER {
                     artifact_receipts
                         .insert(artifact_id.to_string(), serde_json::json!(artifact.sha256));
@@ -4440,10 +4550,15 @@ fn execution_plan_exit_reached(run: &LocalRun) -> bool {
         })
 }
 
+fn workflow_approval_id(run_id: &str, step_id: &str) -> String {
+    let request_id = run_id.strip_prefix("workflow_run_").unwrap_or(run_id);
+    format!("workflow_approval_{}_{step_id}", run_suffix(request_id))
+}
+
 fn approval_status(run: &LocalRun, step_id: &str) -> Option<LocalApprovalStatus> {
     run.approvals
         .iter()
-        .find(|approval| approval.approval_id.ends_with(step_id))
+        .find(|approval| approval.approval_id == workflow_approval_id(&run.run_id, step_id))
         .map(|approval| approval.status.clone())
 }
 
@@ -6702,6 +6817,103 @@ mod tests {
     }
 
     #[test]
+    fn runtime_artifact_requires_approval_and_carries_validated_revisions_across_loop() {
+        // The fixture reuses its request ID, so isolate the provider receipt
+        // directory alongside the per-test caller ledger.
+        let _env = crate::runtime::process::codex_test_support::Environment::new();
+        use serde_json::json;
+        #[derive(Default)]
+        struct Reports(RefCell<Vec<u64>>);
+        impl WorkflowStepExecutor for Reports {
+            fn execute(
+                &self,
+                _: &WorkflowPackage,
+                step: &WorkflowStep,
+                input: &Value,
+            ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+                let value = if step.id == "START" {
+                    1
+                } else {
+                    let path = input["input_artifacts"]["record"].as_str().unwrap();
+                    let body: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                    assert_eq!(body.as_object().unwrap().len(), 1);
+                    body["value"].as_u64().unwrap() + 1
+                };
+                self.0.borrow_mut().push(value);
+                Ok(WorkflowStepExecution::output(
+                    json!({"provider":"personal.codex","report":{"value":value},"done":value==3}),
+                ))
+            }
+        }
+        let runner = WorkflowRunner::with_ledger(ledger("runtime-materials"));
+        let mut pkg = package();
+        pkg.source_root = runner.ledger.path().parent().unwrap().join("package");
+        std::fs::create_dir_all(&pkg.source_root).unwrap();
+        std::fs::write(pkg.source_root.join("value.json"),br#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#).unwrap();
+        pkg.artifacts = serde_json::from_value(json!([{"id":"record","name":"Record","artifact_type":"record","validation":"strict","schema":"value.json","required":true}])).unwrap();
+        let mut start = pkg.steps[0].clone();
+        start.kind = "runtime".into();
+        start.id = "START".into();
+        start.capability_id.clear();
+        start.risk_level = "read_only".into();
+        start.approval_required = true;
+        start.runtime = Some(serde_json::from_value(json!({"provider":"personal.codex","prompt":"report","result_schema":"value.json","output_artifact":"record","timeout_seconds":60})).unwrap());
+        let mut body = start.clone();
+        body.id = "BODY".into();
+        body.approval_required = false;
+        body.runtime
+            .as_mut()
+            .unwrap()
+            .input_artifacts
+            .push("record".into());
+        let mut repeat = body.clone();
+        repeat.id = "REPEAT".into();
+        repeat.depends_on = vec!["START".into()];
+        repeat.kind = "loop".into();
+        repeat.runtime = None;
+        repeat.loop_config = Some(Box::new(super::super::WorkflowLoop {
+            max_iterations: 2,
+            max_iterations_limit: 0,
+            pause_for_feedback: false,
+            continue_when: None,
+            exit_when: Some(super::super::WorkflowCondition {
+                operator: "equals".into(),
+                path: "loops.REPEAT.latest.steps.BODY.done".into(),
+                value: json!(true),
+                conditions: vec![],
+            }),
+            steps: vec![body.clone()],
+        }));
+        pkg.steps = vec![start, repeat];
+        let mut bad = pkg.clone();
+        bad.artifacts[0].validation = "advisory".into();
+        assert!(bad.validate().unwrap_err().contains("output_artifact"));
+        let input = json!({});
+        let executor = Reports::default();
+        let run = runner
+            .start("agent-1", &pkg, "request/runtime", &input)
+            .unwrap();
+        let waiting = runner.run_ready(&pkg, run, &input, &executor).unwrap();
+        assert!(executor.0.borrow().is_empty());
+        assert_eq!(waiting.blocked_step_id, "START");
+        assert!(approval_status(&waiting.run, "ART").is_none());
+        let approved = runner.approve_step(waiting.run, "START").unwrap();
+        let result = runner
+            .run_ready(&pkg, approved, &input, &executor)
+            .unwrap()
+            .run;
+        assert_eq!(result.status, LocalRunStatus::Succeeded, "{}", result.error);
+        assert_eq!(executor.0.borrow().as_slice(), &[1, 2, 3]);
+        assert_eq!(result.artifacts.len(), 1);
+        let record = &result.artifacts[0];
+        let path = artifact_path(&record.uri).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"value":3}"#);
+        std::fs::write(&path, br#"{"value":4}"#).unwrap();
+        let error = execution_input_from_context(&pkg, &result, &input, &input, &body).unwrap_err();
+        assert!(error.to_string().contains("sha256"), "{error}");
+    }
+
+    #[test]
     fn runner_blocks_at_approval_and_completes_after_approval() {
         let runner = WorkflowRunner::with_ledger(ledger("approval"));
         let package = package();
@@ -8204,6 +8416,7 @@ mod tests {
                     result_schema: String::new(),
                     allow_network: None,
                     input_artifacts: Vec::new(),
+                    output_artifact: String::new(),
                     tool_policy: String::new(),
                     model: "himind:svc-a:deepseek-chat".to_string(),
                     model_fallbacks: Vec::new(),
@@ -8236,6 +8449,7 @@ mod tests {
                     result_schema: String::new(),
                     allow_network: None,
                     input_artifacts: Vec::new(),
+                    output_artifact: String::new(),
                     tool_policy: String::new(),
                     model: "acp:claude:claude-sonnet-4-5".to_string(),
                     model_fallbacks: Vec::new(),
@@ -9593,7 +9807,8 @@ mod tests {
             retried
                 .approvals
                 .iter()
-                .all(|a| !a.approval_id.ends_with("APPROVE")),
+                .any(|a| a.approval_id.ends_with("APPROVE")
+                    && a.status == LocalApprovalStatus::Pending),
             "重试下游必须作废对应的审批"
         );
         // 上游 STEP-1 保持成功。

@@ -25,17 +25,30 @@ export function compareQuickViews(left: PluginQuickAccessView, right: PluginQuic
 
 export type PluginApplication = { id: string; name: string; views: PluginQuickAccessView[]; defaultView: PluginQuickAccessView };
 
+// Group navigation only. Keep the originating plugin/view pair for the host and permissions.
+const relatedViews: Record<string, [string, string]> = {
+  'com.himind.dingtalk-inbox': ['com.himind.work-log', '钉钉来源与回复'],
+  'com.himind.media-downloader': ['com.himind.media-library', '播放列表与下载记录'],
+  'com.himind.media-studio': ['com.himind.media-library', '风格与矩阵创作'],
+};
+
 export function pluginApplications(views: readonly PluginQuickAccessView[], defaults: PluginApplicationDefaults): PluginApplication[] {
   const groups = new Map<string, PluginQuickAccessView[]>();
+  const available = new Set(views.filter(view => view.quick_access !== false).map(view => view.plugin_id));
   for (const view of [...views].sort(compareQuickViews)) {
-    const group = groups.get(view.plugin_id) ?? [];
-    if (!group.some(item => item.view_id === view.view_id)) group.push(view);
-    groups.set(view.plugin_id, group);
+    const related = relatedViews[view.plugin_id];
+    const parent = related && available.has(related[0]) ? related[0] : view.plugin_id;
+    const group = groups.get(parent) ?? [];
+    if (!group.some(item => quickAccessKey(item) === quickAccessKey(view))) {
+      group.push(parent === view.plugin_id ? view : { ...view, title: related[1] });
+    }
+    groups.set(parent, group);
   }
   return Array.from(groups, ([id, entries]) => ({
-    id, name: entries[0].plugin_name, views: entries,
+    id, name: entries.find(view => view.plugin_id === id)!.plugin_name,
+    views: entries.sort((a, b) => Number(b.plugin_id === id) - Number(a.plugin_id === id)),
     defaultView: entries.find(view => view.view_id === defaults[id]?.view)
-      ?? entries.find(view => view.primary)
+      ?? entries.find(view => view.primary && view.plugin_id === id)
       ?? entries.find(view => view.quick_access !== false)
       ?? entries[0],
   })).filter(app => app.views.some(view => view.quick_access !== false));

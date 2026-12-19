@@ -1043,20 +1043,16 @@ export function SettingsPage({
           </> : null}
 
           {section === 'general' ? <>
-            <section className="card settings-section">
+            <section className="card settings-section settings-preferences">
               <div className="card-header" data-setting="software-update">软件更新</div>
-              <div className="software-update-summary">
-                <div><span>当前版本</span><strong>v{updateStatus?.current_version || '—'}{updateStatus?.build_channel && updateStatus.build_channel !== 'release' ? <small className="update-build-mark">本地构建{updateStatus.build_commit ? ` ${updateStatus.build_commit}` : ''}</small> : null}</strong></div>
-                <div><span>最近检查</span><strong>{formatUpdateTime(updateStatus?.last_checked_at)}</strong></div>
-              </div>
-              <div className="card-body setting-list">
-                <SettingRow title="自动检查更新" anchor="update-check"><label className="toggle"><input type="checkbox" checked={updateStatus?.auto_check ?? true} onChange={event => onUpdatePreferences(event.target.checked, event.target.checked && (updateStatus?.auto_download ?? true))} /><span className="slider"></span></label></SettingRow>
-                <SettingRow title="自动下载更新" anchor="update-download" description="安装前会通知你"><label className="toggle"><input type="checkbox" disabled={!updateStatus?.auto_check} checked={updateStatus?.auto_download ?? true} onChange={event => onUpdatePreferences(updateStatus?.auto_check ?? true, event.target.checked)} /><span className="slider"></span></label></SettingRow>
-              </div>
-              <div className="software-update-state">
+              <div className="software-update-state" data-problem={['failed', 'rolled_back'].includes(updateStatus?.status || '')}>
                 <div>
-                  <strong>{describeUpdateState(updateStatus)}</strong>
-                  <span>{describeUpdateMessage(updateStatus)}</span>
+                  <strong role="status">{describeUpdateState(updateStatus)}</strong>
+                  <div className="software-update-summary">
+                    <div><span>当前版本</span><strong>{updateStatus?.current_version ? 'v' + updateStatus.current_version : '—'}{updateStatus?.build_channel && updateStatus.build_channel !== 'release' ? <small className="update-build-mark">本地构建{updateStatus.build_commit ? ` ${updateStatus.build_commit}` : ''}</small> : null}</strong></div>
+                    <div><span>最近检查</span><strong>{updateStatus ? formatUpdateTime(updateStatus.last_checked_at) : '—'}</strong></div>
+                  </div>
+                  {updateStatus && updateStatus.status !== 'checking' && <span>{describeUpdateMessage(updateStatus)}</span>}
                   <UpdateDiagnostic message={updateStatus?.last_error || ''} />
                   {updateStatus?.status === 'downloading' ? <div className="agent-update-progress"><span style={{ width: `${updateStatus.progress_percent}%` }} /></div> : null}
                 </div>
@@ -1067,8 +1063,12 @@ export function SettingsPage({
                   <button className="btn" disabled={updateBusy || ['checking', 'downloading', 'installing'].includes(updateStatus?.status || '')} onClick={onCheckUpdate}>{updateBusy || updateStatus?.status === 'checking' ? <BusyIndicator size={15} /> : <RefreshCw size={15} />}检查更新</button>
                 </div>
               </div>
+              <div className="card-body setting-list">
+                <SettingRow title="自动检查更新" anchor="update-check"><label className="toggle"><input type="checkbox" checked={updateStatus?.auto_check ?? true} onChange={event => onUpdatePreferences(event.target.checked, event.target.checked && (updateStatus?.auto_download ?? true))} /><span className="slider"></span></label></SettingRow>
+                <SettingRow title="自动下载更新" anchor="update-download" description="安装前会通知你"><label className="toggle"><input type="checkbox" disabled={!updateStatus?.auto_check} checked={updateStatus?.auto_download ?? true} onChange={event => onUpdatePreferences(updateStatus?.auto_check ?? true, event.target.checked)} /><span className="slider"></span></label></SettingRow>
+              </div>
             </section>
-            <section className="card settings-section">
+            <section className="card settings-section settings-preferences">
               <div className="card-header">启动设置</div>
               <div className="card-body setting-list">
                 <SettingRow title="开机自启" anchor="auto-start"><label className="toggle"><input type="checkbox" checked={settings.auto_start} onChange={event => onAutoStartChange(event.target.checked)} /><span className="slider"></span></label></SettingRow>
@@ -1110,9 +1110,7 @@ function describeUpdateState(status: AgentUpdateStatus | null) {
   return '当前已是最新版本';
 }
 
-function describeUpdateMessage(status: AgentUpdateStatus | null) {
-  if (!status) return '正在读取更新信息。';
-  if (status.status === 'checking') return '请稍候。';
+function describeUpdateMessage(status: AgentUpdateStatus) {
   if (status.status === 'downloading') return '下载完成后会通知你。';
   if (status.status === 'installing') return '更新完成后会自动重新启动。';
   // 更新器的原文（版本不符、执行路径不符、健康检查未确认、VSIX 未更新…）比笼统的

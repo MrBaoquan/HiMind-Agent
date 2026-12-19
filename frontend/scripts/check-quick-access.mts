@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import {
   dedupeQuickAccessViews,
+  pluginApplications,
   pickUniqueQuickAccessLabels,
   quickAccessLabel,
 } from '../src/data/quickAccess.ts';
@@ -40,3 +41,13 @@ const focusBlock = [...styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
 assert.ok(focusBlock, '全部工具搜索框必须加入统一的内层焦点环清除规则');
 assert.match(focusBlock![2], /box-shadow: none/, '焦点环只能由搜索框外壳绘制');
 console.log('quick access checks passed');
+
+const tools = ['media-downloader','media-studio','media-library','dingtalk-inbox','work-log'].map(id =>
+  ({ ...base, plugin_id: 'com.himind.' + id, view_id: id + '.main', plugin_name: id }));
+const apps = pluginApplications(tools, {});
+assert.equal(apps.length, 2);
+const media = apps.find(app => app.name === 'media-library')!;
+assert.equal(media.defaultView.plugin_id, 'com.himind.media-library');
+assert.deepEqual(media.views.map(v => v.plugin_id).sort(), tools.slice(0,3).map(v => v.plugin_id).sort());
+assert.equal(pluginApplications(tools.slice(0,2), {}).length, 2);
+assert.equal(pluginApplications(tools, { [media.id]: {view: tools[1].view_id} }).find(a => a.id === media.id)?.defaultView.plugin_id, tools[1].plugin_id);

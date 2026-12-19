@@ -24,14 +24,14 @@ export function PluginApplicationsPage({
   const sidebar = useSecondarySidebar();
   const visible = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase('zh-CN');
-    return applications.filter(app => [app.name, app.id, ...app.views.map(view => `${view.title} ${view.short_title}`)]
+    return applications.filter(app => [app.name, app.id, ...app.views.map(view => `${view.title} ${view.short_title} ${view.plugin_name} ${view.plugin_id}`)]
       .join(' ').toLocaleLowerCase('zh-CN').includes(needle))
       .sort((a, b) => Number(pins.includes(b.id)) - Number(pins.includes(a.id))
         || (usage[b.id]?.lastUsed ?? 0) - (usage[a.id]?.lastUsed ?? 0)
         || a.name.localeCompare(b.name, 'zh-CN'));
   }, [applications, pins, usage, query]);
   const selected = applications.find(app => app.id === selectedId) ?? applications[0];
-  const selectedLive = !details && live?.plugin_id === selected?.id ? live : null;
+  const selectedLive = !details && selected?.views.some(view => view.plugin_id === live?.plugin_id && view.view_id === live.view_id) ? live : null;
   const activeViewTitle = selectedLive && selected && selected.views.length > 1
     ? selected.views.find(view => view.view_id === selectedLive.view_id)?.title : undefined;
   const preference = selected ? defaults[selected.id] : undefined;
@@ -73,7 +73,7 @@ export function PluginApplicationsPage({
           <button type="button" className="plugin-application-row-menu" aria-label={`应用操作 · ${app.name}`}
             aria-haspopup="menu" onClick={event => onMenu(pluginApplicationAnchor(app.id, event.currentTarget))}><MoreHorizontal size={15} aria-hidden="true" /></button>
         </div>
-          {selected?.id === app.id && app.views.length > 1 && !query.trim() ? <div className="plugin-application-sidebar-views" role="group" aria-label={`${app.name}的视图`}>
+          {selected?.id === app.id && app.views.length > 1 ? <div className="plugin-application-sidebar-views" role="group" aria-label={`${app.name}的视图`}>
             {app.views.map(view => <button type="button" className="btn btn-quiet" title={view.title} key={view.view_id}
               aria-current={selectedLive?.view_id === view.view_id ? 'true' : undefined} onClick={() => launch(view)}><span>{view.title}</span></button>)}
           </div> : null}

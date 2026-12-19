@@ -1,0 +1,30 @@
+.conversation-result-toolbar strong.workspace-breadcrumb { display: flex; min-width: 0; white-space: pre; }
+.workspace-breadcrumb > * { overflow: hidden; text-overflow: ellipsis; }
+.workspace-breadcrumb > span { color: var(--text-muted); font-weight: 400; }
+.workspace-breadcrumb > b { flex: 0 0 auto; max-width: 100%; }
+
+.conversation-workspace-document.workspace-source {
+  display: grid;
+  grid-template-columns: max-content max-content;
+  align-content: start;
+  gap: 12px;
+  padding-inline-start: 0;
+  white-space: pre;
+  tab-size: 4;
+}
+.workspace-gutter {
+  position: sticky;
+  left: 0;
+  padding-inline: 12px;
+  border-right: 1px solid var(--border);
+  text-align: right;
+  user-select: none;
+  color: var(--text-muted);
+  background: var(--surface);
+}
+.workspace-gutter::before { content: attr(data-numbers); }
+.workspace-source .conversation-workspace-source-line::before { content: '\200b'; }
+.workspace-token-comment { color: var(--text-muted); }
+.workspace-token-keyword { color: var(--primary); font-weight: 600; }
+.workspace-token-string { color: color-mix(in srgb, currentColor 42%, #14956c); }
+.workspace-token-literal { color: color-mix(in srgb, currentColor 42%, #c47724); }

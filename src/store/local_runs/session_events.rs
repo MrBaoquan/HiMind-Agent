@@ -428,6 +428,11 @@ impl LocalRunLedger {
         let record = Self::append_session_event_in(&transaction, event)?;
         transaction.commit()?;
         if let Some(record) = &record {
+            crate::session_service::turn_snapshots::terminal(
+                &record.session_id,
+                event.turn_id.as_deref(),
+                &event.event_type,
+            );
             crate::session_service::changes::notify(&record.session_id);
             if let Ok(Some(root)) = self.session_segment_root(&record.session_id) {
                 crate::session_service::changes::notify(&root);

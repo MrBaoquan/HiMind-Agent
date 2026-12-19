@@ -159,3 +159,11 @@
 .plugin-view-detached > button:hover { color: var(--text); background: var(--neutral-soft); }
 .plugin-view-error { margin: 8px 16px; color: var(--danger); font-size: 12px; }
 @media (pointer: coarse) { .plugin-view-controls > button { width: 40px; height: 40px; } }
+
+.workflow-library-facts { display: flex; flex-wrap: wrap; gap: 8px 24px; padding-block: 4px 12px; }
+.workflow-library-facts > div { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; align-items: baseline; font-size: var(--fs-body); }
+.workflow-library-facts :is(span, time) { color: var(--text-muted); font-size: var(--fs-meta); }
+.workflow-library-facts strong { font-weight: 550; color: var(--text); overflow-wrap: anywhere; }
+.region-object-content .workflow-detail-panel .workflow-section-title > strong { font-size: var(--fs-row); }
+.secondary-sidebar-content :is(.workflow-list-item, .schedule-list-item) > button:first-child strong { font-size: var(--fs-body); font-weight: 550; }
+.secondary-sidebar-content :is(.workflow-list-item, .schedule-list-item) > button:first-child small { font-size: var(--fs-meta); }

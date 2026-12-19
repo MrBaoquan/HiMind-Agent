@@ -6,15 +6,25 @@
 :root[data-visual-style] {
   --bg: var(--color-canvas);
   --surface: var(--color-panel);
-  --surface-raised: var(--color-panel);
+  --surface-raised: color-mix(in srgb, var(--color-panel) 96%, var(--color-accent));
+  --surface-quiet: color-mix(in srgb, var(--color-sidebar) 72%, var(--color-panel));
+  --row-hover: color-mix(in srgb, var(--color-selected) 60%, var(--color-panel));
+  --border-soft: color-mix(in srgb, var(--color-divider) 78%, var(--color-panel));
+  --tone-running: light-dark(#087467, #6bdbc8);
+  --shadow-composer: 0 1px 2px color-mix(in srgb, var(--color-text) 5%, transparent),
+    0 6px 22px color-mix(in srgb, var(--color-text) 4%, transparent);
+  --fs-row: 14px;
+  --fs-section-title: 16px;
+  --fs-status: 13px;
+  --record-height: 60px;
   --surface-muted: var(--color-sidebar);
   --text: var(--color-text);
   --text-primary: var(--color-text);
-  --text-secondary: var(--color-muted);
+  --text-secondary: color-mix(in srgb, var(--color-text) 38%, var(--color-muted));
   --text-muted: var(--color-muted);
-  --text-subtle: var(--color-muted);
+  --text-subtle: color-mix(in srgb, var(--color-muted) 94%, var(--color-panel));
   --border: var(--color-divider);
-  --border-strong: var(--color-control-border);
+  --border-strong: color-mix(in srgb, var(--color-control-border) 40%, var(--color-divider));
   --control-border: var(--color-control-border);
   --neutral-soft: var(--color-selected);
   --primary: var(--color-accent);
@@ -36,6 +46,7 @@
 :root[data-density='compact'] { --control-h: 32px; --fs-body: 13px; --fs-meta: 12px; --work-row-height: 32px; }
 :root[data-density='comfortable'] {
   --control-h: 40px; --fs-body: 14px; --fs-meta: 12px; --work-row-height: 40px;
+  --fs-row: 15px; --record-height: 68px;
   --space-2: 12px; --space-3: 16px; --space-4: 24px;
 }
 :root[data-visual-style] :where(.product-workspace, .settings-window-root, .workspace-conversations, .conversation-settings-drawer, .conversation-external-history, .conversation-folder-dialog, .conversation-details-popover) {

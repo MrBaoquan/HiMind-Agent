@@ -805,6 +805,9 @@ impl MissionStore {
         };
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if load_mission(&transaction, mission_id)?.as_ref() != Some(&mission) {
+            return Err("任务已变化，请重新核对角色指派".into());
+        }
         if imported && !has_plan {
             return Err("imported mission has no plan to assign".into());
         }
@@ -812,11 +815,6 @@ impl MissionStore {
             let proposal = apply_assignment_to_plan(plan, input)?;
             let mut reassigned = mission.clone();
             reassigned.assignment = Some(assignment.clone());
-            if is_human_scheduled(&mission)
-                && load_mission(&transaction, mission_id)?.as_ref() != Some(&mission)
-            {
-                return Err("scheduled Mission changed while assigning roles".into());
-            }
             let hash = plan_hash_with_prepared_workspace_on(&transaction, &reassigned, &proposal)?;
             transaction.execute(
                 "UPDATE mission_runs SET assignment_json = ?2, status = ?3, plan_sha256 = ?4, plan_json = ?5,
@@ -1001,6 +999,99 @@ impl MissionStore {
         let adopted = load_mission(&tx, mission_id)?.ok_or("adopted Mission is missing")?;
         tx.commit()?;
         Ok(adopted)
+    }
+
+    /// Only editable desktop drafts participate. In particular a scheduled
+    /// authorization or an imported, pinned plan must never be rewritten here.
+    pub(crate) fn revise_desktop_draft(
+        &self,
+        mission_id: &str,
+        expected_revision: u64,
+        expected_hash: &str,
+        objective: &str,
+        criteria: &[String],
+    ) -> Result<MissionView, Box<dyn Error>> {
+        require_id("mission_id", mission_id)?;
+        require_text("objective", objective, 2000)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_mission(&tx, mission_id)?.ok_or("mission not found")?;
+        if current.plan_revision != expected_revision || current.plan_sha256 != expected_hash {
+            return Err("草案版本已变化，请刷新后核对".into());
+        }
+        if !matches!(
+            current.status,
+            MissionStatus::Draft
+                | MissionStatus::AwaitingAssignment
+                | MissionStatus::Planned
+                | MissionStatus::AwaitingConfirmation
+        ) || current.plan_mode != MissionPlanMode::Generated
+            || current.confirmation.is_some()
+            || !current.tasks.is_empty()
+            || current.handoff.as_ref().is_some_and(|h| {
+                !matches!(h.source_client.as_str(), "agent-ui" | "agent-conversation")
+            })
+        {
+            return Err("仅可修订本机尚未确认的自动规划任务".into());
+        }
+        if planning_store::revision_on(&tx, mission_id, expected_revision)?
+            .is_some_and(|r| r.state != "rejected")
+        {
+            return Err("请先核对当前的规划请求，再修订需求".into());
+        }
+        validate_create(&MissionCreateInput {
+            title: current.title.clone(),
+            objective: objective.to_owned(),
+            workspace: current.workspace.clone(),
+            acceptance_criteria: criteria.to_vec(),
+        })?;
+        if current.objective == objective && current.acceptance_criteria == criteria {
+            return Ok(current);
+        }
+        let next_status = if current.assignment.is_some() {
+            MissionStatus::Planned
+        } else if current.workflow.is_some() {
+            MissionStatus::AwaitingAssignment
+        } else {
+            MissionStatus::Draft
+        };
+        let now = now_stamp();
+        tx.execute("UPDATE mission_runs SET objective=?2,acceptance_json=?3,status=?4,
+            plan_revision=plan_revision+1,plan_sha256='',plan_json='{}',budget_json=NULL,updated_at=?5
+            WHERE mission_id=?1",params![mission_id,objective,serde_json::to_string(criteria)?,next_status.as_str(),now])?;
+        append_event_tx(
+            &tx,
+            mission_id,
+            "mission_draft_revised",
+            "",
+            "需求已修订，等待重新规划",
+            serde_json::json!({"previous_revision":expected_revision,"previous_plan_sha256":expected_hash,"plan_revision":expected_revision+1}),
+            &now,
+        )?;
+        let updated = load_mission(&tx, mission_id)?.ok_or("mission not found")?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Use the durable handoff rather than the recent-task list or a local index.
+    pub(crate) fn conversation_missions(
+        &self,
+        source: &str,
+    ) -> Result<Vec<MissionView>, Box<dyn Error>> {
+        require_text("source_reference", source, 1000)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let mut statement = tx.prepare(
+            "SELECT mission_id FROM mission_runs
+            WHERE json_extract(handoff_json,'$.source_client')='agent-conversation'
+            AND json_extract(handoff_json,'$.source_reference')=?1 ORDER BY updated_at DESC",
+        )?;
+        let ids = statement
+            .query_map(params![source], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.into_iter()
+            .map(|id| load_mission(&tx, &id)?.ok_or_else(|| "mission not found".into()))
+            .collect()
     }
 
     pub(crate) fn set_permission_mode(
@@ -11374,6 +11465,81 @@ mod tests {
                 currency: None,
             },
         }
+    }
+
+    #[test]
+    fn desktop_mission_revision_invalidates_plan_and_rejects_stale_writes() {
+        let store = store("desktop-draft");
+        let m = store.create(&create_input()).unwrap();
+        let old = store.propose_plan(&m.mission_id, &proposal()).unwrap();
+        let revise = |m: &MissionView| {
+            store.revise_desktop_draft(
+                &m.mission_id,
+                m.plan_revision,
+                &m.plan_sha256,
+                "只改前端",
+                &["检查通过".to_string()],
+            )
+        };
+        let next = revise(&old).unwrap();
+        assert_eq!(next.plan_revision, old.plan_revision + 1);
+        assert_eq!(next.status, MissionStatus::Draft);
+        assert_eq!(next.workspace, old.workspace);
+        assert!(
+            next.proposed_tasks.is_empty() && next.plan_sha256.is_empty() && next.budget.is_none()
+        );
+        assert!(revise(&old).is_err());
+        assert!(store.propose_plan_for_snapshot(&old, &proposal()).is_err());
+        let confirm = |hash: &str| {
+            store.confirm_plan(
+                &m.mission_id,
+                hash,
+                &["fix".into(), "verify".into()],
+                &["frontend/src".into()],
+                &[],
+                &[],
+                "tester",
+            )
+        };
+        assert!(confirm(&old.plan_sha256).is_err());
+        let fresh = store.propose_plan(&m.mission_id, &proposal()).unwrap();
+        let active = confirm(&fresh.plan_sha256).unwrap();
+        assert!(revise(&active).is_err());
+    }
+
+    #[test]
+    fn desktop_mission_links_are_exact_and_imports_immutable() {
+        let store = store("desktop-links");
+        let workflows =
+            crate::workflow::WorkflowStore::new(store.path.parent().unwrap().join("workflows"));
+        let (workflow_id, workflow_version, workflow_sha256) = handoff_package(&workflows);
+        let mut input = imported_handoff(&MissionWorkflowPin {
+            workflow_id,
+            workflow_version,
+            workflow_sha256,
+            entrypoint: String::new(),
+        });
+        input.source_client = "agent-conversation".into();
+        let first = store.create_handoff_with_store(&input, &workflows).unwrap();
+        assert!(store
+            .conversation_missions("thread:other")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .conversation_missions(&input.source_reference)
+                .unwrap(),
+            vec![first.clone()]
+        );
+        assert!(store
+            .revise_desktop_draft(
+                &first.mission_id,
+                first.plan_revision,
+                &first.plan_sha256,
+                "新要求",
+                &[]
+            )
+            .is_err());
     }
 
     #[test]

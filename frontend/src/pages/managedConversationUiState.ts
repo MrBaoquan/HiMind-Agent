@@ -159,7 +159,7 @@ function boundedEntries<T>(value: unknown, parse: (item: unknown) => T | null): 
   }));
 }
 
-function parseDraftFiles(item: unknown): ManagedFileReference[] | null {
+export function parseDraftFiles(item: unknown): ManagedFileReference[] | null {
   if (!Array.isArray(item)) return null;
   const files = item.slice(0, 8).flatMap(reference => {
     if (!isRecord(reference) || typeof reference.path !== 'string' || !reference.path || reference.path.length > 1024
@@ -169,7 +169,7 @@ function parseDraftFiles(item: unknown): ManagedFileReference[] | null {
   return files.length ? files : null;
 }
 
-function parseDraftSkills(item: unknown): ManagedSkillReference[] | null {
+export function parseDraftSkills(item: unknown): ManagedSkillReference[] | null {
   if (!Array.isArray(item)) return null;
   const entries = item.slice(0, 8).flatMap(reference => {
     if (!isRecord(reference) || typeof reference.name !== 'string' || !/^[A-Za-z][A-Za-z0-9_.:-]{0,159}$/.test(reference.name)

@@ -224,6 +224,7 @@ fn scrubbed_task(
             result_schema: String::new(),
             allow_network: None,
             input_artifacts: vec![],
+            output_artifact: String::new(),
             tool_policy: "default".to_string(),
             model: task.execution.model.clone(),
             model_fallbacks: vec![],

@@ -756,8 +756,7 @@ try {
   await inbox.getByText('待核对的消息', {exact:true}).waitFor();
   await desktop.evaluate(() => window.dispatchEvent(new Event('fixture-queue-unknown')));
   await desktop.getByText('消息可能已发送', {exact: true}).waitFor();
-  await desktop.getByRole('button', {name: '更多发送操作'}).click();
-  await desktop.getByRole('button', {name: '刷新状态'}).click();
+  await desktop.getByRole('button', {name: '核对发送状态'}).click();
   await eventually(() => desktop.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads') || '[]').some(call => call.reconcile)), 'original request was not reconciled');
   await desktop.evaluate(() => window.dispatchEvent(new Event('fixture-queue-complete')));
   assert.equal((await backend(desktop)).events.some(row => row.event.payload.content === '待核对的消息'), false);

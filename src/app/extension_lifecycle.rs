@@ -10,6 +10,72 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Registries are shared across candidate transactions. Roll back only the owned
+// entry while holding the same file lock as a normal registration.
+pub(crate) fn restore_registry_entry(
+    path: &Path,
+    id: &str,
+    before: Option<&[u8]>,
+) -> Result<(), Box<dyn Error>> {
+    use crate::store::atomic_file;
+    use std::fs;
+    let _guard = atomic_file::lock(path)?;
+    let previous: Vec<Value> = serde_json::from_slice(before.unwrap_or(b"[]"))?;
+    let mut current: Vec<Value> = if path.exists() {
+        serde_json::from_slice(&fs::read(path)?)?
+    } else {
+        vec![]
+    };
+    let old = previous.iter().find(|row| row["id"] == id);
+    if current.iter().find(|row| row["id"] == id) == old {
+        return Ok(());
+    }
+    current.retain(|row| row["id"] != id);
+    if let Some(entry) = old {
+        current.push(entry.clone());
+    }
+    if current.is_empty() && before.is_none() {
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+    } else if current == previous {
+        atomic_file::atomic_write(path, before.unwrap_or(b"[]"))?;
+    } else {
+        atomic_file::atomic_write(path, &serde_json::to_vec_pretty(&current)?)?;
+    }
+    crate::capability::service::invalidate_capability_discovery();
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn registry_rollback_keeps_other_activations_and_retirements() {
+    let dir = std::env::temp_dir().join(format!("himind-registry-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("registry.json");
+    let before = br#"[{"id":"x","path":"old"},{"id":"retired"}]"#;
+    std::fs::write(
+        &path,
+        br#"[{"id":"x","path":"candidate"},{"id":"other","path":"concurrent"}]"#,
+    )
+    .unwrap();
+    restore_registry_entry(&path, "x", Some(before)).unwrap();
+    let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            json!({"id":"other","path":"concurrent"}),
+            json!({"id":"x","path":"old"})
+        ]
+    );
+    restore_registry_entry(&path, "x", None).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        json!([{"id":"other","path":"concurrent"}])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn validate_id(id: &str) -> Result<(), Box<dyn Error>> {
     if id.is_empty()
         || id.len() > 200
@@ -39,23 +105,38 @@ pub(crate) struct CandidateGuard {
 impl Drop for CandidateGuard {
     fn drop(&mut self) {
         if self.lock.is_some() {
-            CANDIDATE_LOCKS.with(|locks| { locks.borrow_mut().remove(&self.path); });
+            CANDIDATE_LOCKS.with(|locks| {
+                locks.borrow_mut().remove(&self.path);
+            });
         }
     }
 }
 pub(crate) fn candidate_lock(kind: &str, id: &str) -> Result<CandidateGuard, Box<dyn Error>> {
     validate_id(id)?;
-    if !matches!(kind, "plugin" | "skill" | "workflow" | "expert" | "instruction") {
+    if !matches!(
+        kind,
+        "plugin" | "skill" | "workflow" | "expert" | "instruction"
+    ) {
         return Err("invalid candidate kind".into());
     }
-    let path = crate::store::paths::agent_home().join("data/extension-candidate-locks").join(format!("{kind}-{id}"));
+    let path = crate::store::paths::agent_home()
+        .join("data/extension-candidate-locks")
+        .join(format!("{kind}-{id}"));
     let nested = CANDIDATE_LOCKS.with(|locks| locks.borrow().contains(&path));
-    let lock = if nested { None } else {
+    let lock = if nested {
+        None
+    } else {
         let lock = crate::store::atomic_file::lock(&path)?;
-        CANDIDATE_LOCKS.with(|locks| { locks.borrow_mut().insert(path.clone()); });
+        CANDIDATE_LOCKS.with(|locks| {
+            locks.borrow_mut().insert(path.clone());
+        });
         Some(lock)
     };
-    Ok(CandidateGuard { path, lock, _thread:std::marker::PhantomData })
+    Ok(CandidateGuard {
+        path,
+        lock,
+        _thread: std::marker::PhantomData,
+    })
 }
 
 /// Stop a pinned development activation, retaining its archive and audit receipt.
@@ -67,6 +148,33 @@ pub(crate) struct DeactivationInput {
     pub id: String,
     pub candidate_sha256: String,
     pub workspace_root: PathBuf,
+}
+
+// A pre-ledger development skill can still occur in the discovery index.
+// Only explicitly retired identities without a live receipt are eligible.
+pub(crate) fn reconcile_retired_skills(apply: bool) -> Result<Value, Box<dyn Error>> {
+    let store = ActivationStore::new(
+        crate::store::paths::agent_home().join("data/extension-activations.json"),
+    );
+    let mut ids = Vec::new();
+    for (id, _) in crate::skill::development::entries() {
+        if !crate::skill::store::retired_skill_ids().contains(&id.as_str()) {
+            continue;
+        }
+        let _lock = operation_lock(ActivationKind::Skill, &id)?;
+        if store.load()?.into_values().any(|r| {
+            r.kind == ActivationKind::Skill
+                && r.extension_id == id
+                && r.status != ActivationStatus::Retired
+        }) {
+            continue;
+        }
+        if apply {
+            crate::skill::development::unregister_skill(&id)?;
+        }
+        ids.push(id);
+    }
+    Ok(json!({"applied":apply,"ids":ids}))
 }
 
 pub(crate) fn deactivate(input: DeactivationInput) -> Result<Value, Box<dyn Error>> {
@@ -108,7 +216,22 @@ pub(crate) fn deactivate(input: DeactivationInput) -> Result<Value, Box<dyn Erro
         return Err("active candidate changed; inspect its receipt before deactivation".into());
     }
     if active.status == ActivationStatus::Retired {
-        return Ok(json!({"retired":true,"changed":false,"receipt":active}));
+        let changed = match input.kind {
+            ActivationKind::Plugin
+                if crate::capability::plugin::development_plugin_entries()
+                    .into_iter()
+                    .any(|(id, path)| {
+                        id == input.id
+                            && path.file_name().and_then(|name| name.to_str())
+                                == Some(input.candidate_sha256.as_str())
+                    }) =>
+            {
+                crate::capability::plugin::unregister_development_plugin(&input.id)?;
+                true
+            }
+            _ => false,
+        };
+        return Ok(json!({"retired":true,"changed":changed,"receipt":active}));
     }
     if active.status != ActivationStatus::Active {
         return Err("only an active development candidate can be deactivated".into());
@@ -241,19 +364,36 @@ pub(crate) fn activate_plugin(input: ActivationInput) -> Result<Value, Box<dyn E
     )?)
 }
 
-pub(crate) fn activate_skill(input: ActivationInput, facts: &[crate::skill::resolver::CapabilityFact]) -> Result<Value, Box<dyn Error>> {
+pub(crate) fn activate_skill(
+    input: ActivationInput,
+    facts: &[crate::skill::resolver::CapabilityFact],
+) -> Result<Value, Box<dyn Error>> {
     input.validate()?;
     let _candidate = candidate_lock("skill", &input.id)?;
     let location = input.workspace_root.to_string_lossy().to_string();
     crate::app::commands::with_skill_location(Some(&location), || {
-        let draft = crate::skill::authoring::read(&input.id, &input.version).map_err(|e| e.to_string())?;
-        let workspace = draft.workspace_path.as_deref().ok_or("skill candidate has no workspace identity")?;
-        input.check(&draft.manifest.id, &draft.manifest.version, &draft.candidate_sha256,
-            workspace, &draft.candidate_path, draft.tested_at.is_some(), draft.confirmed_at.is_some())
+        let draft =
+            crate::skill::authoring::read(&input.id, &input.version).map_err(|e| e.to_string())?;
+        let workspace = draft
+            .workspace_path
+            .as_deref()
+            .ok_or("skill candidate has no workspace identity")?;
+        input
+            .check(
+                &draft.manifest.id,
+                &draft.manifest.version,
+                &draft.candidate_sha256,
+                workspace,
+                &draft.candidate_path,
+                draft.tested_at.is_some(),
+                draft.confirmed_at.is_some(),
+            )
             .map_err(|e| e.to_string())?;
-        let result = crate::skill::authoring::activate(&input.id, &input.version, facts).map_err(|e| e.to_string())?;
+        let result = crate::skill::authoring::activate(&input.id, &input.version, facts)
+            .map_err(|e| e.to_string())?;
         serde_json::to_value(result).map_err(|e| e.to_string())
-    }).map_err(Into::into)
+    })
+    .map_err(Into::into)
 }
 
 pub(crate) fn activate_workflow(input: ActivationInput) -> Result<Value, Box<dyn Error>> {
@@ -299,6 +439,11 @@ pub(crate) fn list() -> Result<Value, Box<dyn Error>> {
                 )
         })
         .collect::<Vec<_>>();
+    for item in &mut items {
+        if item.status == ActivationStatus::Active && !item.development_live() {
+            item.status = ActivationStatus::Partial;
+        }
+    }
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(
         json!({"profile":profile,"activations":items,"runtime_scope":"profile","schema_version":"extension_activation.v1"}),

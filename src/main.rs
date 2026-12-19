@@ -2323,6 +2323,17 @@ fn draft_confirm_value(
 /// provenance.  Every action returns the same JSON the UI consumes.
 fn run_extension_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dyn Error>> {
     match arguments {
+        [action, flags @ ..] if action == "reconcile-retired-skills" => {
+            let apply = match flags {
+                [] => false,
+                [flag] if flag == "--apply" => true,
+                _ => return Err("usage: extension reconcile-retired-skills [--apply]".into()),
+            };
+            println!(
+                "{}",
+                app::extension_lifecycle::reconcile_retired_skills(apply)?
+            );
+        }
         [action, input_path] if action == "deactivate" => {
             let path = input_path.strip_prefix('@').unwrap_or(input_path);
             let input = serde_json::from_slice(&std::fs::read(path)?)?;

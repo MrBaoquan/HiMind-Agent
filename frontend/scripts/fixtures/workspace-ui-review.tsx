@@ -93,7 +93,8 @@ agentApi.dismissWorkspaceCandidate = async () => {};
 agentApi.validateWorkspaceRegistry = async () => ({ok:true,problems:[],missing_paths:[],project_count:projects.length,workspace_count:workspaces.length});
 window.workspaceFixture.openedPaths = [];
 agentApi.openFolder = async path => { window.workspaceFixture.openedPaths.push(path); };
-const content = <WorkspaceRegistryPage />;
+// This fixture exercises the selected project's history, not the project picker.
+const content = <WorkspaceRegistryPage initialProjectId={projects[0]?.id} />;
 const shell = params.get('wrapper') === 'shell';
 function LegacyModalFixture() {
   const [open, setOpen] = useState(true);

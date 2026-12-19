@@ -238,6 +238,44 @@ fn user_home_root() -> Result<PathBuf, Box<dyn Error>> {
 
 /// Resolve an explicit workspace or the process-level opt-in used by CLI/MCP.
 ///
+pub(super) fn resolve_candidate_root() -> Option<PathBuf> {
+    CANDIDATE_ROOT.with(|path| path.borrow().clone())
+}
+
+thread_local! {
+    static CANDIDATE_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Candidate installation and client rendering are synchronous. Scope all
+/// destinations to this call without changing process-wide environment variables.
+pub(super) fn with_candidate_root<T>(
+    action: impl FnOnce() -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    struct PrivateRoot(PathBuf);
+    impl Drop for PrivateRoot {
+        fn drop(&mut self) {
+            CANDIDATE_ROOT.with(|slot| slot.replace(None));
+            if self.0.exists() {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    if resolve_candidate_root().is_some() {
+        return Err("nested Skill candidate test".into());
+    }
+    let path = env::temp_dir().join(format!(
+        "himind-skill-probe-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&path)?;
+    let guard = PrivateRoot(path);
+    let root = canonical_workspace_root(&guard.0)?;
+    CANDIDATE_ROOT.with(|slot| slot.replace(Some(root)));
+    let result = action();
+    std::fs::remove_dir_all(&guard.0)?;
+    result
+}
+
 /// Project deployment is never inferred from the current directory.  Callers
 /// must pass a workspace explicitly or set `HIMIND_SKILL_WORKSPACE`; this keeps
 /// a normal global sync from unexpectedly modifying the repository in which
@@ -245,6 +283,9 @@ fn user_home_root() -> Result<PathBuf, Box<dyn Error>> {
 pub(crate) fn resolve_workspace_root(
     explicit: Option<&Path>,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    if let Some(root) = resolve_candidate_root() {
+        return Ok(Some(root));
+    }
     if env::var("HIMIND_SKILL_TARGET")
         .ok()
         .is_some_and(|value| value.eq_ignore_ascii_case(TARGET_KIND_GLOBAL))
@@ -956,6 +997,9 @@ pub(crate) fn all_deployments() -> Result<Vec<SkillDeployment>, Box<dyn Error>> 
 }
 
 fn deployments_path() -> PathBuf {
+    if let Some(root) = resolve_candidate_root() {
+        return root.join("deployments.json");
+    }
     #[cfg(test)]
     {
         return env::temp_dir().join(format!(
@@ -1225,6 +1269,26 @@ fn validate_relative_directory(value: &str) -> Result<PathBuf, Box<dyn Error>> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn candidate_scope_cleans_failed_render_and_keeps_other_threads_out() {
+        let mut path = PathBuf::new();
+        let outcome: Result<(), Box<dyn Error>> = with_candidate_root(|| {
+            path = resolve_workspace_root(None)?.unwrap();
+            assert!(deployments_path().starts_with(&path));
+            assert!(crate::skill::store::SkillStore::new()
+                .root()
+                .starts_with(&path));
+            assert!(std::thread::spawn(resolve_candidate_root)
+                .join()
+                .unwrap()
+                .is_none());
+            std::fs::write(path.join("partial-render"), b"partial")?;
+            Err("mock projection error".into())
+        });
+        assert_eq!(outcome.unwrap_err().to_string(), "mock projection error");
+        assert!(!path.exists() && resolve_candidate_root().is_none());
+    }
 
     #[test]
     fn workspace_target_has_stable_identity_and_native_root() {

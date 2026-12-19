@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
 import { Activity, CheckCircle2, ChevronDown, CircleHelp, CircleUserRound, ExternalLink, FolderOpen, Inbox, Info, LogOut, Minus, RefreshCw, Search, Settings, Square, X } from 'lucide-react';
+import { HiMindIcon, brandMotto } from './HiMindBrand';
 import { BusyIndicator } from './BusyIndicator';
 import { GlobalNavigationRail } from './GlobalNavigationRail';
 import { ArrowLeft, PanelLeft, SquarePen } from 'lucide-react';
@@ -71,17 +72,9 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, imUnread, o
   const inboxLabel = `收件箱，待处理${inboxComplete ? '' : '已读取'} ${inboxCount} 项${unreadLabel ? `，${unreadLabel}` : ''}`;
   const menuBarRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setAboutOpen(false);
-      }
-    };
-    document.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('keydown', closeOnEscape);
-    };
-  }, []);
+  const aboutRef = useRef<HTMLElement>(null);
+  const aboutConfirmRef = useRef<HTMLButtonElement>(null);
+  useModalFocus(aboutRef, aboutOpen, () => setAboutOpen(false), aboutConfirmRef);
 
   const runAction = (action: () => void) => {
     action();
@@ -135,7 +128,7 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, imUnread, o
         </button>
         {onBack ? <button type="button" className="app-history-back" title={`${backLabel || '返回来源'} · Alt+←`} aria-label={backLabel || '返回来源'} onClick={() => runAction(onBack)}><ArrowLeft size={17} aria-hidden="true" /></button> : null}
         <div className="app-menu-brand" aria-label="HiMind Agent" data-tauri-drag-region>
-          <ActionMenu className="app-brand-menu" icon={<span className="app-menu-brand-mark" aria-hidden="true"><span /></span>} label="HiMind" title="应用菜单" align="start">
+          <ActionMenu className="app-brand-menu" restoreFocusOnSelect icon={<HiMindIcon size={18} className="app-menu-brand-mark" />} label="HiMind" title="应用菜单" align="start">
             {close => <>
               {dashboardEnabled ? <ActionMenuItem icon={<ExternalLink size={16} />} label="打开工作台" onClick={() => { close(); onOpenDashboard(); }} /> : null}
               <ActionMenuItem icon={<FolderOpen size={16} />} label="打开数据目录" onClick={() => { close(); onOpenAgentDirectory(); }} />
@@ -186,13 +179,16 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, imUnread, o
 
       {aboutOpen ? (
         <div className="modal-backdrop app-about-backdrop" role="presentation" onClick={event => { if (event.currentTarget === event.target) setAboutOpen(false); }}>
-          <section className="modal app-about-modal" role="dialog" aria-modal="true" aria-labelledby="app-about-title">
+          <section ref={aboutRef} className="modal app-about-modal" role="dialog" aria-modal="true" aria-labelledby="app-about-title">
             <button type="button" className="app-about-close" title="关闭" aria-label="关闭" onClick={() => setAboutOpen(false)}><X size={16} /></button>
-            <img src="/brand/himind-app.png" alt="" aria-hidden="true" />
-            <h2 id="app-about-title">HiMind Agent</h2>
+            <HiMindIcon size={64} />
+            <h2 id="app-about-title"><span className="sr-only">HiMind Agent</span></h2>
             <span className="app-about-version">版本 {agentVersion}</span>
-            <p>为 AI 工作台提供本机执行能力。</p>
-            <button type="button" className="btn btn-primary" onClick={() => setAboutOpen(false)}>确定</button>
+            <p className="app-about-motto">{brandMotto}</p>
+            <div className="app-about-actions">
+              <button type="button" className="btn" disabled={updateBusy} onClick={() => { setAboutOpen(false); onCheckUpdate(); }}>{updateBusy ? '正在检查更新' : '检查更新'}</button>
+              <button type="button" ref={aboutConfirmRef} className="btn btn-primary" onClick={() => setAboutOpen(false)}>确定</button>
+            </div>
           </section>
         </div>
       ) : null}
@@ -218,10 +214,12 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
   const sidebar = usePanelWidth('himind.main-sidebar.width', { initial: 260, min: 220, max: 360, contentMin: 400 });
   const [conversationSidebarHost, setConversationSidebarHost] = useState<HTMLDivElement | null>(null);
   const [secondaryHost,setSecondaryHost] = useState<HTMLDivElement | null>(null);
-  const { value: pluginPins, update: updatePluginPins, error: pluginPinError } = useNavigationPreference(PLUGIN_APP_PINS_KEY,normalizePluginPins);
+  const { value: savedPluginPins, update: updatePluginPins, error: pluginPinError } = useNavigationPreference(PLUGIN_APP_PINS_KEY,normalizePluginPins);
   const { value: pluginUsage, update: updatePluginUsage } = useNavigationPreference(PLUGIN_APP_USAGE_KEY,normalizePluginUsage);
   const { value: pluginDefaults, update: updatePluginDefaults, error: pluginDefaultError } = useNavigationPreference(PLUGIN_APP_DEFAULTS_KEY, normalizePluginDefaults);
   const applications = useMemo(() => pluginApplications(quickPluginViews, pluginDefaults), [quickPluginViews, pluginDefaults]);
+  const applicationId = (id: string) => applications.find(app => app.views.some(view => view.plugin_id === id))?.id ?? id;
+  const pluginPins = [...new Set(savedPluginPins.map(applicationId))];
   const marks = useMemo(() => pluginApplicationMarks(applications), [applications]);
   const [pluginViewState, setPluginViewState] = useState<PluginViewState | null>(null);
   const [selectedPlugin, setSelectedPlugin] = useState('');
@@ -265,7 +263,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
       }
     } catch { /* existing preferences remain available */ }
   }, []);
-  const togglePluginPin = (id: string) => updatePluginPins(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
+  const togglePluginPin = (id: string) => updatePluginPins(current => pluginPins.includes(id) ? current.filter(item => applicationId(item) !== id) : [...current, id]);
   const setPluginPreference = (id: string, updates: PluginApplicationPreference) =>
     updatePluginDefaults(current => ({ ...current, [id]: { ...current[id], ...updates } }));
   const showPluginDetails = (id: string) => {
@@ -282,7 +280,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
       try {
         if (view.presentation) {
           const state = await pluginViewHost({ action: 'open', plugin_id: view.plugin_id, view_id: view.view_id,
-            initial_presentation: pluginDefaults[view.plugin_id]?.mode ?? 'embedded' });
+            initial_presentation: pluginDefaults[applicationId(view.plugin_id)]?.mode ?? 'embedded' });
           if (openingPlugin.current?.key === key && pluginNavigation.current.currentPage === source) {
             if (state.presentation === 'embedded' || source === 'plugin-apps') {
               setSelectedPlugin(view.plugin_id); setPluginViewState(state); setPluginDetails(false);
@@ -293,7 +291,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
           await onOpenPluginView(view.plugin_id, view.view_id);
           if (source === 'plugin-apps' && openingPlugin.current?.key === key) setPluginDetails(true);
         }
-        const id = view.plugin_id;
+        const id = applicationId(view.plugin_id);
         updatePluginUsage(current => ({ ...current, [id]: { count: Math.min((current[id]?.count ?? 0) + 1, 9999), lastUsed: Date.now() } }));
       } catch (error) {
         if (openingPlugin.current?.key !== key) throw error;
@@ -309,7 +307,8 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
   };
   const openPluginById = (id: string) => {
     const app = applications.find(app => app.id === id);
-    if (app) void openPluginApplication(app.defaultView).catch(() => {});
+    const destination = app?.defaultView ?? applications.flatMap(entry => entry.views).find(view => view.plugin_id === id);
+    if (destination) void openPluginApplication(destination).catch(() => {});
   };
   const [wideNavigation, setWideNavigation] = useState(() => window.matchMedia('(min-width: 900px)').matches);
   useEffect(() => {
@@ -445,7 +444,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
             const app = applications.find(app => app.id === id);
             if (!app) return [];
             return [{ key: id, label: app.name, icon: <PluginApplicationMark mark={marks.get(id)!} />,
-              active: currentPage === 'plugin-apps' && selectedPlugin === id,
+              active: currentPage === 'plugin-apps' && applicationId(selectedPlugin) === id,
               open: () => openPluginById(id), menu: (trigger: HTMLElement) => setPluginMenu(pluginApplicationAnchor(id, trigger)) }];
           })}
           onNavigate={target => { onNavigate(target); closeNavigation(); }}>
@@ -491,7 +490,10 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
         {drawerOpen ? <header className="product-nav-head"><strong>{region === 'tasks' ? '任务列表' : 'HiMind Agent'}</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label={region === "tasks" ? "关闭任务列表" : "关闭主导航"} onClick={closeNavigation}><X size={17} aria-hidden="true" /></button></header> : null}
         <nav hidden={!conversationMode} ref={sidebarNavRef} className="conversation-main-actions" aria-label="会话导航">
           <button type="button" className="main-new-conversation" aria-keyshortcuts="Control+n Meta+n" onClick={() => { onNavigate({ page: 'builtin-ai', newConversation: true }); closeNavigation(); }}><SquarePen size={17} aria-hidden="true" /><span>新对话</span><kbd aria-hidden="true">Ctrl N</kbd></button>
-          <button type="button" aria-keyshortcuts={onOpenSearch ? undefined : "Control+k Meta+k"} onClick={() => { window.dispatchEvent(new Event('himind:conversation-search')); closeNavigation(); }}><Search size={17} aria-hidden="true" /><span>搜索对话</span>{!onOpenSearch ? <kbd aria-hidden="true">Ctrl K</kbd> : null}</button>
+          <button type="button" aria-haspopup="dialog" title="查看全部会话，包括已归档和已删除的对话" aria-keyshortcuts={onOpenSearch ? undefined : "Control+k Meta+k"}
+            onClick={() => { window.dispatchEvent(new Event('himind:conversation-search')); closeNavigation(); }}>
+            <Search size={17} aria-hidden="true" /><span>搜索对话</span>
+            <small aria-hidden="true" className="conversation-search-scope">全部会话</small>{!onOpenSearch ? <kbd aria-hidden="true">Ctrl K</kbd> : null}</button>
 
         </nav>
         <div hidden={!conversationMode} ref={setConversationSidebarHost} className="conversation-main-history" />
@@ -505,7 +507,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
           <div className={`main-content${currentPage === 'settings' || currentPage === 'ai' ? ' settings-main-content' : ''}`} ref={contentRef}>
             <PluginApplicationsPage active={currentPage === 'plugin-apps'} suspendView={drawerOpen || Boolean(pluginMenu)}
               applications={applications} marks={marks} pins={pluginPins} usage={pluginUsage} defaults={pluginDefaults}
-              error={pluginPinError || pluginDefaultError} selectedId={selectedPlugin} details={pluginDetails} openError={pluginOpenError}
+              error={pluginPinError || pluginDefaultError} selectedId={applicationId(selectedPlugin)} details={pluginDetails} openError={pluginOpenError}
               onMenu={setPluginMenu} onDetails={showPluginDetails} onTogglePin={togglePluginPin} onPreference={setPluginPreference}
               onOpen={openPluginApplication} live={pluginViewState} onState={updatePluginView} />
             {children}

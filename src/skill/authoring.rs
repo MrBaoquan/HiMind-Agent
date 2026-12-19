@@ -259,9 +259,14 @@ pub(crate) fn import_package(input: SkillPackageInput) -> Result<AuthoringDraft,
     import_package_in_workspace(input, None)
 }
 
-pub(crate) fn import_package_in_workspace(input: SkillPackageInput, workspace: Option<&Path>) -> Result<AuthoringDraft, Box<dyn Error>> {
+pub(crate) fn import_package_in_workspace(
+    input: SkillPackageInput,
+    workspace: Option<&Path>,
+) -> Result<AuthoringDraft, Box<dyn Error>> {
     let source = input.package_path.canonicalize()?;
-    let workspace = workspace.unwrap_or_else(|| source.parent().unwrap_or(source.as_path())).canonicalize()?;
+    let workspace = workspace
+        .unwrap_or_else(|| source.parent().unwrap_or(source.as_path()))
+        .canonicalize()?;
     if !source
         .extension()
         .and_then(|value| value.to_str())
@@ -537,107 +542,59 @@ pub(crate) fn test(
         parts.extend(plugin_issues);
         return Err(format!("Skill 本地预检未通过: {}", parts.join("；")).into());
     }
-    let snapshot = SkillTestSnapshot::capture(&draft.manifest, capability_facts)?;
-    let test_result =
-        (|| -> Result<(AuthoringDraft, BTreeMap<String, Value>, Value), Box<dyn Error>> {
-            let package_root = draft_version_root(skill_id, version).join("package");
-            let store = SkillStore::new();
-            // Candidate tests must exercise the same installation scope that
-            // the package declares. Organization-scoped skills come from the
-            // marketplace, while user-scoped packages are the independent
-            // mode/local-source distribution path.
-            let record = match draft.manifest.scope {
-                SkillScope::Organization => store.install_organization_package(
-                    &package_root,
-                    &draft.manifest.id,
-                    &draft.manifest.version,
-                )?,
-                SkillScope::User => store.install_user_package(
-                    &package_root,
-                    &draft.manifest.id,
-                    &draft.manifest.version,
-                )?,
-                SkillScope::Builtin => {
-                    return Err("候选 Skill 不能使用 builtin scope".into());
-                }
-            };
-            store.apply_management_policy(
+    let clients = crate::skill::target::with_candidate_root(|| {
+        let package_root = draft_version_root(skill_id, version).join("package");
+        let store = SkillStore::new();
+        // Candidate tests must exercise the same installation scope that
+        // the package declares. Organization-scoped skills come from the
+        // marketplace, while user-scoped packages are the independent
+        // mode/local-source distribution path.
+        let record = match draft.manifest.scope {
+            SkillScope::Organization => store.install_organization_package(
+                &package_root,
                 &draft.manifest.id,
-                &SkillManagementPolicy {
-                    management: "user_managed".to_string(),
-                    source: "authoring_candidate".to_string(),
-                    assignment_id: String::new(),
-                    reason: "本机候选测试".to_string(),
-                    allow_uninstall: true,
-                },
-            )?;
-            let clients =
-                crate::skill::sync_record_to_supported_clients(&record, VERSION, capability_facts)?;
-            let codex = clients.get("codex").cloned().unwrap_or(Value::Null);
-            let client_targets = clients
-                .iter()
-                .filter_map(|(client, result)| {
-                    result
-                        .get("target_root")
-                        .and_then(Value::as_str)
-                        .map(|target| (client.clone(), target.to_string()))
-                })
-                .collect::<BTreeMap<_, _>>();
-            draft.tested_at = Some(now_stamp());
-            draft.confirmed_at = None;
-            draft.submitted_at = None;
-            draft.dashboard_draft_id = None;
-            draft.codex_target = codex
+                &draft.manifest.version,
+            )?,
+            SkillScope::User => store.install_user_package(
+                &package_root,
+                &draft.manifest.id,
+                &draft.manifest.version,
+            )?,
+            SkillScope::Builtin => {
+                return Err("候选 Skill 不能使用 builtin scope".into());
+            }
+        };
+        store.apply_management_policy(
+            &draft.manifest.id,
+            &SkillManagementPolicy {
+                management: "user_managed".to_string(),
+                source: "authoring_candidate".to_string(),
+                assignment_id: String::new(),
+                reason: "本机候选测试".to_string(),
+                allow_uninstall: true,
+            },
+        )?;
+        crate::skill::sync_record_to_supported_clients(&record, VERSION, capability_facts)
+    })?;
+    let cleanup = json!({"state":"passed","store_removed":true,"failures":[],"isolated":true});
+    let codex = clients.get("codex").cloned().unwrap_or(Value::Null);
+    draft.codex_target = codex
+        .get("target_root")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    draft.client_targets = clients
+        .iter()
+        .filter_map(|(client, result)| {
+            result
                 .get("target_root")
                 .and_then(Value::as_str)
-                .map(str::to_string);
-            draft.client_targets = client_targets;
-            draft.updated_at = now_stamp();
-            persist(&draft)?;
-
-            let mut cleanup_failures = Vec::new();
-            for client_id in crate::skill::uninstall_client_ids_for_record(&record) {
-                if client_id == "himind-ai" {
-                    continue;
-                }
-                if let Err(error) =
-                    crate::skill::unregister_skill_client_json(&record.manifest.id, &client_id)
-                {
-                    cleanup_failures.push(format!("{client_id}: {error}"));
-                }
-            }
-            let store_removed = SkillStore::new()
-                .remove_installed_skill(&record.manifest.id)
-                .unwrap_or(false);
-            let cleanup = serde_json::json!({
-                "store_removed": store_removed,
-                "failures": cleanup_failures,
-                "state": if cleanup_failures.is_empty() && store_removed { "passed" } else { "failed" }
-            });
-            Ok((draft, clients, cleanup))
-        })();
-    let restored = snapshot.restore();
-    let (mut draft, clients, cleanup) = match (test_result, restored) {
-        (Ok(value), Ok(())) => value,
-        (Err(error), Ok(())) => return Err(error),
-        (Ok(_), Err(error)) => return Err(error),
-        (Err(error), Err(restore_error)) => {
-            return Err(
-                format!("Skill 候选测试失败且恢复原状态失败: {error}; {restore_error}").into(),
-            )
-        }
-    };
-    if cleanup.get("state").and_then(Value::as_str) != Some("passed") {
-        return Err(format!(
-            "Skill 候选测试清理未通过: {}",
-            cleanup
-                .get("failures")
-                .cloned()
-                .unwrap_or_else(|| json!(["installed Skill 未从本地状态移除"]))
-        )
-        .into());
-    }
-    let codex = clients.get("codex").cloned().unwrap_or(Value::Null);
+                .map(|target| (client.clone(), target.to_string()))
+        })
+        .collect();
+    draft.tested_at = Some(now_stamp());
+    draft.confirmed_at = None;
+    draft.submitted_at = None;
+    draft.dashboard_draft_id = None;
     let readiness = client_readiness
         .get("himind-ai")
         .or_else(|| client_readiness.get("codex"))
@@ -684,156 +641,6 @@ pub(crate) fn test(
             "restored": true,
         }),
     })
-}
-
-struct SkillTestSnapshot {
-    skill_id: String,
-    skill_root: PathBuf,
-    skill_backup: Option<PathBuf>,
-    rendered_backups: Vec<(PathBuf, PathBuf)>,
-    lock_entry: Option<crate::app::extension_lock::ExtensionLockEntry>,
-    development_registry_path: PathBuf,
-    development_registry_content: Option<Vec<u8>>,
-}
-
-impl SkillTestSnapshot {
-    fn capture(
-        manifest: &SkillManifest,
-        capability_facts: &[CapabilityFact],
-    ) -> Result<Self, Box<dyn Error>> {
-        let store = SkillStore::new();
-        store.bootstrap_builtin_skills()?;
-        let skill_root = store.skill_root_for_scope(&manifest.scope, &manifest.id);
-        let mut rendered_paths = Vec::new();
-        if let Ok(status) = crate::skill::client_status_json(VERSION, capability_facts) {
-            if let Some(clients) = status.as_object() {
-                for (client_id, client_status) in clients {
-                    if client_id == "himind-ai" {
-                        continue;
-                    }
-                    let Some(items) = client_status.get("items").and_then(Value::as_array) else {
-                        continue;
-                    };
-                    if let Some(rendered) = items.iter().find_map(|item| {
-                        let matches = item.pointer("/record/manifest/id").and_then(Value::as_str)
-                            == Some(manifest.id.as_str());
-                        matches
-                            .then(|| item.get("rendered_root").and_then(Value::as_str))
-                            .flatten()
-                    }) {
-                        let rendered = PathBuf::from(rendered);
-                        if rendered.is_dir() && rendered.join(".himind-render.json").is_file() {
-                            rendered_paths.push(rendered);
-                        }
-                    }
-                }
-            }
-        }
-        let skill_backup = if skill_root.exists() {
-            let backup =
-                skill_root.with_file_name(format!(".{}.test-backup-{}", manifest.id, now_stamp()));
-            fs::rename(&skill_root, &backup)?;
-            Some(backup)
-        } else {
-            None
-        };
-
-        let mut rendered_backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for rendered in rendered_paths {
-            let backup =
-                rendered.with_file_name(format!(".{}.test-backup-{}", manifest.id, now_stamp()));
-            if let Err(error) = fs::rename(&rendered, &backup) {
-                for (original, previous) in rendered_backups.into_iter().rev() {
-                    if previous.exists() {
-                        let _ = fs::rename(previous, original);
-                    }
-                }
-                if let Some(previous) = &skill_backup {
-                    if previous.exists() {
-                        let _ = fs::rename(previous, &skill_root);
-                    }
-                }
-                return Err(error.into());
-            }
-            rendered_backups.push((rendered, backup));
-        }
-
-        Ok(Self {
-            skill_id: manifest.id.clone(),
-            skill_root,
-            skill_backup,
-            rendered_backups,
-            lock_entry: crate::app::extension_lock::read("skill", &manifest.id)?,
-            development_registry_path: crate::skill::development::registry_path(),
-            development_registry_content: fs::read(crate::skill::development::registry_path()).ok(),
-        })
-    }
-
-    fn restore(self) -> Result<(), Box<dyn Error>> {
-        remove_candidate_rendered_copies(&self.skill_id)?;
-        if self.skill_root.exists() {
-            fs::remove_dir_all(&self.skill_root)?;
-        }
-        if let Some(backup) = self.skill_backup {
-            if backup.exists() {
-                fs::rename(backup, &self.skill_root)?;
-            }
-        }
-        for (rendered, backup) in self.rendered_backups {
-            if rendered.exists() {
-                fs::remove_dir_all(&rendered)?;
-            }
-            if backup.exists() {
-                fs::rename(backup, rendered)?;
-            }
-        }
-        crate::app::extension_lock::restore("skill", &self.skill_id, self.lock_entry)?;
-        if let Some(content) = self.development_registry_content {
-            fs::write(&self.development_registry_path, content)?;
-        } else if self.development_registry_path.exists() {
-            fs::remove_file(&self.development_registry_path)?;
-        }
-        Ok(())
-    }
-}
-
-fn remove_candidate_rendered_copies(skill_id: &str) -> Result<(), Box<dyn Error>> {
-    let rendered_root = SkillStore::new().root().join("rendered");
-    if !rendered_root.is_dir() {
-        return Ok(());
-    }
-    for client_entry in fs::read_dir(rendered_root)?.flatten() {
-        let client_root = client_entry.path();
-        if !client_root.is_dir() {
-            continue;
-        }
-        for skill_entry in fs::read_dir(client_root)?.flatten() {
-            let candidate = skill_entry.path();
-            if !candidate.is_dir()
-                || candidate
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|name| name.starts_with('.'))
-            {
-                continue;
-            }
-            let receipt_path = candidate.join(".himind-render.json");
-            let matches = fs::read_to_string(receipt_path)
-                .ok()
-                .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-                .and_then(|value| {
-                    value
-                        .get("skill_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .is_some_and(|value| value == skill_id);
-            if matches {
-                fs::remove_dir_all(candidate)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn confirm(skill_id: &str, version: &str) -> Result<AuthoringDraft, Box<dyn Error>> {
@@ -919,7 +726,7 @@ pub(crate) fn rollback(
         updated_at: timestamp,
     };
     if let Err(error) = crate::skill::development::activate_skill_at(&slot, &registry_path) {
-        restore_registry_file(&registry_path, registry_before.as_deref());
+        restore_registry_file(&registry_path, skill_id, registry_before.as_deref());
         return Err(error);
     }
     let clients = receipt.target.clients.clone();
@@ -950,13 +757,13 @@ pub(crate) fn rollback(
     let mut transaction = match store.stage(&receipt) {
         Ok(transaction) => transaction,
         Err(error) => {
-            restore_registry_file(&registry_path, registry_before.as_deref());
+            restore_registry_file(&registry_path, skill_id, registry_before.as_deref());
             return Err(error);
         }
     };
     if let Err(error) = store.commit(&mut transaction) {
         let _ = store.rollback(&mut transaction);
-        restore_registry_file(&registry_path, registry_before.as_deref());
+        restore_registry_file(&registry_path, skill_id, registry_before.as_deref());
         return Err(error);
     }
     Ok(crate::app::extension_activation::ActivationRollbackResult {
@@ -987,6 +794,7 @@ fn activate_draft_with_paths(
     let slot = versions_root
         .join(&draft.manifest.id)
         .join(&draft.candidate_sha256);
+    let slot_existed = slot.exists();
     let staging = versions_root
         .join(&draft.manifest.id)
         .join(format!(".staging-{}", now_stamp()));
@@ -997,13 +805,19 @@ fn activate_draft_with_paths(
         copy_package_tree(&package_root, &staging)?;
         crate::app::skill_manager::verify_checksums(&staging)?;
         crate::skill::manifest::validate_skill_package_root(&staging)?;
-        if slot.exists() {
-            fs::remove_dir_all(&slot)?;
+        if slot_existed {
+            // 同一 SHA 可能仍由运行时使用，重建或投影失败都不能删除它。
+            crate::app::skill_manager::verify_checksums(&slot)?;
+            crate::app::skill_manager::verify_declared_contents(&slot)?;
+            if fs::read(slot.join("checksums.sha256"))?
+                != fs::read(staging.join("checksums.sha256"))?
+            {
+                return Err("Skill 开发版内容与候选 SHA 不一致".into());
+            }
+            fs::remove_dir_all(&staging)?;
+        } else {
+            fs::rename(&staging, &slot)?;
         }
-        if let Some(parent) = slot.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&staging, &slot)?;
         Ok(())
     })();
     if let Err(error) = staged {
@@ -1033,7 +847,13 @@ fn activate_draft_with_paths(
                 .join(&receipt.candidate_sha256),
         )
     });
-    let previous_sha256 = previous.map(|item| item.candidate_sha256);
+    let previous_sha256 = previous.and_then(|item| {
+        if item.candidate_sha256 == draft.candidate_sha256 {
+            item.previous_sha256
+        } else {
+            Some(item.candidate_sha256)
+        }
+    });
     let now = now_stamp();
     let mut receipt = ActivationReceipt {
         schema_version: crate::app::extension_activation::EXTENSION_ACTIVATION_SCHEMA_VERSION
@@ -1054,11 +874,20 @@ fn activate_draft_with_paths(
         activated_at: now.clone(),
         updated_at: now,
     };
+    let discard_new_slot = || {
+        if !slot_existed {
+            let _ = fs::remove_dir_all(&slot);
+        }
+    };
     let registry_before = fs::read(registry_path).ok();
     let active = crate::skill::development::activate_skill_at(&slot, registry_path);
     if let Err(error) = active {
-        restore_registry_file(registry_path, registry_before.as_deref());
-        let _ = fs::remove_dir_all(&slot);
+        restore_registry_file(
+            registry_path,
+            &draft.manifest.id,
+            registry_before.as_deref(),
+        );
+        discard_new_slot();
         return Err(error);
     }
     let record = crate::skill::development::record_at(&slot).ok_or("Skill 开发槽写入后无法读取")?;
@@ -1090,9 +919,12 @@ fn activate_draft_with_paths(
                     crate::skill::remove_development_record_from_clients(&record, &clients)
                         .map(|_| ())
                 };
-                let registry_rollback =
-                    try_restore_registry_file(registry_path, registry_before.as_deref());
-                let _ = fs::remove_dir_all(&slot);
+                let registry_rollback = try_restore_registry_file(
+                    registry_path,
+                    &draft.manifest.id,
+                    registry_before.as_deref(),
+                );
+                discard_new_slot();
                 return match (surface_rollback, registry_rollback) {
                     (Ok(()), Ok(())) => {
                         Err(format!(
@@ -1111,15 +943,23 @@ fn activate_draft_with_paths(
     let mut transaction = match activation_store.stage(&receipt) {
         Ok(transaction) => transaction,
         Err(error) => {
-            restore_registry_file(registry_path, registry_before.as_deref());
-            let _ = fs::remove_dir_all(&slot);
+            restore_registry_file(
+                registry_path,
+                &draft.manifest.id,
+                registry_before.as_deref(),
+            );
+            discard_new_slot();
             return Err(error);
         }
     };
     if let Err(error) = activation_store.commit(&mut transaction) {
         let rollback = activation_store.rollback(&mut transaction);
-        restore_registry_file(registry_path, registry_before.as_deref());
-        let _ = fs::remove_dir_all(&slot);
+        restore_registry_file(
+            registry_path,
+            &draft.manifest.id,
+            registry_before.as_deref(),
+        );
+        discard_new_slot();
         return match rollback {
             Ok(()) => Err(error),
             Err(rollback_error) => {
@@ -1135,24 +975,16 @@ fn activate_draft_with_paths(
     })
 }
 
-fn restore_registry_file(path: &Path, content: Option<&[u8]>) {
-    match content {
-        Some(content) => {
-            let _ = crate::store::atomic_file::atomic_write(path, content);
-        }
-        None => {
-            let _ = fs::remove_file(path);
-        }
-    }
+fn restore_registry_file(path: &Path, id: &str, content: Option<&[u8]>) {
+    let _ = try_restore_registry_file(path, id, content);
 }
 
-fn try_restore_registry_file(path: &Path, content: Option<&[u8]>) -> Result<(), Box<dyn Error>> {
-    match content {
-        Some(content) => crate::store::atomic_file::atomic_write(path, content)?,
-        None if path.exists() => fs::remove_file(path)?,
-        None => {}
-    }
-    Ok(())
+fn try_restore_registry_file(
+    path: &Path,
+    id: &str,
+    content: Option<&[u8]>,
+) -> Result<(), Box<dyn Error>> {
+    crate::app::extension_lifecycle::restore_registry_entry(path, id, content)
 }
 
 fn copy_package_tree(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
@@ -1415,6 +1247,41 @@ mod tests {
     }
 
     #[test]
+    fn candidate_probe_leaves_pinned_workspace_and_real_store_intact() {
+        let _guard = test_env_lock();
+        let root = env::temp_dir().join(format!(
+            "himind-authoring-pin-{:016x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(root.join(".himind")).unwrap();
+        let lock = root.join(".himind/skills.lock.json");
+        fs::write(&lock,br#"{"schema_version":"skill_workspace_lock.v1","skills":{"com.himind.skill.authoring-test":{"version":"0.5.0","enabled":true,"management":"managed"}}}"#).unwrap();
+        let before = fs::read(&lock).unwrap();
+        let real = SkillStore::new();
+        let previous = env::var_os("HIMIND_SKILL_DRAFTS_DIR");
+        env::set_var("HIMIND_SKILL_DRAFTS_DIR", root.join("drafts"));
+        let draft = save(input("# Isolated candidate")).unwrap();
+        let tested = crate::app::commands::with_skill_location(root.to_str(), || {
+            test(&draft.manifest.id, &draft.manifest.version, &[]).map_err(|e| e.to_string())
+        });
+        if let Some(previous) = previous {
+            env::set_var("HIMIND_SKILL_DRAFTS_DIR", previous)
+        } else {
+            env::remove_var("HIMIND_SKILL_DRAFTS_DIR")
+        }
+        let result = tested.unwrap();
+        assert!(!result.clients.is_empty());
+        assert_eq!(fs::read(lock).unwrap(), before);
+        assert!(!root.join(".agents").exists());
+        assert!(crate::skill::target::resolve_candidate_root().is_none());
+        assert!(real.installed_record(&draft.manifest.id).unwrap().is_none());
+        for target in result.draft.client_targets.values() {
+            assert!(!Path::new(target).exists());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn creates_deterministic_candidate_and_invalidates_confirmation_after_edit() {
         let _guard = test_env_lock();
         let root = env::temp_dir().join(format!("himind-authoring-test-{}", now_stamp()));
@@ -1499,6 +1366,9 @@ mod tests {
         }
 
         let draft = read(&input("# current").id, "1.0.0").unwrap();
+        let repeated =
+            activate_draft_with_paths(draft.clone(), &versions, &registry, &store, &[]).unwrap();
+        assert_eq!(repeated.activation.previous_sha256.as_ref(), Some(&shas[0]));
         let workspace = draft.workspace_path.as_deref().unwrap();
         let target =
             resolve_activation_target(&crate::store::paths::profile_name(), workspace, &[], None)

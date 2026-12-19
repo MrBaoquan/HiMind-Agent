@@ -561,7 +561,7 @@ pub(crate) fn register_development_plugin(
     register_development_plugin_at(path, &development_registry_path())
 }
 
-fn register_development_plugin_at(
+pub(crate) fn register_development_plugin_at(
     path: &std::path::Path,
     registry_path: &std::path::Path,
 ) -> Result<String, Box<dyn Error>> {
@@ -620,7 +620,7 @@ pub(crate) fn unregister_development_plugin(plugin_id: &str) -> Result<(), Box<d
     unregister_development_plugin_at(plugin_id, &development_registry_path())
 }
 
-fn unregister_development_plugin_at(
+pub(crate) fn unregister_development_plugin_at(
     plugin_id: &str,
     registry_path: &std::path::Path,
 ) -> Result<(), Box<dyn Error>> {
@@ -706,6 +706,13 @@ fn merge_development_items_with_mode(
     development_items: Vec<(PluginRegistryItem, bool)>,
 ) {
     for (development_item, explicitly_active) in development_items {
+        if development_item.status == "failed"
+            && items
+                .iter()
+                .any(|item| item.id == development_item.id && item.status != "failed")
+        {
+            continue;
+        }
         let mut installed_versions = items
             .iter()
             .filter(|item| item.id == development_item.id)
@@ -976,6 +983,9 @@ fn scan_plugins_uncached() -> Result<Vec<PluginRegistryItem>, Box<dyn Error>> {
     // 同一 ID 只对应一个插件：内置条目是唯一身份，外部同 ID 副本一律忽略。
     // 不能反过来让外置覆盖内置，否则同一个 ID 会同时存在两个实现，能力归属、
     // 升级和卸载语义都会变得不可判定。这里独立成函数，便于用单测锁住优先级。
+    // This collector is retired by its source. Keep the install and report
+    // data intact, without offering a second work-log provider.
+    items.retain(|item| item.id != "com.himind.work-log-collector");
     let mut items = dedupe_plugins_by_id(items);
     items.sort_by(|a, b| a.id.cmp(&b.id));
     // 来源/工作区门禁必须先于依赖解析生效，否则依赖被停用插件的插件仍会被注册。
@@ -1025,7 +1035,10 @@ fn dedupe_plugins_by_id(items: Vec<PluginRegistryItem>) -> Vec<PluginRegistryIte
             Some(index) => {
                 // 内置条目无论扫描顺序如何都必须胜出；非内置副本之间保持
                 // 「后写入者生效」，用于已安装/开发版本的正常替换。
-                if item.source == "builtin" || deduped[index].source != "builtin" {
+                if item.source == "builtin"
+                    || (deduped[index].source != "builtin"
+                        && (item.status != "failed" || deduped[index].status == "failed"))
+                {
                     deduped[index] = item;
                 }
             }
@@ -1713,9 +1726,26 @@ fn read_plugin_item(path: PathBuf, development: bool) -> PluginRegistryItem {
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let manifest = fs::read_to_string(&manifest_path)
+    let content = fs::read_to_string(&manifest_path);
+    let manifest = content
+        .as_ref()
         .map_err(|error| error.to_string())
-        .and_then(|content| parse_plugin_manifest(&content).map_err(|error| error.to_string()));
+        .and_then(|content| parse_plugin_manifest(content).map_err(|error| error.to_string()));
+    // Diagnostic identity only. A stale package must never contribute capabilities.
+    let default_id = if manifest.is_err() {
+        content
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                v["id"]
+                    .as_str()
+                    .filter(|id| storage::valid_id(id))
+                    .map(str::to_owned)
+            })
+            .unwrap_or(default_id)
+    } else {
+        default_id
+    };
 
     match manifest {
         Ok(manifest) => {

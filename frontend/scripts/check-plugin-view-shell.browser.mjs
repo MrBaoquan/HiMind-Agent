@@ -15,7 +15,7 @@ const metadata = {
   title: '开源热榜',
   description: '按日期归档，期内按采集组阅读。',
   icon: 'data:image/png;base64,' + (await readFile(path.join(pluginRoot, 'tech-radar/assets/icon.png'))).toString('base64'),
-  brand: 'data:image/png;base64,' + (await readFile(path.join(root, 'icons/himind-tray.png'))).toString('base64'),
+  brand: 'data:image/png;base64,' + (await readFile(path.join(root, 'icons/himind-signature.png'))).toString('base64'),
 };
 const initializationScript = `(() => {
   const state = {maximized: false, focused: true};

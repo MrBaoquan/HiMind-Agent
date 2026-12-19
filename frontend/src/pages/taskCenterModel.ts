@@ -47,7 +47,7 @@ export function activityStatusLabel(item: Pick<AgentActivityItem, 'status' | 'pa
     user: '已暂停', external: '等待外部状态' } as Record<string, string>)[item.pause_kind || ''] || '等待中';
 }
 export function clientLabel(value: string) {
-  return ({codex:'Codex', 'claude-code':'Claude Code', 'agent-ui':'HiMind Agent', 'himind-agent':'HiMind Agent',
+  return ({codex:'Codex', 'claude-code':'Claude Code', 'agent-ui':'HiMind Agent', 'agent-conversation':'HiMind 对话', 'himind-agent':'HiMind Agent',
     'builtin-ai':'AI 对话', copilot:'Copilot', 'personal-im-native':'个人微信'} as Record<string,string>)[value] || value || '未记录';
 }
 export function workspaceKey(value: string) {

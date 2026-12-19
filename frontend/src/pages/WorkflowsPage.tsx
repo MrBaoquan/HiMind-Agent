@@ -2111,16 +2111,20 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                   这一块内容有 1900px 上下，整卡滚动会把「运行」一起滚出视野
                   （实测滚到底部时动作行 top = -1050px），主操作就够不着了。 */}
               <div className="workflow-detail-body">
-              <div className="workflow-meta-grid">
+              <div className="workflow-library-facts">
                 {/* 详情页只报当前版本：换版本是「市场」里的心智（在市场详情里看历史版本、选一个装上），
                     所以这里不提供回滚入口，避免同一个动作在两个地方各有一套说法。 */}
                 <div><span>版本</span><strong>v{selectedWorkflow.package.version}</strong></div>
                 {selectedWorkflow.development && selectedWorkflow.stable_version ? (
                   <div><span>正式版</span><strong>v{selectedWorkflow.stable_version}</strong></div>
                 ) : null}
-                <div><span>步骤</span><strong>{selectedWorkflow.package.steps.length}</strong></div>
-                <div><span>支持环境</span><strong>{selectedWorkflow.package.supported_runtimes.length}</strong></div>
-                <div><span>输出文件</span><strong>{selectedWorkflow.package.artifacts.length}</strong></div>
+                {selectedWorkflow.package.steps.length > 0 && <div><span>步骤</span><strong>{selectedWorkflow.package.steps.length}</strong></div>}
+                {selectedWorkflow.package.supported_runtimes.length > 0 && <div><span>支持环境</span><strong>{selectedWorkflow.package.supported_runtimes.length}</strong></div>}
+                {selectedWorkflow.package.artifacts.length > 0 && <div><span>输出文件</span><strong>{selectedWorkflow.package.artifacts.length}</strong></div>}
+                {!managementOnly && recentWorkflowRuns[0] && <div>
+                  <span>最近运行</span><strong>{statusLabel(recentWorkflowRuns[0].run.status)}</strong>
+                  <time>{formatStamp(recentWorkflowRuns[0].run.updated_at)}</time>
+                </div>}
               </div>
               {!managementOnly ? <>
               <div className="workflow-section">
@@ -2186,7 +2190,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
               <div className="workflow-section workflow-process-section">
                 <div className="workflow-section-title">
                   <strong>执行过程</strong>
-                  <span>{selectedWorkflowGraph?.nodes.length || 0} 步 · {executionPolicyLabel(selectedWorkflow.package.execution_policy)}</span>
+                  <span>{selectedWorkflowGraph?.nodes.length ? `${selectedWorkflowGraph.nodes.length} 步 · ` : ''}{executionPolicyLabel(selectedWorkflow.package.execution_policy)}</span>
                 </div>
                 <WorkflowProcessRail nodes={selectedWorkflowGraph?.nodes || []} mode="definition" />
                 {(selectedWorkflowGraph?.entrypoints.length || selectedWorkflowGraph?.exits.length) ? (
@@ -2229,14 +2233,14 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                   <div><span>人工介入</span><strong>{selectedWorkflow.metrics.approval_count + selectedWorkflow.metrics.feedback_wait_count}</strong></div>
                 </div>
               </details> : null}
-              <div className="workflow-section">
+              {selectedWorkflow.package.artifacts.length > 0 && <div className="workflow-section">
                 <div className="workflow-section-title"><strong>输出文件</strong><span>{selectedWorkflow.package.artifacts.length} 类</span></div>
                   <div className="workflow-artifact-list">
                     {selectedWorkflow.package.artifacts.map(artifact => (
                       <div key={artifact.id}><span><strong>{artifact.name}</strong><small>{artifact.validation ? '已启用格式校验' : '普通文件'}{artifact.max_bytes ? ` · 上限 ${formatBytes(artifact.max_bytes)}` : ''}</small></span><Pill kind={artifact.required ? 'warn' : 'neutral'}>{artifact.required ? '必需' : '可选'}</Pill></div>
                     ))}
                 </div>
-              </div>
+              </div>}
               </> : null}
               </div>
             </>

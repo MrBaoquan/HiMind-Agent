@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CircleAlert, FileText, Search } from 'lucide-react';
+import { ChevronDown, CircleAlert, FileText, Search } from 'lucide-react';
 import { PageHeader, EmptyState } from '../components/Common';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { formatCompactStamp } from '../timeFormat';
@@ -56,11 +56,37 @@ export function ResultsPage({ catalog, runId = '', projectId = '', initialContex
       <select aria-label="交付物项目范围" value={project} disabled={Boolean(projectId)} onChange={event => { setProject(event.target.value); resetPage(); }}><option value="">全部项目</option>{catalog.registry?.projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}{projectId && !catalog.registry?.projects.some(project => project.id === projectId) ? <option value={projectId}>{projectId}</option> : null}<option value="__unknown">未确认项目</option></select>
       <select aria-label="交付物状态" value={state} onChange={event => { setState(event.target.value as ResultState | ''); resetPage(); }}><option value="">全部状态</option>{Object.entries(states).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></div>
     {catalog.issues.length ? <div className="results-coverage" role="status"><CircleAlert size={15} /><span>{catalog.issues.join('；')}</span></div> : null}
-    {rows.length || catalog.issues.length ? <p className="results-count">{catalog.issues.length ? '已读取' : '共'} {rows.length} 项记录</p> : null}
-    {catalog.loading && !rows.length ? <p role="status"><BusyIndicator size={15} />正在读取交付记录…</p> : rows.length ? <div className="results-list">{rows.slice(currentPage * 50, (currentPage + 1) * 50).map(item => <article key={item.id} data-result-id={item.id}>
-      <button className="result-primary" data-work-id={item.id} onClick={() => { remember(); onNavigate(item.target); }}><FileText size={18} /><span><strong>{item.title}</strong><small>{kinds[item.kind]} · {catalog.registry?.projects.find(project => project.id === item.projectId)?.name || (item.projectId ? item.projectId : '未确认项目')}</small><small>{item.description}</small></span><span className="result-state" data-state={item.state}>{item.stale ? '上次记录 · ' : ''}{item.stateLabel}</span><ArrowRight size={15} /></button>
-      <div className="result-meta"><time>{formatCompactStamp(item.updatedAt)}</time>{item.sha256 ? <code title={item.sha256}>SHA-256 {item.sha256.slice(0, 12)}</code> : null}<details><summary>{item.sources.length} 个来源引用</summary>{item.sources.map(source => <div key={`${source.kind}:${source.id}:${source.version}`}><span>{source.label}</span><code title={source.id}>{source.id}</code><code title="原始来源版本">{source.version}</code><button className="btn btn-quiet" onClick={() => { remember(); onNavigate(source.target); }}>打开来源</button></div>)}</details></div>
-    </article>)}</div> : <div className="results-empty">
+    {rows.length || catalog.issues.length ? <p className="results-count"><span>{catalog.issues.length ? '已读取' : '共'} {rows.length} 项记录</span><span>展开来源查看版本与证据</span></p> : null}
+    {catalog.loading && !rows.length ? <p role="status"><BusyIndicator size={15} />正在读取交付记录…</p> : rows.length ? <div className="results-list">
+      <div className="results-columns" aria-hidden="true">
+        <span>交付物</span><span>所属项目</span><span>更新时间</span><span>状态</span><span>来源</span>
+      </div>
+      {rows.slice(currentPage * 50, (currentPage + 1) * 50).map(item => {
+        const projectName = catalog.registry?.projects.find(project => project.id === item.projectId)?.name || item.projectId || '未确认项目';
+        return <article key={item.id} data-result-id={item.id}>
+          <button className="result-primary" data-work-id={item.id} onClick={() => { remember(); onNavigate(item.target); }}>
+            <span className="result-name"><FileText size={17} aria-hidden="true" />
+              <strong title={item.title}>{item.title}</strong><small>{kinds[item.kind]}</small>
+            </span>
+            <small className="result-project" title={projectName}>{projectName}</small>
+            <time>{formatCompactStamp(item.updatedAt)}</time>
+            <span className="result-state" data-state={item.state}>{item.stale ? '上次记录 · ' : ''}{item.stateLabel}</span>
+          </button>
+          <div className="result-meta">
+            <details>
+              <summary>{item.sources.length} 个来源引用<ChevronDown size={14} aria-hidden="true" /></summary>
+              <p><strong>{item.title}</strong> · {kinds[item.kind]} · {projectName}</p>
+              <p>{item.description}</p>
+              {item.sha256 ? <code>SHA-256 {item.sha256}</code> : null}
+              {item.sources.map(source => <div key={`${source.kind}:${source.id}:${source.version}`}>
+                <span>{source.label}</span><code title={source.id}>{source.id}</code><code title="原始来源版本">{source.version}</code>
+                <button className="btn btn-quiet" onClick={() => { remember(); onNavigate(source.target); }}>打开来源</button>
+              </div>)}
+            </details>
+          </div>
+        </article>;
+      })}
+    </div> : <div className="results-empty">
       {catalog.issues.length ? <EmptyState icon={FileText} title="当前范围尚无已确认的交付记录" text="可更新记录重试，或打开原工作核对已有证据。" />
         : scopedItems.length ? <>
           <EmptyState icon={Search} title="没有匹配的交付物" />

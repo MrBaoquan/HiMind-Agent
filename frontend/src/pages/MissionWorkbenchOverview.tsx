@@ -32,9 +32,6 @@ export function MissionWorkbenchOverview({ mission, model, events, fresh, onSele
   const hasExecution = rows.some(({ task }) => task.attempt_run_id || task.verification_run_id);
 
   return <div className="mission-overview">
-    {mission.objective ? <section className="mission-overview-objective" aria-label="任务目标">
-      <h3>任务目标</h3><p>{mission.objective}</p>
-    </section> : null}
     {rows.length ? <section aria-labelledby="mission-overview-task-heading">
       <header className="mission-overview-list-head">
         <div><h3 id="mission-overview-task-heading">子任务</h3><span>{open.length} 项待完成{ended.length ? ' · ' + ended.length + ' 项已结束' : ''}</span></div>
@@ -69,7 +66,7 @@ export function MissionWorkbenchOverview({ mission, model, events, fresh, onSele
             </div> : null}
             {reason ? <p className="mission-overview-task-reason">{reason}</p> : null}
             {task.attempt_run_id || task.verification_run_id ? <div className="mission-overview-tools mission-overview-task-links">
-              <button type="button" className="btn btn-quiet" onClick={() => onView('timeline', id)}>查看该任务的执行记录 <ArrowRight size={13} aria-hidden="true" /></button>
+              <button type="button" className="btn btn-quiet" aria-label="查看该任务的执行记录" title="查看该任务的执行记录" onClick={() => onView('timeline', id)}>记录 <ArrowRight size={13} aria-hidden="true" /></button>
               {task.verification_run_id ? <button type="button" className="btn btn-quiet" onClick={() => onSelect({ id, part: 'verification' })}>查看独立验收</button> : null}
             </div> : null}
           </li>;

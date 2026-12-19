@@ -65,8 +65,9 @@ try{
      background:style.backgroundColor,border:style.borderColor,shadow:style.boxShadow};
  }));
  const idle=await appearance(),clear='rgba(0, 0, 0, 0)';
- assert.deepEqual(idle.map(item=>item.name),['会话操作','查看变更','隐藏会话速览','打开右侧栏']);
- assert.ok(idle.every(item=>item.width===28 && item.height===28 && item.radius==='50%' &&
+ assert.deepEqual(idle.map(item=>item.name),['会话操作','查看变更','显示会话速览','打开右侧栏']);
+ assert.ok(idle.every(item=>item.height===28 &&
+   (['查看变更','显示会话速览'].includes(item.name) ? item.width>28 && item.width<=88 : item.width===28 && item.radius==='50%') &&
    item.background===clear && item.border===clear && item.shadow==='none'),JSON.stringify(idle));
  const clip={x:1440-346,y:(await rect(reviewPage.locator('.conversation-reading-header'))).y,width:346,height:82};
  await reviewPage.screenshot({path:resolve(runtime.directory,'header-idle.png'),clip,animations:'disabled'});
@@ -81,7 +82,7 @@ try{
  geometry.push({header:{idle,opened}});
  await actions.locator('.conversation-result-toggle').click();await reviewPage.getByRole('tab',{name:'变更',exact:true}).waitFor({state:'hidden'});
  const toggle=actions.locator('.overview-toggle'), island=reviewPage.locator('.conversation-overview');
- for (const [width,height,layout] of [[1440,900,'shift'],[1800,900,'gutter'],[360,680,'overlay']]) {
+ for (const [width,height,layout] of [[1440,900,'overlay'],[1800,900,'gutter'],[360,680,'overlay']]) {
    await reviewPage.setViewportSize({width,height});
    if(layout==='overlay') { await island.waitFor({state:'hidden'});await toggle.press('Enter'); }
    await reviewPage.locator(`.conversation-overview[data-layout="${layout}"]`).waitFor();
@@ -94,7 +95,7 @@ try{
  await reviewPage.keyboard.press('Escape');await island.waitFor({state:'hidden'});
  assert.ok(await toggle.evaluate(node=>node===document.activeElement));
  await toggle.click();await island.waitFor();await reviewPage.getByRole('textbox',{name:'消息',exact:true}).click();await island.waitFor({state:'hidden'});
- await reviewPage.setViewportSize({width:1440,height:900});await island.waitFor();
+ await reviewPage.setViewportSize({width:1800,height:900});await island.waitFor();
  await toggle.click();await island.waitFor({state:'hidden'});
  await reviewPage.reload();await toggle.waitFor();
  assert.equal(await toggle.getAttribute('aria-expanded'),'false');

@@ -24,8 +24,9 @@ export function ConversationHeaderContext({ label, path, active = true, children
     document.addEventListener('pointerdown', pointer, true); document.addEventListener('keydown', key, true);
     return () => { observer.disconnect(); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true); document.removeEventListener('pointerdown', pointer, true); document.removeEventListener('keydown', key, true); };
   }, [open]);
+  const directory = path?.split(/[\\/]/).filter(Boolean).pop();
   return <div className="conversation-heading-context conversation-header-context">
-    <button ref={trigger} type="button" aria-label="项目与目录" aria-controls={panelId} aria-expanded={open} title={path || label} onClick={event => { focusOnOpen.current = event.detail === 0; setOpen(value => !value); }}><Folder size={12} aria-hidden="true" /><span>{label}</span><ChevronDown size={12} aria-hidden="true" /></button>
+    <button ref={trigger} type="button" aria-label="项目与目录" aria-controls={panelId} aria-expanded={open} title={path || label} onClick={event => { focusOnOpen.current = event.detail === 0; setOpen(value => !value); }}><Folder size={12} aria-hidden="true" /><span>{label}{directory && directory !== label && !/^[a-f0-9]{32}$/.test(directory) ? ' · ' + directory : ''}</span><ChevronDown size={12} aria-hidden="true" /></button>
     {open && active ? createPortal(<div ref={panel} id={panelId} className="conversation-header-context-panel" role="region" aria-label="项目与目录" style={{ left: -9999, top: -9999 }} onBlur={event => {
       if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget) && !trigger.current?.contains(event.relatedTarget)) close(false);
     }}>{children}</div>, document.body) : null}

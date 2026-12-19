@@ -50,9 +50,10 @@ export function ConversationOverview({ events, workspace, related, work, results
   }
   const plan = useMemo(() => overviewPlan(events), [events]);
   const visible = Boolean(plan || progress || queued || sessions.length || reviews.length || artifact);
-  const overlay = width < 900;
+  const overlay = width < 1220;
   const open = visible && (overlay ? temporary : pinned);
   const urgent = attention || sessions.some(([, s]) => s.urgent);
+  const statusLabel = progress || '有待处理消息';
   useLayoutEffect(() => {
     const target = trigger.current?.closest('.workspace-conversation')?.querySelector<HTMLElement>('.workspace-conversation-reading');
     if (!target) return;
@@ -95,14 +96,15 @@ export function ConversationOverview({ events, workspace, related, work, results
     try { localStorage.setItem(preference, pinned ? '0' : '1'); } catch { /* In-memory preference only. */ }
   }
   const label = open ? '隐藏会话速览' : '显示会话速览';
-  const status = <><Activity size={15} /><span>{progress || '消息队列'}</span>{queued > 0 && <small>{queued} 待处理</small>}</>;
+  const status = <><Activity size={15} aria-hidden="true" /><span>{statusLabel}</span>{queued > 0 && <small>{queued} 待处理</small>}</>;
   return <>
     <button ref={trigger} type="button" className="btn btn-icon overview-toggle" aria-expanded={open}
-      aria-controls={open ? id : undefined} title={label} aria-label={label} data-urgent={urgent} onClick={toggle}>
-      <Layers size={16} strokeWidth={1.7} aria-hidden="true" />
+      aria-controls={open ? id : undefined} title={label} aria-label={label} data-urgent={urgent}
+      data-has-overview="true" onClick={toggle}>
+      <Layers size={16} strokeWidth={1.7} aria-hidden="true" /><span>{plan ? `计划 ${plan.done}/${plan.steps.length}` : '速览'}</span>
     </button>
     {reading && open && createPortal(<aside ref={card} id={id} tabIndex={-1} aria-label="会话速览"
-      className="conversation-overview" data-layout={overlay ? 'overlay' : width < 1220 ? 'shift' : 'gutter'}>
+      className="conversation-overview" data-layout={overlay ? 'overlay' : 'gutter'}>
       <div className="overview-head">会话速览<button type="button" aria-label="关闭速览" onClick={toggle}><X size={14} /></button></div>
       {(progress || queued > 0) && (onCurrent ? <button type="button" data-urgent={attention} onClick={() => { setTemporary(false); onCurrent(); }}>{status}</button> : <div data-urgent={attention}>{status}</div>)}
       {plan && <section aria-label="执行计划" className="overview-plan">

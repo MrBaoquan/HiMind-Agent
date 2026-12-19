@@ -338,7 +338,12 @@ pub(crate) fn execute_runtime_step_with_mission_lease(
     };
     // 声明了 input_artifacts 的步骤不从提示词里带上游输出：数据已经以文件路径
     // 注入 input_artifacts，提示词长度因此与 Artifact 体量无关。
-    let mut prompt_input = if runtime.input_artifacts.is_empty() {
+    let mut prompt_input = if !runtime.output_artifact.is_empty() {
+        let mut selected = report_prompt_input(&step.input, input, &runtime.input_artifacts);
+        selected["result_schema"] =
+            super::ai_service::schema_value(package, &runtime.result_schema)?;
+        selected
+    } else if runtime.input_artifacts.is_empty() {
         input.clone()
     } else {
         without_step_outputs(input)
@@ -1599,6 +1604,23 @@ fn resolve_workspace(template: &str, input: &Value) -> Result<String, Box<dyn Er
         });
     let workspace = process::canonical_workspace(&candidate)?;
     Ok(workspace.to_string_lossy().to_string())
+}
+
+/// A producer sees only its own declared parameters and verified material paths.
+/// Never pass the launch form, parent steps, sibling reports or loop history.
+fn report_prompt_input(parameters: &Value, input: &Value, artifacts: &[String]) -> Value {
+    let mut selected = json!({});
+    if let Some(fields) = parameters.as_object() {
+        for name in fields.keys() {
+            if name != "workflow_context" && name != "input_artifacts" && !name.starts_with('_') {
+                selected[name] = input[name].clone();
+            }
+        }
+    }
+    for id in artifacts {
+        selected["input_artifacts"][id.trim()] = input["input_artifacts"][id.trim()].clone();
+    }
+    selected
 }
 
 /// 去掉 `workflow_context.steps`（上游步骤输出），保留运行元数据与 input_artifacts。
@@ -3958,6 +3980,15 @@ fn main() {
         // 非对象或没有 JSON 时仍然返回 None，不猜。
         assert!(parse_runtime_payload("[1,2,3]").is_none());
         assert!(parse_runtime_payload("抱歉，我无法完成。").is_none());
+    }
+
+    #[test]
+    fn runtime_artifact_prompt_only_contains_declared_fields() {
+        let input = json!({"file":"ok","unexpected":"private","workflow_context":{"parent_steps":"private"},"input_artifacts":{"expected":"known","unexpected":"private"}});
+        assert_eq!(
+            report_prompt_input(&json!({"file":"input.file"}), &input, &["expected".into()]),
+            json!({"file":"ok","input_artifacts":{"expected":"known"}})
+        );
     }
 
     #[test]

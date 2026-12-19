@@ -476,6 +476,14 @@ createRoot(document.getElementById('root')).render(<React.StrictMode><App/></Rea
     assert.equal(modalStructure.outerOverflow,'hidden');assert.equal(modalStructure.innerOverflow,'auto');assert.equal(modalStructure.closeIcon,true);assert.equal(modalStructure.textClose,0);
     assert.equal(await page.getByLabel('需求描述').evaluate((el: Element)=>el===el.closest('dialog')?.querySelector('input,textarea,select')),true);
     await page.getByLabel('任务标题').fill('只有标题');await page.getByLabel('工作区根目录').fill('F:/fixture');assert.equal(await create.isDisabled(),true);
+    await page.getByLabel('需求描述').fill('只读检查，不要修改文件');
+    assert.equal(await create.isDisabled(),true);
+    await dialog.getByLabel('执行权限').selectOption('full_access');
+    await page.keyboard.press('Escape');
+    await page.getByRole('button',{name:'新建协作任务',exact:true}).click();
+    assert.equal(await page.getByLabel('需求描述').inputValue(),'只读检查，不要修改文件');
+    assert.equal(await page.getByLabel('工作区根目录').inputValue(),'F:/fixture');
+    assert.equal(await dialog.getByLabel('执行权限').inputValue(),'workspace_write');
     await page.getByLabel('任务标题').fill('');await page.getByLabel('需求描述').fill('审查设置页焦点问题');assert.equal(await create.isEnabled(),true,'无需先选择工作流或标题');
     assert.equal(await page.evaluate(()=>(window as any).fixtureWorkflowReads),0);
     assert.deepEqual(await dialog.getByLabel('执行权限').locator('option').evaluateAll((nodes: HTMLOptionElement[])=>nodes.map(node=>node.value)),['workspace_write','full_access']);

@@ -21,6 +21,10 @@ const message = target => target.getByRole('textbox', { name: '消息', exact: t
 const count = target => target.evaluate(() => Number(sessionStorage.getItem('fixture-create-count') || '0'));
 try {
   await page.goto(`${base}?work-entry&target=home&empty-registry`, { timeout: 120000, waitUntil: 'domcontentloaded' }); await entry(page).waitFor();
+  const welcome = page.locator('.work-entry-draft .himind-first-workspace');
+  await welcome.getByText('独立思考，共同成事。', { exact: true }).waitFor();
+  assert.equal(await welcome.locator('img').evaluate(async img => { await img.decode(); return img.width; }), 40);
+  await page.screenshot({ path: resolve(runtime.directory, 'brand-welcome.png') });
   await entry(page).fill('先写草稿，再确定目录。\n包含换行、中文与英文 input。'); await page.keyboard.press('Enter'); assert.ok((await entry(page).inputValue()).endsWith('\n')); assert.equal(await count(page), 0);
   const draft = await entry(page).inputValue();
   for (const styleId of ['himind', 'graphite', 'paper']) for (const colorMode of ['light', 'dark']) for (const density of ['compact', 'comfortable']) {
@@ -42,7 +46,7 @@ try {
   // Return to the draft host after a fresh app bootstrap.
   await page.getByRole('button', { name: '继续对话', exact: true }).click();
   await page.screenshot({ path: resolve(runtime.directory, 'conversation-entry-360.png') });
-  await page.getByRole('button', { name: '选择目录继续', exact: true }).click(); const dialog = page.getByRole('dialog', { name: '关联项目目录', exact: true }); await dialog.waitFor();
+  await page.getByRole('button', { name: '选择工作目录', exact: true }).click(); const dialog = page.getByRole('dialog', { name: '关联项目目录', exact: true }); await dialog.waitFor();
   await dialog.getByRole('button', { name: '关联并打开对话', exact: true }).click(); await message(page).waitFor(); assert.equal(await message(page).inputValue(), draft); assert.equal(await count(page), 0);
   assert.equal(await page.evaluate(() => localStorage.getItem('conversation-entry-draft.v1:')), '');
   await page.getByRole('button', { name: '发送', exact: true }).click(); await page.waitForFunction(() => Number(sessionStorage.getItem('fixture-create-count') || '0') === 1);
@@ -55,22 +59,23 @@ try {
   await unregistered.goto(`${base}?unified-entry&target=missing`, { waitUntil: 'domcontentloaded' }); await entry(unregistered).fill('明确指定的未登记目录草稿');
   await unregistered.getByRole('button', { name: '关联此目录继续', exact: true }).click(); await unregistered.getByRole('dialog', { name: '关联项目目录', exact: true }).getByRole('button', { name: '关联并打开对话', exact: true }).click();
   await message(unregistered).waitFor(); assert.equal(await message(unregistered).inputValue(), '明确指定的未登记目录草稿'); assert.equal(await count(unregistered), 0);
+  await unregistered.getByRole('button',{name:'项目与目录',exact:true}).click();
   assert.equal(await unregistered.getByRole('combobox', { name: '对话目录', exact: true }).inputValue(), 'C:/unregistered'); await unregistered.close();
   checks.push('unregistered-explicit-path-keeps-draft-and-registers-exact-directory-without-create');
 
   const conflicts = await browser.newContext({ viewport: { width: 1013, height: 680 } });
   await conflicts.addInitScript(() => { localStorage.setItem('workspace-conversation-ui.v1:fixture-project', JSON.stringify({ version: 1, selectedSessionId: null, drafts: {}, reading: {}, firstDrafts: { 'c:/fixture/项目目录/已有子目录': '已有目录草稿' } })); });
   const conflict = await conflicts.newPage(); conflict.on('pageerror', error => errors.push(error.message));
-  await conflict.goto(`${base}?unified-entry&target=home&registered-folder&multiple-projects`, { waitUntil: 'domcontentloaded' }); await entry(conflict).fill('新写的内容'); await conflict.getByRole('button', { name: '选择目录继续', exact: true }).click();
+  await conflict.goto(`${base}?unified-entry&target=home&registered-folder&multiple-projects`, { waitUntil: 'domcontentloaded' }); await entry(conflict).fill('新写的内容'); await conflict.getByRole('button', { name: '选择工作目录', exact: true }).click();
   const prompt = conflict.getByRole('dialog', { name: '此目录已有草稿', exact: true }); await prompt.waitFor(); assert.equal(await count(conflict), 0);
   await prompt.getByRole('button', { name: '继续原草稿', exact: true }).click(); await message(conflict).waitFor(); assert.equal(await message(conflict).inputValue(), '已有目录草稿');
   await conflict.getByRole('button', { name: '未关联草稿', exact: true }).click(); await entry(conflict).waitFor(); assert.equal(await entry(conflict).inputValue(), '新写的内容'); assert.equal(await message(conflict).count(), 0, 'unbound draft must not mount a second workspace composer');
-  await conflict.getByRole('button', { name: '选择目录继续', exact: true }).click(); await prompt.waitFor();
+  await conflict.getByRole('button', { name: '选择工作目录', exact: true }).click(); await prompt.waitFor();
   await prompt.getByRole('button', { name: '追加新内容', exact: true }).click(); await message(conflict).waitFor(); assert.equal(await message(conflict).inputValue(), '已有目录草稿\n\n新写的内容'); assert.equal(await count(conflict), 0);
   await conflict.close(); await conflicts.close();
   checks.push('existing-target-draft-requires-explicit-merge-and-keeps-original-composer-owner');
   const failed = await browser.newContext({ viewport: { width: 360, height: 680 } }), failPage = await failed.newPage(); failPage.on('pageerror', error => errors.push(error.message));
-  await failPage.goto(`${base}?unified-entry&target=home&empty-registry&registration-conflict`, { waitUntil: 'domcontentloaded' }); await entry(failPage).fill('注册失败仍保留'); await failPage.getByRole('button', { name: '选择目录继续', exact: true }).click(); await failPage.getByRole('dialog').getByRole('button', { name: '关联并打开对话', exact: true }).click(); await failPage.getByRole('dialog').getByRole('alert').waitFor(); await failPage.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click(); assert.equal(await entry(failPage).inputValue(), '注册失败仍保留'); assert.equal(await count(failPage), 0); await failPage.screenshot({ path: resolve(runtime.directory, 'registration-failure-360.png') }); await failed.close();
+  await failPage.goto(`${base}?unified-entry&target=home&empty-registry&registration-conflict`, { waitUntil: 'domcontentloaded' }); await entry(failPage).fill('注册失败仍保留'); await failPage.getByRole('button', { name: '选择工作目录', exact: true }).click(); await failPage.getByRole('dialog').getByRole('button', { name: '关联并打开对话', exact: true }).click(); await failPage.getByRole('dialog').getByRole('alert').waitFor(); await failPage.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click(); assert.equal(await entry(failPage).inputValue(), '注册失败仍保留'); assert.equal(await count(failPage), 0); await failPage.screenshot({ path: resolve(runtime.directory, 'registration-failure-360.png') }); await failed.close();
   checks.push('registration-error-preserves-editable-draft-and-never-submits');
   assert.deepEqual(errors, []); const after = hashes(); assert.deepEqual(after, before);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage: 'real-work-entry-builtin-directory-registration-original-managed-composer-components-with-fixture-api-no-os-picker-or-paid-execution', checks, matrix, before, after, errors }, null, 2)); console.log(JSON.stringify({ passed: true, checks, evidence: runtime.directory }));

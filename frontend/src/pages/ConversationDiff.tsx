@@ -3,40 +3,15 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { diffCommentLocation, maxDiffCommentLength, maxDiffCommentLines, maxDiffSnippetLength, sameDiffSource,
   type DiffCommentAnchor, type DiffCommentControls } from './conversationReviewComments';
 
-type Line = { text: string; old?: number; new?: number; tone?: string; hunk: number };
-
-function diffLines(value: string): Line[] {
-  let before = 0;
-  let after = 0;
-  let oldRemaining = 0;
-  let newRemaining = 0;
-  let currentHunk = -1;
-  return value.split('\n').map((text, index) => {
-    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text);
-    const prefix = text[0];
-    const row: Line = { text, hunk: currentHunk };
-    if (hunk) {
-      before = Number(hunk[1]);
-      after = Number(hunk[3]);
-      oldRemaining = Number(hunk[2] ?? 1);
-      newRemaining = Number(hunk[4] ?? 1);
-      currentHunk = index;
-    } else if (currentHunk >= 0 && [' ', '+', '-'].includes(prefix)) {
-      if (prefix !== '+' && oldRemaining > 0) { row.old = before++; oldRemaining--; }
-      if (prefix !== '-' && newRemaining > 0) { row.new = after++; newRemaining--; }
-    } else if (prefix !== '\\') {
-      currentHunk = -1;
-    }
-    row.tone = prefix === '+' && (!text.startsWith('+++') || row.new !== undefined) ? 'managed-diff-added'
-      : prefix === '-' && (!text.startsWith('---') || row.old !== undefined) ? 'managed-diff-removed' : undefined;
-    return row;
-  });
-}
+import { compareDiff, type DiffRow } from './conversationDiffLayout';
+import './ConversationDiff.css';
 
 type SelectedLine = { row: number; side: DiffCommentAnchor['side'] };
 
 export function UnifiedDiff({ value, comments }: { value: string; comments?: DiffCommentControls }) {
-  const lines = useMemo(() => diffLines(value), [value]);
+  const { lines, pairs } = useMemo(() => compareDiff(value), [value]);
+  const [split, setSplit] = useState(false);
+  const rows: DiffRow[] = split ? pairs : lines.map((_, i): DiffRow => [i]);
   const [selection, setSelection] = useState<{ first: SelectedLine; last: SelectedLine }>();
   const [text, setText] = useState('');
   const [jumpMessage, setJumpMessage] = useState('');
@@ -100,13 +75,29 @@ export function UnifiedDiff({ value, comments }: { value: string; comments?: Dif
       }}>{number}<MessageSquarePlus size={11} aria-hidden="true" /></button>;
   }
 
-  return <code className="managed-unified-diff" ref={root}>
-    {lines.map((line, index) => <Fragment key={index}>
-      <span className="managed-diff-line" data-diff-row={index} data-tone={line.tone}>
-        {lineButton(index, 'old', line.old)}{lineButton(index, 'new', line.new)}
-        <span className={line.tone}>{line.text}</span>{index < lines.length - 1 ? '\n' : ''}
-      </span>
-      {selected && selection && index === Math.max(selection.first.row, selection.last.row) ? <span
+  function cell(index: number | null, side?: DiffCommentAnchor['side']) {
+    if (index === null) return <span aria-hidden="true" />;
+    const line = lines[index];
+    const parts = line.parts;
+    return <span className="managed-diff-line" data-diff-row={index} data-tone={line.tone} data-diff-hunk={line.hunk === index || undefined}>
+      {side !== 'new' && lineButton(index, 'old', line.old)}
+      {side !== 'old' && lineButton(index, 'new', line.new)}
+      <span className={line.tone}>{parts ? <>{parts[0]}<mark>{parts[1]}</mark>{parts[2]}</> : line.text}</span>
+    </span>;
+  }
+
+  const anchor = selection ? Math.max(selection.first.row, selection.last.row) : -1;
+  return <code className="managed-unified-diff" ref={root} data-split={split}>
+    {lines.some(line => line.hunk >= 0) && <span className="diff-layout-choice" role="group" aria-label="差异布局">
+      <button type="button" className="btn" aria-pressed={!split} onClick={() => setSplit(false)}>统一</button>
+      <button type="button" className="btn" aria-pressed={split} onClick={() => setSplit(true)}>并排</button>
+    </span>}
+    {split && <span className="diff-columns diff-headings"><span>修改前</span><span>修改后</span></span>}
+    {rows.map(row => <Fragment key={row[0] ?? row[1]}>
+      {row.length === 1 ? cell(row[0]) : <span className="diff-columns">
+        {cell(row[0], 'old')}{cell(row[1], 'new')}
+      </span>}
+      {selected && (row[0] === anchor || row[1] === anchor) ? <span
         className="conversation-diff-comment" role="group" aria-label="Diff 批注"
         onKeyDown={event => {
           if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229) return;

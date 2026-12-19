@@ -17,18 +17,28 @@
 .capability-library-page select { min-height: var(--control-h); max-width: 240px; padding: 4px 8px; background: var(--color-panel); border: 1px solid var(--color-control-border); border-radius: var(--radius-control); color: var(--color-text); }
 .capability-library-count { justify-content: space-between; }
 .capability-library-count label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.capability-library-list { border-block: 1px solid var(--color-divider); }
-.capability-library-list article { border-block-end: 1px solid var(--color-divider); padding-block: 6px; min-width: 0; }
+.capability-library-list { border-block: 1px solid var(--color-divider); container: capability / inline-size; }
+.capability-library-page > .page-header { margin-block-end: 0; }
+.capability-library-origin { flex: 0 0 24%; }
+.capability-library-primary .capability-library-state { font-size: var(--fs-status); text-align: end; color: var(--text-secondary); width: 134px; overflow-wrap: anywhere; }
+.capability-library-state[data-attention=true] { color: var(--warning-strong); }
+@container capability (max-width: 720px) {
+  .capability-library-list article .capability-library-primary { flex-wrap: wrap; }
+  .capability-library-primary > span:first-child { flex-basis: 100%; }
+  .capability-library-primary .capability-library-origin { flex: 1 1 45%; }
+  .capability-library-primary .capability-library-state { width: auto; max-width: 100%; }
+}
+.capability-library-list article { border-block-end: 1px solid var(--border-soft); padding-block: 2px; min-width: 0; }
 .capability-library-list article:last-child { border: 0; }
 .capability-library-primary { display: flex; align-items: center; width: 100%; min-width: 0; gap: 12px; border: 0; background: transparent; color: var(--color-text); text-align: start; white-space: normal; padding: 12px; border-radius: var(--radius-control); cursor: pointer; }
 .capability-library-primary:hover { background: var(--color-selected); }
 .capability-library-primary:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .capability-library-primary > span:first-child { flex: 1; min-width: 0; display: grid; gap: 4px; }
-.capability-library-primary strong { font-size: var(--fs-body); overflow-wrap: anywhere; }
+.capability-library-primary strong { font-size: var(--fs-row); font-weight: 550; overflow-wrap: anywhere; }
 .capability-library-primary small { color: var(--color-muted); font-size: var(--fs-meta); line-height: 1.5; overflow-wrap: anywhere; }
 .capability-library-primary > svg { flex-shrink: 0; color: var(--color-muted); }
 .capability-library-identity { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 12px 6px; }
-.capability-library-identity code { min-width: 0; overflow: hidden; color: var(--color-muted); font: 11px Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.capability-library-identity code { min-width: 0; overflow: hidden; color: var(--color-muted); font: var(--fs-meta) Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
 .capability-library-identity .btn { min-height: 28px; flex: 0 0 auto; }
 .capability-library-state { font-size: var(--fs-meta); color: var(--color-muted); flex-shrink: 0; }
 .capability-policy-link { margin-inline-start: 10px; }

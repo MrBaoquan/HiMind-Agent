@@ -1,6 +1,6 @@
 .settings-window-root .settings-rail-heading { padding: 0 8px 4px; font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
 .settings-window-root .settings-rail-group { margin-block: 0; }
-.settings-window-root .settings-rail-group-label { font-size: 11px; font-weight: 500; letter-spacing: .02em; }
+.settings-window-root .settings-rail-group-label { font-size: var(--fs-meta); font-weight: 500; letter-spacing: .02em; }
 .settings-window-root .settings-rail-nav button { border-radius: var(--radius-navigation); min-height: 32px; }
 .settings-window-root .settings-rail-nav button.active { color: var(--color-text); background: var(--color-selected); font-weight: 500; }
 .settings-window-root .settings-page-heading { padding-block: 0; margin-block-end: 16px; }
@@ -53,3 +53,20 @@
 @container agent-main (max-width: 560px) {
   .settings-window-root .ai-optional-source { flex-wrap: wrap; }
 }
+
+.settings-section.settings-preferences { background: transparent; border: 0; box-shadow: none; }
+.settings-preferences > .card-header { padding-inline: 0; border: 0; font-size: var(--fs-section-title); }
+.settings-preferences .setting-list { padding-inline: 0; }
+.settings-preferences .setting-row { padding-inline: 0; min-height: 64px; border-color: var(--border-soft); }
+.settings-preferences .software-update-state {
+  flex-flow: row wrap; min-height: 92px; padding: 16px 20px; margin-bottom: 8px;
+  background: var(--surface-quiet); border: 1px solid var(--border-soft); border-radius: var(--radius-panel);
+}
+.settings-preferences .software-update-state > div:first-child { flex: 1 1 270px; gap: 6px; }
+.settings-preferences .software-update-state > div:first-child > strong { font-size: var(--fs-row); }
+.settings-preferences .software-update-state[data-problem=true] > div:first-child > strong { color: var(--danger-strong); }
+.settings-preferences .software-update-state > div:first-child > span { white-space: normal; font-size: var(--fs-meta); overflow-wrap: anywhere; }
+.settings-preferences .software-update-summary { display: flex; flex-wrap: wrap; gap: 4px 20px; border: 0; background: transparent; }
+.settings-preferences .software-update-summary > div { display: flex; gap: 6px; align-items: baseline; padding: 0; border: 0; }
+.settings-preferences .software-update-summary :is(span, strong) { font-size: var(--fs-meta); font-weight: 400; white-space: normal; overflow-wrap: anywhere; }
+.settings-preferences .software-update-state .actions-row { flex-wrap: wrap; }

@@ -83,7 +83,10 @@ pub(crate) fn save(input: PluginDraftInput) -> Result<PluginDraft, Box<dyn Error
     save_in_workspace(input, None)
 }
 
-pub(crate) fn save_in_workspace(input: PluginDraftInput, workspace: Option<&Path>) -> Result<PluginDraft, Box<dyn Error>> {
+pub(crate) fn save_in_workspace(
+    input: PluginDraftInput,
+    workspace: Option<&Path>,
+) -> Result<PluginDraft, Box<dyn Error>> {
     let source = input.package_path.canonicalize()?;
     if source.extension().and_then(|value| value.to_str()) != Some("hmpkg") {
         return Err("插件候选包必须使用 .hmpkg 扩展名".into());
@@ -94,7 +97,9 @@ pub(crate) fn save_in_workspace(input: PluginDraftInput, workspace: Option<&Path
     let manifest = read_archive_manifest(&source)?;
     validate_identity(&manifest)?;
     let _candidate = crate::app::extension_lifecycle::candidate_lock("plugin", &manifest.id)?;
-    let workspace = workspace.unwrap_or_else(|| source.parent().unwrap_or(source.as_path())).canonicalize()?;
+    let workspace = workspace
+        .unwrap_or_else(|| source.parent().unwrap_or(source.as_path()))
+        .canonicalize()?;
     let root = draft_version_root(&manifest.id, &manifest.version);
     let candidate_sha256 = sha256_file(&source)?;
     let previous = read(&manifest.id, &manifest.version).ok();
@@ -360,20 +365,28 @@ pub(crate) fn test(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dy
         fs::remove_dir_all(&root)?;
     }
     extract_and_validate(&draft.candidate_path, &root, &draft.manifest)?;
-    let mut registry_snapshot = DevelopmentRegistrySnapshot::capture(&draft.manifest.id)?;
-    crate::capability::plugin::register_development_plugin(&root)?;
-    // Candidate tests use an isolated development registration only for the
-    // duration of validation.  Do not leave a stale registry entry after the
-    // report has been persisted.
+    // A temporary registration must never replace or suspend a live plugin.
+    let isolated = root.with_file_name(format!("test-registry-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&isolated)?;
+    struct IsolatedRegistry(PathBuf);
+    impl Drop for IsolatedRegistry {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = IsolatedRegistry(isolated.clone());
+    let registry = isolated.join("plugin-development.json");
+    crate::capability::plugin::register_development_plugin_at(&root, &registry)?;
     let runtime = run_runtime_contract_test(&draft.manifest, &root)?;
-    let registered_before_cleanup = development_registry_contains(&draft.manifest.id);
+    let registered_before_cleanup = development_registry_contains(&registry, &draft.manifest.id);
     let registration_cleanup =
-        crate::capability::plugin::unregister_development_plugin(&draft.manifest.id);
-    let absent_after_cleanup = !development_registry_contains(&draft.manifest.id);
-    let re_registration = crate::capability::plugin::register_development_plugin(&root).map(|_| ());
-    let present_after_restore = development_registry_contains(&draft.manifest.id);
+        crate::capability::plugin::unregister_development_plugin_at(&draft.manifest.id, &registry);
+    let absent_after_cleanup = !development_registry_contains(&registry, &draft.manifest.id);
+    let re_registration =
+        crate::capability::plugin::register_development_plugin_at(&root, &registry).map(|_| ());
+    let present_after_restore = development_registry_contains(&registry, &draft.manifest.id);
     let final_cleanup =
-        crate::capability::plugin::unregister_development_plugin(&draft.manifest.id);
+        crate::capability::plugin::unregister_development_plugin_at(&draft.manifest.id, &registry);
     let cleanup_errors = [registration_cleanup, re_registration, final_cleanup]
         .into_iter()
         .filter_map(Result::err)
@@ -395,7 +408,6 @@ pub(crate) fn test(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dy
         )
         .into());
     }
-    registry_snapshot.restore()?;
     // 测试副本只是从归档重新解包的一次性校验产物；保留指向 package/ 的开发路径，
     // 让 `create_revision` 仍能复制工作区，同时不再多占一份完整构建（约 40+ MB）。
     draft.development_path = Some(draft_version_root(plugin_id, version).join("package"));
@@ -427,8 +439,7 @@ pub(crate) fn test(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dy
     Ok(draft)
 }
 
-fn development_registry_contains(plugin_id: &str) -> bool {
-    let path = development_registry_path_for_test();
+fn development_registry_contains(path: &Path, plugin_id: &str) -> bool {
     fs::read_to_string(path)
         .ok()
         .and_then(|content| serde_json::from_str::<Vec<Value>>(&content).ok())
@@ -440,18 +451,8 @@ fn development_registry_contains(plugin_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn development_registry_path_for_test() -> PathBuf {
-    env::var_os("HIMIND_PLUGIN_DEVELOPMENT_REGISTRY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            crate::capability::plugin::plugin_registry_dir()
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("plugin-development.json")
-        })
-}
-
 struct DevelopmentRegistrySnapshot {
+    id: String,
     path: PathBuf,
     content: Option<Vec<u8>>,
     health_path: PathBuf,
@@ -460,10 +461,6 @@ struct DevelopmentRegistrySnapshot {
 }
 
 impl DevelopmentRegistrySnapshot {
-    fn capture(plugin_id: &str) -> Result<Self, Box<dyn Error>> {
-        Self::capture_at(plugin_id, &development_registry_path_for_test())
-    }
-
     fn capture_at(plugin_id: &str, registry_path: &Path) -> Result<Self, Box<dyn Error>> {
         let path = registry_path.to_path_buf();
         // A candidate test registers the draft as a development plugin.  Any
@@ -475,6 +472,7 @@ impl DevelopmentRegistrySnapshot {
             .join(format!("{plugin_id}.json"));
         Ok(Self {
             content: fs::read(&path).ok(),
+            id: plugin_id.to_owned(),
             health_content: fs::read(&health_path).ok(),
             health_path,
             path,
@@ -493,19 +491,11 @@ impl DevelopmentRegistrySnapshot {
     }
 
     fn restore_inner(&self) -> Result<(), Box<dyn Error>> {
-        match self.content.as_deref() {
-            Some(content) => {
-                if let Some(parent) = self.path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&self.path, content)?;
-            }
-            None => {
-                if self.path.exists() {
-                    fs::remove_file(&self.path)?;
-                }
-            }
-        }
+        crate::app::extension_lifecycle::restore_registry_entry(
+            &self.path,
+            &self.id,
+            self.content.as_deref(),
+        )?;
         match self.health_content.as_deref() {
             Some(content) => {
                 if let Some(parent) = self.health_path.parent() {

@@ -29,6 +29,7 @@ pub(crate) use switch_executor::{
     active_desktop_session, desktop_handoff, selection as select_desktop_executor,
 };
 mod snapshots;
+pub(crate) mod turn_snapshots;
 pub(crate) mod workflow_artifacts;
 pub(crate) mod workspace_browser;
 pub(crate) use query::capability_schema;

@@ -207,6 +207,13 @@ fn resolve_target(
             return SkillTarget::workspace(&workspace, project_dir, "workspace");
         }
     }
+    if let Some(root) = target::resolve_candidate_root() {
+        return Ok(SkillTarget::global(
+            root.join("clients").join(definition.id),
+            "candidate",
+            true,
+        ));
+    }
     if let Some(env_key) = definition.skill_env_key() {
         if let Some(path) = env::var_os(env_key) {
             return Ok(SkillTarget::global(

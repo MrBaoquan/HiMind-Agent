@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react';
-import { ArrowRight } from 'lucide-react';
+import { FolderOpen, SquarePen } from 'lucide-react';
 import { ENTRY_DRAFT_EVENT, entryDraftKey, readEntryDraft, writeEntryDraft } from './conversationEntryDraftModel';
 import './ConversationEntryDraft.css';
 
@@ -20,7 +20,7 @@ export function ConversationEntryDraft({ scope = '', onContinue, busy = false, l
       try { writeEntryDraft(scope, event.target.value); setError(''); }
       catch { setError('草稿暂未保存到本机，请保留此窗口并重试。'); }
     }} />
-    <div className="conversation-entry-draft-footer"><p id={help}>草稿可先写，确定目录后再发送。</p><button className="btn btn-primary" type="submit" disabled={busy}>{busy ? '正在打开…' : label}<ArrowRight size={16} aria-hidden="true" /></button></div>
+    <div className="conversation-entry-draft-footer"><p id={help}><SquarePen size={15} aria-hidden="true" />选择后保留草稿，不会自动发送。</p><button className="btn btn-primary" type="submit" disabled={busy}><FolderOpen size={16} aria-hidden="true" />{busy ? '正在打开…' : label}</button></div>
     {error ? <p className="conversation-entry-draft-error" role="status">{error}</p> : null}
   </form>;
 }

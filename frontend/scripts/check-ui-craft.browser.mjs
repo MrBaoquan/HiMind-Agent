@@ -191,14 +191,19 @@ try {
   }
   checks.push('settings-minimum-window-mode-density-and-first-level-categories');
   await page.setViewportSize({width:980,height:720});await page.getByRole('button',{name:'操作审批',exact:true}).click();
-  const options=page.locator('.approval-profile-grid button');assert.equal(await options.count(),6);
+  const options=page.locator('.approval-profile-grid button');
+  assert.equal(await options.count(),2);
+  assert.equal(await page.getByRole('radio',{name:/标准（默认）/}).getAttribute('aria-checked'),'true');
   const widths=await options.evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().width));assert.ok(Math.max(...widths)-Math.min(...widths)<1);
   assert.ok(await page.getByRole('radio',{name:/完全放行/}).count());
   await page.getByRole('radio',{name:/完全放行/}).click();
   const confirm = page.getByRole('dialog',{name:'启用完全放行'});await confirm.waitFor();
-  await confirm.getByRole('button',{name:'暂不启用',exact:true}).click();
+  assert.equal(await confirm.getByRole('combobox',{name:'授权时长'}).locator('option').count(),4);
+  await confirm.getByRole('button',{name:'取消',exact:true}).click();
+  await confirm.waitFor({state:'hidden'});
+  assert.equal(await page.getByRole('radio',{name:/标准（默认）/}).getAttribute('aria-checked'),'true');
   assert.equal(await page.getByRole('radio',{name:/完全放行/}).getAttribute('aria-checked'),'false');
-  await screenshot('settings-approval');checks.push('six-equal-approval-policies-keep-full-access-confirmation-and-cancel');
+  await screenshot('settings-approval');checks.push('standard-and-full-access-equal-width-keep-full-access-confirmation-and-cancel');
   await page.getByRole('button',{name:'本机工具',exact:true}).click();assert.equal(await page.locator('.unity-editor-footer').isVisible(),false);await screenshot('settings-tooling');checks.push('empty-tooling-feedback-footer-collapses');
   await page.getByRole('button',{name:'工具接入',exact:true}).click();await page.locator('.ai-overview').waitFor();
   assert.ok((await box('.settings-page-heading')).height<=104);
@@ -206,15 +211,16 @@ try {
   await page.getByRole('button',{name:'重新发现工具',exact:true}).waitFor();assert.equal(await page.locator('.ai-optional-source').count(),1);assert.equal(await page.getByRole('button',{name:'已接入',exact:true}).count(),0);
   assert.ok(await page.locator('.ai-overview time').count());await screenshot('settings-ai-empty');checks.push('neutral-empty-tools-clear-next-action-and-optional-model-source');
 
-  for(const state of ['ready','error']) {
+  for(const state of ['configured','ready','error']) {
     await page.goto(origin+'/scripts/fixtures/desktop-ui.html?product-preview&page=settings&craft-tools='+state,{timeout:120000,waitUntil:'domcontentloaded'});
     await page.getByRole('button',{name:'工具接入',exact:true}).click();
-    await page.locator('.ai-overview.'+(state==='ready'?'ready':'attention')).waitFor();
+    const expected = state === 'ready' ? /1 个工具可运行/ : state === 'configured' ? /0 个工具可运行 · 1 个待验证/ : /1 个需行动/;
+    await page.locator('.ai-overview-copy').filter({ hasText: expected }).waitFor();
     assert.equal(await page.locator('.ai-optional-source').count(),1);
-    assert.match(await page.locator('.ai-overview-copy').innerText(),state==='ready'?/1 个工具可运行/:/1 个需行动/);
+    if (state !== 'configured') assert.equal(await page.locator('.ai-overview.'+(state==='ready'?'ready':'attention')).count(),1);
     await screenshot('settings-ai-'+state);
   }
-  checks.push('native-ready-without-agent-service-and-real-configuration-error-stay-distinct');
+  checks.push('configured-verified-and-invalid-tool-states-stay-distinct');
   assert.deepEqual(errors,[]);assert.deepEqual(hashes(),before);
   writeFileSync(resolve(runtime.directory,'result.json'),JSON.stringify({kind:'real-components-fixture-backend',checks,matrix,errors,inputs:before},null,2));
   console.log(JSON.stringify({passed:true,groups:checks.length,layouts:matrix.length,evidence:runtime.directory}));

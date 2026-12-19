@@ -1,0 +1,8 @@
+.conversation-result-toolbar .workspace-content-toggle { flex: none; padding: 3px 6px; font-size: 12px; min-height: 26px; }
+.workspace-content-toggle[aria-pressed="true"] { background: var(--neutral-soft); color: var(--primary); box-shadow: inset 0 0 0 1px currentColor; }
+.workspace-content-matches { margin: 0; padding: 6px; list-style: none; min-width: 0; overflow: auto; }
+.workspace-content-matches .btn { display: grid; grid-template-columns: minmax(0, 1fr) auto; text-align: left; width: 100%; gap: 3px 8px; padding: 6px; }
+.workspace-content-matches span, .workspace-content-matches code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-content-matches small { color: var(--text-muted); }
+.workspace-content-matches code { grid-column: 1 / -1; font-size: 12px; font-weight: 400; color: var(--text-muted); }
+.workspace-content-matches mark { background: var(--neutral-soft); color: var(--primary); font-weight: 600; }

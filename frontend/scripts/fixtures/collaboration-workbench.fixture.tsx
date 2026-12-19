@@ -104,6 +104,8 @@ function App(){
    event('verification_failed',{verification_run_id:'original-review'},'原验收未通过，保留失败记录','ui');
   }
   if(scene==='approval')mission.status='awaiting_confirmation';
+  if (scene==='empty'||scene==='approval') { mission.confirmation=null; mission.handoff.source_client='agent-ui'; }
+  else if(!mission.confirmation) mission.confirmation={plan_sha256:mission.plan_sha256,selected_task_ids:tasks.map(t=>t.spec.id),approved_paths:['src','src/ui'],approved_absolute_read_paths:[],approved_absolute_write_paths:[],confirmed_by:'fixture',confirmed_at:new Date().toISOString()};
   if(scene==='single')mission.tasks=[mission.tasks[0]];
   if(scene==='many')mission.tasks=[...mission.tasks,...Array.from({length:65},(_,i)=>({...makeTask('queued-'+i,'待派发工作 '+i,['ui']),status:'blocked'}))];
   mission.updated_at=new Date(Date.parse(mission.updated_at)+60000).toISOString();

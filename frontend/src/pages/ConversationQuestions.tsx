@@ -47,7 +47,8 @@ export function ConversationQuestions({ sessionId, provider, request, disabled, 
     </footer> : <p role="status">{phase === 'sent' ? '已提交决定' : phase === 'expired' ? '审批已结束' : '提交状态待确认'}</p>}
   </section>;
   return <section className="conversation-questions" aria-label="执行器追问" tabIndex={-1} data-native-request-id={request.id} data-native-turn-id={request.turn_id}>
-    <header><MessageCircleQuestion size={16} aria-hidden="true" /><strong>执行器在等待回答</strong></header>
+    <header><MessageCircleQuestion size={16} aria-hidden="true" /><strong>执行器在等待回答</strong>{request.questions.length > 1 && <small aria-live="polite">
+      已答 {Object.values(submittedAnswers).filter(Boolean).length} / {request.questions.length}</small>}</header>
     {phase === 'ready' || phase === 'sending' ? <>
       <div className="conversation-question-list">
         {request.questions.map(question => <fieldset key={question.id} disabled={disabled || phase === 'sending'}>
@@ -71,7 +72,7 @@ export function ConversationQuestions({ sessionId, provider, request, disabled, 
             onKeyDown={event => {
               if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
-                void submit();
+                if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) void submit();
               }
             }} /> : null}
         </fieldset>)}

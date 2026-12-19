@@ -80,7 +80,7 @@ async function checkHistoryActions() {
     await user.getByRole('button', { name: '更多消息操作', exact: true }).press('Enter');
     await revertPage.getByRole('menuitem', { name: '回到这一轮前', exact: true }).click();
     const dialog = revertPage.getByRole('dialog', { name: '回到这一轮前', exact: true });
-    await dialog.getByText('文件改动请在工作区变更中处理。', { exact: false }).waitFor();
+    await dialog.getByText('仅撤回本轮及之后的对话，文件保留。', { exact: false }).waitFor();
     await revertPage.screenshot({ path: resolve(evidence, 'native-revert-confirm-1440.png') });
     await dialog.getByRole('button', { name: '撤回消息', exact: true }).click();
     if (lostReply) {
@@ -173,6 +173,21 @@ try {
   await panel.getByRole('region', { name: '已暂存', exact: true }).getByText('+true', { exact: true }).waitFor();
   await panel.getByRole('region', { name: '未暂存', exact: true }).getByText('+true, // 已核对', { exact: true }).waitFor();
   await page.screenshot({ path: resolve(evidence, 'conversation-workspace-git-1440.png') });
+  const changeFilter = panel.getByRole('searchbox', { name: '筛选变更文件' });
+  const previousChange = panel.getByRole('button', { name: '上一个变更文件' });
+  const nextChange = panel.getByRole('button', { name: '下一个变更文件' });
+  assert.ok(await previousChange.isDisabled());
+  await nextChange.click();
+  await panel.getByLabel('未跟踪文件内容').waitFor();
+  assert.ok(await nextChange.isDisabled());
+  await previousChange.click();
+  await changeFilter.fill('missing-file');
+  await panel.getByText('已加载的变更中没有匹配的文件。').waitFor();
+  await changeFilter.fill('SRC draft');
+  await panel.getByLabel('未跟踪文件内容').waitFor();
+  await changeFilter.press('Escape');
+  assert.equal(await changeFilter.inputValue(), '');
+  await panel.getByRole('region', { name: '已暂存', exact: true }).waitFor();
   const gitFile = panel.getByRole('button', { name: 'src/draft.md', exact: true });
   if (await gitFile.isVisible()) await gitFile.click();
   else await panel.getByRole('combobox', { name: '工作区变更文件' }).selectOption('src/draft.md');
@@ -190,8 +205,26 @@ try {
   const directory = panel.getByRole('button', { name: 'config', exact: true });
   assert.equal(await directory.getAttribute('aria-expanded'), 'false');
   await directory.click();
-  await panel.getByRole('button', { name: 'release.json', exact: true }).click();
-  await panel.getByLabel('文件内容').getByText('"verifyArtifacts": true', { exact: false }).waitFor();
+  const releaseRow = panel.getByRole('button', { name: 'release.json', exact: true });
+  await releaseRow.locator('.workspace-file-status').waitFor();
+  assert.equal(await releaseRow.locator('.workspace-file-status').textContent(), 'MM');
+  await releaseRow.press('Shift+F10');
+  const fileMenu = page.getByRole('menu', { name: '文件操作 · config/release.json' });
+  await fileMenu.getByRole('menuitem', { name: '查看文件变更' }).waitFor();
+  await page.keyboard.press('Escape');
+  assert.ok(await releaseRow.evaluate(node => document.activeElement === node));
+  await releaseRow.click();
+  const sourcePreview = panel.locator('pre.workspace-source[aria-label="文件内容"]');
+  await sourcePreview.waitFor();
+  assert.equal(await sourcePreview.textContent(), '{\n  "verifyArtifacts": true\n}');
+  const gutter = sourcePreview.locator('.workspace-gutter');
+  assert.equal(await gutter.getAttribute('data-numbers'), '1\n2\n3');
+  assert.ok(await gutter.evaluate(node => node.clientWidth > 0 && getComputedStyle(node, '::before').content !== 'none'));
+  assert.ok(await sourcePreview.evaluate(node => {
+    const key = node.querySelector('.workspace-token-string');
+    const value = node.querySelector('.workspace-token-literal');
+    return key && value && getComputedStyle(key).color !== getComputedStyle(value).color;
+  }));
   await panel.getByRole('button', { name: '在文件夹中定位', exact: true }).click();
   assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-workspace-reveal'))),
     { workspace: 'C:/fixture/dashboard-web', path: 'config/release.json' });
@@ -215,6 +248,28 @@ try {
   const selectedRows = rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link');
   const selectedIds = () => selectedRows.evaluateAll(rows => [...new Set(rows.map(row => row.dataset.sessionRow))]);
   await selectedRows.first().waitFor();
+  const current = rowPage.locator('.conversation-session-item[data-selected="true"]').first();
+  assert.ok((await current.boundingBox()).height < 44, 'keep desktop rows compact');
+  assert.match(await current.evaluate(node => getComputedStyle(node).boxShadow), /inset/);
+  assert.equal(await selectedRows.first().getAttribute('aria-current'), 'page');
+  assert.equal(await rowPage.locator('[data-selected="false"] > [data-session-row][aria-current]').count(), 0);
+  const touch = await browser.newPage({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  touch.setDefaultTimeout(8000);
+  await touch.goto(rowPage.url());
+  await showHistory(touch);
+  const touchRow = touch.locator('.conversation-session-item[data-selected="true"]:visible').first();
+  await touchRow.waitFor();
+  assert.ok(await touchRow.evaluate(node => node.scrollWidth <= node.clientWidth));
+  for (const action of ['pin', 'more']) {
+    const button = touchRow.locator(`.conversation-session-${action}`);
+    const box = await button.boundingBox();
+    assert.ok(box && box.width >= 44 && box.height >= 44, `${action} touch target`);
+    await button.tap({ trial: true });
+  }
+  await touch.screenshot({ path: resolve(evidence, 'conversation-sidebar-touch.png') });
+  await touchRow.locator('.conversation-session-more').tap();
+  await touch.getByRole('menu', { name: /对话操作 ·/ }).waitFor();
+  await touch.close();
   assert.deepEqual(await selectedIds(), ['managed:workspace-preview']);
   const recentRows = rowPage.locator('.workspace-conversations-list-section').filter({ has: rowPage.locator('summary', { hasText: /^最近$/ }) });
   const row = recentRows.locator('.conversation-session-item').filter({ has: rowPage.locator('.conversation-session-link', { hasText: '优化项目筛选体验' }) });
@@ -265,7 +320,7 @@ try {
   await historyPage.reload();
   await historyPage.locator('.workspace-conversations-list-section').filter({ has: historyPage.locator('summary', { hasText: /^置顶$/ }) }).getByText('固定的常用对话', { exact: true }).waitFor();
   const historySections = historyPage.locator('.workspace-conversations-list-section');
-  assert.deepEqual(await historySections.locator('summary').allTextContents(), ['置顶', '项目', '最近']);
+  assert.deepEqual(await historySections.locator('summary').allTextContents(), ['置顶', '最近', '项目']);
   const historyProjects = historyPage.locator('.conversation-projects > details > summary');
   await historyProjects.press('Enter');
   await historySections.locator(':scope > .conversation-session-item .conversation-session-title').filter({ hasText: /^刚刚更新的对话$/ }).waitFor();

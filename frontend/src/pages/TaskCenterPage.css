@@ -161,6 +161,7 @@
 
 .mission-list-title { display: flex; align-items: baseline; gap: var(--space-1); min-width: 0; }
 .mission-list-title > strong {
+  font-size: var(--fs-row);
   min-width: 0;
   display: block;
   overflow: hidden;

@@ -12,7 +12,7 @@ pub(crate) fn initialization_script(
     let engine = base64::engine::general_purpose::STANDARD;
     let brand = format!(
         "data:image/png;base64,{}",
-        engine.encode(include_bytes!("../../icons/himind-tray.png"))
+        engine.encode(include_bytes!("../../icons/himind-signature.png"))
     );
     let icon = plugin
         .icon
@@ -23,7 +23,12 @@ pub(crate) fn initialization_script(
             super::extension_icons::read_cached_icon(name).ok()
         })
         .map(|(bytes, mime)| format!("data:{mime};base64,{}", engine.encode(bytes)))
-        .unwrap_or_else(|| brand.clone());
+        .unwrap_or_else(|| {
+            format!(
+                "data:image/png;base64,{}",
+                engine.encode(include_bytes!("../../icons/himind-tray.png"))
+            )
+        });
     let metadata = json!({
         "title": if view.short_title.trim().is_empty() { &view.title } else { &view.short_title },
         "description": plugin.description,

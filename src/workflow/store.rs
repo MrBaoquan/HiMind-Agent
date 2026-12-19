@@ -461,6 +461,37 @@ impl WorkflowStore {
     ///
     /// 只有目录级故障（读不到安装目录）才算致命；单个产品读取失败降级为一条
     /// issue 交给调用方展示，避免一个坏制品拖垮整份列表。
+    // Read installation metadata independently of lock validation. A broken
+    // lock must still participate in reverse dependency planning.
+    pub(crate) fn development_dependencies(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, Vec<String>)>, Box<dyn Error>> {
+        let Some(dev) = self
+            .load_installation(id)?
+            .filter(|i| i.enabled)
+            .and_then(|i| i.development)
+        else {
+            return Ok(None);
+        };
+        let required = dev
+            .extension_lock
+            .into_iter()
+            .flat_map(|lock| lock.dependencies)
+            .filter(|d| d.required)
+            .map(|d| d.id)
+            .collect();
+        Ok(Some((dev.version, required)))
+    }
+
+    pub(crate) fn development_is_current(&self, id: &str, version: &str) -> bool {
+        self.load_installation(id)
+            .ok()
+            .flatten()
+            .and_then(|installation| self.installed_from(&installation).ok())
+            .is_some_and(|item| item.enabled && item.development && item.package.version == version)
+    }
+
     pub(crate) fn list_with_issues(
         &self,
     ) -> Result<(Vec<InstalledWorkflow>, Vec<WorkflowLoadIssue>), Box<dyn Error>> {

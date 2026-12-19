@@ -275,3 +275,11 @@
   .workspace-registry-project-detail { overflow-y: auto; overscroll-behavior: contain; }
   .workspace-registry-history-pane { flex: 1 0 340px; }
 }
+
+.project-object-actions { gap: 6px; }
+.project-object-actions .btn { font-size: var(--fs-body); border-color: transparent; background: transparent; }
+.project-object-actions .btn:hover { background: var(--row-hover); }
+.project-object-actions .project-edit { margin-inline-start: 6px; border-inline-start-color: var(--border); border-start-start-radius: 0; border-end-start-radius: 0; }
+.project-object-actions .project-remove { color: var(--text-muted); }
+.project-object-actions .project-remove:hover { background: var(--danger-soft); color: var(--danger-strong); }
+.workspace-registry-project-title-line h3 { font-size: var(--fs-section-title); }

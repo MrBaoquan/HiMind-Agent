@@ -22,7 +22,7 @@ Safety behaviour that is kept:
   * targeted tests must match at least one case;
   * the listening process is proven to belong to the installed Agent before it
     is stopped;
-  * all four binaries are backed up before replacement;
+  * all four binaries and the shortcut icon are backed up before replacement;
   * any failure restores the backups and restarts the previous build;
   * the installed binaries, process identity, Dashboard worker, runtime and MCP
     stdio boundary are verified after installation.
@@ -341,8 +341,8 @@ try {
         $artifactDirectory = Join-Path $evidence 'artifacts'
         [void][IO.Directory]::CreateDirectory($artifactDirectory)
         $artifacts = [ordered]@{}
-        foreach ($name in @('himind-agent.exe','himind-agent-mcp.exe','himind-agent-launcher.exe','himind-agent-updater.exe')) {
-            $sourcePath = Join-Path $releaseDirectory $name
+        foreach ($name in @('himind-agent.exe','himind-agent-mcp.exe','himind-agent-launcher.exe','himind-agent-updater.exe','himind-agent.ico')) {
+            $sourcePath = if ($name -eq 'himind-agent.ico') { Join-Path $Repository 'icons/icon.ico' } else { Join-Path $releaseDirectory $name }
             if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) { throw "Missing built binary: $sourcePath" }
             $target = Join-Path $artifactDirectory $name
             Copy-Item -LiteralPath $sourcePath -Destination $target -Force
@@ -384,7 +384,9 @@ try {
         'himind-agent-mcp.exe' = Join-Path $versionDirectory 'himind-agent-mcp.exe'
         'himind-agent-launcher.exe' = Join-Path $AgentHome 'himind-agent-launcher.exe'
         'himind-agent-updater.exe' = Join-Path $AgentHome 'himind-agent-updater.exe'
+        'himind-agent.ico' = Join-Path $AgentHome 'himind-agent.ico'
     }
+    $iconPreviouslyInstalled = Test-Path -LiteralPath $targets['himind-agent.ico'] -PathType Leaf
     $before = $null
     try { $before = Invoke-RestMethod "http://127.0.0.1:$LocalPort/health" -TimeoutSec 5 } catch { }
     $result.before = $before
@@ -541,6 +543,11 @@ try {
                 Copy-Item -LiteralPath $backup.backup -Destination $backup.target -Force
                 if ((Get-BuildFileHash $backup.target) -ne (Get-BuildFileHash $backup.backup)) { throw "Restored hash mismatch: $($backup.target)" }
                 $rollback.restored += $backup.name
+            }
+            if ($installStarted -and -not $iconPreviouslyInstalled -and (Test-Path -LiteralPath $targets['himind-agent.ico'] -PathType Leaf)) {
+                if ((Get-BuildFileHash $targets['himind-agent.ico']) -eq $artifacts['himind-agent.ico'].sha256) {
+                    Remove-Item -LiteralPath $targets['himind-agent.ico']
+                }
             }
             if ($activeVersion) {
                 Set-Content -LiteralPath $versionFile -Value $activeVersion -Encoding ASCII -NoNewline

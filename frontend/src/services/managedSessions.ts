@@ -447,6 +447,14 @@ export const managedSessions = {
     call<ManagedWorkspaceIntegration>('workspace.git.pr.refresh', { project_id, workspace_root }),
   synchronizeWorkspacePullRequest: (project_id: string, workspace_root: string) =>
     call<ManagedWorkspaceIntegration>('workspace.git.pr.sync', { project_id, workspace_root }),
+  searchContent: (workspace_root: string, query: string) =>
+    call<{ matches: { path: string; line: number; column: number; preview: string }[]; truncated: boolean; scanned_files: number }>('workspace.search_text', { workspace_root, query }),
+  branchDiff: (workspace_root: string, base: string, path?: string) =>
+    call<{ base: string; merge_base: string; files: { path: string; status: string }[]; patch: string; truncated: boolean }>('workspace.branch_diff', { workspace_root, query: JSON.stringify({ base, path }) }),
+  snapshots: (workspace_root: string, session_id: string) =>
+    call<{ turns: import('../pages/snapshotHistory').Snapshot[] }>('workspace.snapshots', { workspace_root, session_id }),
+  restoreSnapshot: (workspace_root: string, session_id: string, turn: string, path?: string) =>
+    call<{ restored: boolean }>('workspace.restore', { workspace_root, session_id, turn, path, confirm: path === undefined ? 'turn' : 'file' }),
   workspaceChanges: (workspace_root: string, query: '' | 'summary' = '') => call<WorkspaceGitChanges>('workspace.changes', { workspace_root, query }),
   workspaceDiff: (workspace_root: string, query: string) => call<WorkspaceGitDiff>('workspace.diff', { workspace_root, query }),
   terminalOpen: (terminal_id: string, workspace_root: string, rows: number, cols: number) =>

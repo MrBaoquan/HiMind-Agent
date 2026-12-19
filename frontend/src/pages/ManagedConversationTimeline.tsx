@@ -462,7 +462,7 @@ export function ManagedConversationPreview({ content, continuation, provider }: 
   </article>;
 }
 
-export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, elapsed, terminalTurns, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks, messageFeedback }: {
+export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ deliveryReviews, entries, elapsed, terminalTurns, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks, messageFeedback }: {
   entries: ManagedEvent[];
   elapsed?: ReadonlyMap<string, number>;
   terminalTurns: ReadonlySet<string>;
@@ -475,6 +475,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   regenerate?: { answerSequence: number; run: () => void };
   onLinkArtifact?: (row: ManagedEvent, button: HTMLButtonElement) => void;
   onOpenWorkflowRun?: (runId: string) => void;
+  deliveryReviews?: readonly { sequence: number }[];
   onOpenResult?: (sequence: number, button: HTMLButtonElement) => void;
   onReturnSideReply?: (row: ManagedEvent) => void;
   onFork?: (turn: string) => void;
@@ -508,9 +509,12 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
     const completion = pairs.get(row.sequence)?.event.payload
       ?? (event.event_type === 'tool.completed' ? event.payload : undefined);
     const review = completion && completedToolReview(completion, event.payload);
-    // Keep file deliveries and any unconfirmed or failed operation visible.
+    // A complete change may join the process only while its exact entry remains
+    // directly accessible in the reply. Partial, failed and older reviews stay visible.
+    const delivered = review && review.kind !== 'command_result' && !review.truncated
+      && deliveryReviews?.some(item => item.sequence === (pairs.get(row.sequence)?.sequence ?? row.sequence));
     const groupTool = terminalTurns.has(key) && completion?.outcome === 'succeeded'
-      && (!review || (review.kind === 'command_result' && review.exit_code === 0));
+      && (!review || delivered || (review.kind === 'command_result' && review.exit_code === 0));
     if (!service && !groupTool) continue;
     const process = processes.get(key) ?? { steps: [], toolCount: 0 };
     if (service) process.steps.push(service);
@@ -641,6 +645,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
         case 'native_patch':
           label = review.changes.length === 1 ? `文件变更 · ${review.changes[0].path}` : '文件变更';
           scope = `${review.changes.length} 个文件${review.truncated ? '预览' : ''}`;
+          if (status === 'succeeded') state = '已应用';
           break;
         case 'command_result':
           label = '执行命令';
@@ -696,7 +701,12 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
         const tools = process.toolCount;
         timeline.push(<details className="managed-turn-process" key={`process:${key}`}>
           <summary>{tools ? <ChevronRight size={13} aria-hidden="true" /> : null}
-            {duration ?? (tools ? `执行过程 · ${tools} 步` : '轮次详情')}{duration && !tools ? <span className="sr-only"> · 轮次详情</span> : null}
+            <span className="managed-process-title">{duration ?? (tools ? '执行过程' : '轮次详情')}</span>
+            {tools > 0 && <span title={process.steps.map(step => step.event.payload.label).filter(Boolean).join('、')}>
+              {' · '}{tools} 步已完成{(() => {
+                const labels = [...new Set(process.steps.flatMap(step => step.event.payload.label || []))];
+                return labels.length && labels.join('、').length <= 30 ? ' · ' + labels.join('、') : '';
+              })()}</span>}{duration && !tools ? <span className="sr-only"> · 轮次详情</span> : null}
           </summary>
           {process.steps.map(step => renderRow(step))}
         </details>);

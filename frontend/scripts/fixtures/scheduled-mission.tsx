@@ -1,6 +1,7 @@
 // Browser-only fixture; never evidence of production execution.
 import { createRoot } from 'react-dom/client';
 import '../../styles.css';
+import '../../src/themes/index.css';
 import { SchedulesPage } from '../../src/pages/SchedulesPage';
 import type { Schedule, MissionScheduleOccurrence } from '../../src/services/agentApi';
 import type { ScheduleAuthorization } from '../../src/services/scheduleAuthorization';
@@ -9,6 +10,10 @@ const plans: Schedule[] = [];
 const occurrences: MissionScheduleOccurrence[] = [];
 const requests: string[] = [];
 const query = new URLSearchParams(location.search);
+if (query.has('timing')) {
+  document.documentElement.dataset.visualStyle = 'himind';
+  document.documentElement.dataset.density = 'comfortable';
+}
 if (query.has('missing-workflow')) {
   plans.push({ id: 'fixture-missing-workflow-plan', name: '已有工作流计划', kind: 'workflow', target_id: 'workflow-removed-from-catalog', input: {}, cron: '0 9 * * *', enabled: true, created_at: '1000', updated_at: '1000', next_run_at: '2000', last_run_at: '', last_run_id: '', last_status: '', last_error: '' });
   sessionStorage.setItem('fixture-schedule-writes', '0');
@@ -43,6 +48,7 @@ if (query.has('auth-template')) {
   occurrences.push({ cursor: 1, id: 'manual-template', trigger: 'manual', recorded_at: 1000, scheduled_at: null, covered_until: null, status: 'created', mission_id: 'confirmed-template', mission_status: 'completed' });
   if (query.has('overlap')) occurrences.unshift({cursor:2,id:'overlap',trigger:'automatic',recorded_at:1100,scheduled_at:1100,covered_until:null,status:'skipped',error:'同一源工作区的计划仍在生成代码候选，本次已跳过；下次按计划重试'});
 }
+if (query.has('custom-period')) plans[0].cron = '15 8,14 * 3,6 *';
 if (query.has('locked-input')) {
   const input = plans[0].input;
   input.execution_mode = 'native_tools';

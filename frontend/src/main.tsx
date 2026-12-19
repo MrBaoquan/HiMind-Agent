@@ -34,7 +34,7 @@ const ExpertStudioPanel = lazyNamed(() => import('./components/ExpertStudioPanel
 const InstructionProjectionPanel = lazyNamed(() => import('./components/InstructionProjectionPanel'), 'InstructionProjectionPanel');
 const ManagedCapabilitiesPanel = lazyNamed(() => import('./pages/ManagedCapabilitiesPage'), 'ManagedCapabilitiesPanel');
 const ExtensionDevelopmentPage = lazyNamed(() => import('./pages/ExtensionDevelopmentPage'), 'ExtensionDevelopmentPage');
-import type { ExtensionBuildStage } from './pages/ExtensionDevelopmentPage';
+import { buildLocalProject, supportsDevelopment, type ExtensionBuildStage } from './services/extensionBuild';
 const ExtensionsPage = lazyNamed(() => import('./pages/ExtensionsPage'), 'ExtensionsPage');
 import type { MarketLoadError } from './pages/ExtensionsPage';
 import type { ProjectActivityContext } from './pages/WorkspaceProjectOverview';
@@ -1778,42 +1778,13 @@ function AgentApp() {
     }
   }
 
-  /// 单个扩展的构建流水线：构建 → 测试并冻结候选 → 刷新状态。
-  /// 激活是单独的 SHA 绑定操作，不作为构建的隐式副作用。
   /// 批量场景把派生视图（插件/技能/内置 AI 工具上下文）的刷新压到整批结束做一次。
   async function buildOneProject(
     projectId: string,
-    onProgress?: (stage: 'building' | 'confirming' | 'refreshing') => void,
+    onProgress?: (stage: ExtensionBuildStage) => void,
     deferDerivedRefresh = false,
   ) {
-    onProgress?.('building');
-    const candidate = await agentApi.buildExtensionProject(projectId);
-    onProgress?.('confirming');
-    if (candidate.kind === 'plugin') {
-      const { id, version } = candidate.draft.manifest;
-      const sha256 = candidate.draft.candidate_sha256;
-      await agentApi.testPluginDraft(id, version, sha256);
-      await agentApi.confirmPluginDraft(id, version, sha256);
-    } else if (candidate.kind === 'skill') {
-      const { id, version } = candidate.draft.manifest;
-      const sha256 = candidate.draft.candidate_sha256;
-      await agentApi.testSkillDraft(id, version, sha256);
-      await agentApi.confirmSkillDraft(id, version, sha256);
-    } else if (candidate.kind === 'workflow') {
-      const { package_id: id, version, candidate_sha256: sha256 } = candidate.draft;
-      await agentApi.testWorkflowDraft(id, version, sha256);
-      await agentApi.confirmWorkflowDraft(id, version, sha256);
-    } else if (candidate.kind === 'expert') {
-      const { id, version } = candidate.draft.definition;
-      const sha256 = candidate.draft.candidate_sha256;
-      await agentApi.testExpertDraft(id, version, sha256);
-      await agentApi.confirmExpertDraft(id, version, sha256);
-    } else {
-      const { id, version } = candidate.draft.manifest;
-      const sha256 = candidate.draft.candidate_sha256;
-      await agentApi.testInstructionPackDraft(id, version, sha256);
-      await agentApi.confirmInstructionPackDraft(id, version, sha256);
-    }
+    await buildLocalProject(agentApi, projectId, onProgress);
     onProgress?.('refreshing');
     if (!deferDerivedRefresh) {
       await Promise.all([
@@ -1845,15 +1816,15 @@ function AgentApp() {
   }
 
   /// 单项目构建同样先解析依赖图：当前 Workflow 依赖缺失或版本旧时，
-  /// 自动生成并冻结依赖候选，再构建目标；激活由单独的 SHA 绑定能力处理。
+  /// 先验证并启用依赖，再构建目标。
   async function buildProjectWithDependencies(
     projectId: string,
-    onProgress?: (stage: 'building' | 'confirming' | 'refreshing') => void,
+    onProgress?: (stage: ExtensionBuildStage) => void,
   ) {
     onProgress?.('building');
     const plan = await agentApi.planExtensionBuild([projectId]);
     if (plan.blockers.length) {
-      throw new Error(`依赖无法自动解析：${plan.blockers.map(blocker => blocker.message).join('；')}`);
+      throw new Error(`依赖无法自动解析：${plan.blockers.map(blocker => [blocker.message, blocker.remediation].filter(Boolean).join("，")).join('；')}`);
     }
     if (!plan.order.length) throw new Error('没有可构建的扩展项目');
     let buildFailure: Error | null = null;
@@ -1885,6 +1856,7 @@ function AgentApp() {
     }
     if (buildFailure) throw buildFailure;
     if (refreshFailure) throw refreshFailure;
+    if (plan.warnings.length) notify('info', plan.warnings.join('；'));
   }
 
   const availablePlugins = useMemo(() => {
@@ -3059,7 +3031,9 @@ function AgentApp() {
       skillSubmissions={skillSubmissions}
       availablePlugins={availablePlugins}
       busyAction={developmentOperation}
-      onRefresh={() => run(refreshDevelopment, undefined, '刷新扩展项目失败')}
+      onRefresh={() => run(async () => {
+        await Promise.all([refreshDevelopment(true), refreshPlugins(), refreshSkills(), refreshWorkflowCenter(false, true)]);
+      }, undefined, '刷新扩展项目失败')}
       onCreate={async (input: CreateExtensionProjectInput, parentDir: string) => {
         if (developmentOperation) throw new Error('已有扩展操作正在进行，请稍后重试');
         setDevelopmentOperation('create');
@@ -3077,7 +3051,7 @@ function AgentApp() {
       }}
       onOpenProject={() => runDevelopmentOperation('open', async () => { await agentApi.openExtensionProjects(); await refreshDevelopment(); }, '已添加到扩展开发', '打开扩展项目失败')}
       onAssociateProject={(project: ExtensionRemoteProject) => runDevelopmentOperation(`associate:${project.product_key}`, async () => { await agentApi.associateExtensionProject(project); await refreshDevelopment(); }, '本地项目已关联', '关联本地项目失败')}
-      onBuild={(projectId, onProgress) => runDevelopmentOperation(`build:${projectId}`, () => buildProjectWithDependencies(projectId, onProgress), '已生成并测试候选', '扩展构建或候选验证失败')}
+      onBuild={(projectId, onProgress) => runDevelopmentOperation(`build:${projectId}`, () => buildProjectWithDependencies(projectId, onProgress), supportsDevelopment(extensionProjects.find(item => item.id === projectId)?.kind) ? '本机开发版已启用' : '候选已验证', '扩展构建或启用失败')}
       // 工作区级「一键构建」：页面按依赖排好序后交过来，这里逐个执行。
       // 单个失败不打断后面的；被依赖的项没成功就跳过依赖者（跳过不是失败）。
       // 失败与跳过都以值的形式交回页面，由页面在同一条提示里说明是谁、为什么。
@@ -3127,7 +3101,7 @@ function AgentApp() {
           if (failures.length) {
             notify('error', `构建完成：${succeeded.size}/${projects.length} 成功，${failures.length} 项失败，${skipped.length} 项跳过`);
           } else {
-            notify('success', `已生成并验证 ${succeeded.size} 个不可变候选${skipped.length ? `，跳过 ${skipped.length} 项` : ''}`);
+            notify('success', `已完成 ${succeeded.size} 个扩展的构建，支持开发版的项目已在本机启用${skipped.length ? `，跳过 ${skipped.length} 项` : ''}`);
           }
           return { succeeded: succeeded.size, failures, skipped };
         } finally {

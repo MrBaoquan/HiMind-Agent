@@ -3,8 +3,9 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { ModalSurface } from '../components/ModalSurface';
 import { managedSessions, type ManagedMessageMatch } from '../services/managedSessions';
 
-export function ProjectMessageSearch({ project, allAvailable, projectLabels, onOpen, onClose }: {
+export function ProjectMessageSearch({ project, allAvailable, projectLabels, quote, onOpen, onClose }: {
   project: string;
+  quote?: boolean;
   allAvailable: boolean;
   projectLabels?: ReadonlyMap<string, string>;
   onOpen: (match: ManagedMessageMatch) => void;
@@ -42,7 +43,7 @@ export function ProjectMessageSearch({ project, allAvailable, projectLabels, onO
   }, [project, query, allProjects]);
 
   return <ModalSurface className="conversation-project-search" titleId={heading} onClose={onClose} dismissOnBackdrop>
-    <header><h2 id={heading}>搜索项目消息</h2><button className="btn btn-icon" type="button" aria-label="关闭项目消息搜索" onClick={onClose}><X size={15} /></button></header>
+    <header><h2 id={heading}>{quote ? '选择同项目消息 · 链接与摘录放入草稿' : '搜索项目消息'}</h2><button className="btn btn-icon" type="button" aria-label="关闭项目消息搜索" onClick={onClose}><X size={15} /></button></header>
     <label className="conversation-project-search-input"><Search size={16} aria-hidden="true" />
       <input data-initial-focus type="search" aria-label="搜索消息正文" placeholder="输入消息正文" maxLength={200}
         value={query} onChange={event => setQuery(event.target.value)} />

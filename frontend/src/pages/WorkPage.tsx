@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, CircleAlert, FolderOpen, ListTodo, MessageCircle, Plus, Search, Workflow } from 'lucide-react';
+import { FirstWorkspaceTitle } from '../components/HiMindBrand';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState, PageHeader } from '../components/Common';
 import { formatCompactStamp } from '../timeFormat';
@@ -58,15 +59,17 @@ export function WorkPage({ catalog, requestedView, onNavigate }: { catalog: Retu
         <button className="btn" onClick={() => create({ page: 'tasks', taskView: 'create' })}><ListTodo size={15} />协作任务</button>
         <button className="btn" onClick={() => create('workflows')}><Workflow size={15} />运行工作流</button>
       </div> : null}</div>} />
-    {entryOnly ? <div className="work-entry-draft"><h2>开始一份新对话</h2><ConversationEntryDraft label="继续对话" onContinue={() => create({ page: 'builtin-ai', newConversation: true })} /></div> : <>
-    <div className="work-toolbar">
-      <label className="work-search"><Search size={16} aria-hidden="true" /><input type="search" aria-label="搜索工作" placeholder="搜索标题、目录或编号" value={query} onChange={event => setQuery(event.target.value)} /></label>
-      <label>项目<select aria-label="工作项目范围" value={project} onChange={event => setProject(event.target.value)}><option value="">全部范围</option><option value="__personal">个人 / 未关联项目</option>{catalog.registry?.projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-      <label>状态<select aria-label="工作状态" value={status} onChange={event => setStatus(event.target.value as WorkLifecycle | '')}><option value="">全部状态</option>{(['draft', 'ready', 'queued', 'running', 'waiting', 'ended', 'unknown'] as const).map(key => <option value={key} key={key}>{workLifecycleLabels[key]}</option>)}</select></label>
-    </div>
-    <div className="work-views">
-      <div role="group" aria-label="保存视图">{(['recent', 'pinned'] as const).map(key => <button type="button" key={key} aria-pressed={view === key} onClick={() => setView(key)}>{key === 'recent' ? '最近' : '置顶对话'}</button>)}</div>
-      <div role="group" aria-label="工作类型">{([{ key: '', label: '全部类型' }, { key: 'conversation', label: '对话' }, { key: 'mission', label: '协作任务' }, { key: 'run', label: '运行记录' }, { key: 'dashboard-task', label: '工作台任务' }] as const).map(item => <button key={item.key} type="button" aria-pressed={kind === item.key} onClick={() => setKind(item.key)}>{item.label}</button>)}</div>
+    {entryOnly ? <div className="work-entry-draft"><FirstWorkspaceTitle title="开始一份新对话" /><ConversationEntryDraft label="继续对话" onContinue={() => create({ page: 'builtin-ai', newConversation: true })} /></div> : <>
+    <div className="work-controls">
+      <div className="work-toolbar">
+        <label className="work-search"><Search size={16} aria-hidden="true" /><input type="search" aria-label="搜索工作" placeholder="搜索标题、目录或编号" value={query} onChange={event => setQuery(event.target.value)} /></label>
+        <label>项目<select aria-label="工作项目范围" value={project} onChange={event => setProject(event.target.value)}><option value="">全部范围</option><option value="__personal">个人 / 未关联项目</option>{catalog.registry?.projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <label>状态<select aria-label="工作状态" value={status} onChange={event => setStatus(event.target.value as WorkLifecycle | '')}><option value="">全部状态</option>{(['draft', 'ready', 'queued', 'running', 'waiting', 'ended', 'unknown'] as const).map(key => <option value={key} key={key}>{workLifecycleLabels[key]}</option>)}</select></label>
+      </div>
+      <div className="work-views">
+        <div role="group" aria-label="保存视图">{(['recent', 'pinned'] as const).map(key => <button type="button" key={key} aria-pressed={view === key} onClick={() => setView(key)}>{key === 'recent' ? '最近' : '置顶对话'}</button>)}</div>
+        <div role="group" aria-label="工作类型">{([{ key: '', label: '全部类型' }, { key: 'conversation', label: '对话' }, { key: 'mission', label: '协作任务' }, { key: 'run', label: '运行记录' }, { key: 'dashboard-task', label: '工作台任务' }] as const).map(item => <button key={item.key} type="button" aria-pressed={kind === item.key} onClick={() => setKind(item.key)}>{item.label}</button>)}</div>
+      </div>
     </div>
     <div className="work-list-heading"><span>{incomplete.length ? '已读取' : '共'} {rows.length} 项工作</span><button type="button" className="btn btn-quiet" disabled={catalog.loading} onClick={() => { void catalog.refresh(); }}>{catalog.loading ? '正在更新…' : '刷新'}</button></div>
     {catalog.hasNewRecords ? <p className="work-coverage" role="status">有更新的工作记录，刷新后查看；当前列表和阅读位置已保留。</p> : null}
@@ -74,7 +77,7 @@ export function WorkPage({ catalog, requestedView, onNavigate }: { catalog: Retu
     {catalog.loading && !catalog.items.length ? <div className="work-loading"><BusyIndicator size={16} />正在读取工作</div>
       : rows.length ? <div className="work-list" aria-label="工作列表">{rows.map(item => {
         const Icon = item.kind === 'conversation' ? MessageCircle : item.kind === 'mission' ? ListTodo : Workflow;
-        return <button type="button" className="work-row" key={item.id} data-work-id={item.id} onClick={() => onNavigate(item.target)}>
+        return <button type="button" className="work-row" data-lifecycle={item.lifecycle} key={item.id} data-work-id={item.id} onClick={() => onNavigate(item.target)}>
           <Icon size={18} aria-hidden="true" /><span className="work-row-main"><strong title={item.title}>{item.title}</strong><span><span>{({ conversation: '对话', mission: '协作任务', run: '运行记录', 'dashboard-task': '工作台任务' })[item.kind]}</span><span><FolderOpen size={12} aria-hidden="true" />{catalog.registry?.projects.find(project => project.id === item.projectId)?.name || (item.projectId ? item.projectId : item.kind === 'dashboard-task' ? '工作台来源' : '个人 / 未关联项目')}</span><span title={item.workspace}>{item.workspace || '未记录目录'}</span></span></span>
           <span className="work-row-state" title={item.rawStatus || undefined}>{item.needsUser ? <strong>待我处理</strong> : null}<span>{item.statusLabel}</span></span><time dateTime={item.updatedAt}>{formatCompactStamp(item.updatedAt)}</time><ArrowRight size={15} aria-hidden="true" />
         </button>;

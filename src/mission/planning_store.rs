@@ -270,7 +270,7 @@ fn generation_on(
     .transpose()
 }
 
-fn revision_on(
+pub(super) fn revision_on(
     db: &Connection,
     mission: &str,
     revision: u64,

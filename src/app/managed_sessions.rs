@@ -4,6 +4,11 @@ use crate::capability::types::InvocationContext;
 use serde_json::{json, Value};
 use tauri::State;
 
+#[path = "managed_sessions/snapshot_restore.rs"]
+mod snapshot_restore;
+#[path = "managed_sessions/workspace_queries.rs"]
+mod workspace_queries;
+
 fn first_submission_capability(
     operation: &str,
     input: Value,
@@ -137,6 +142,10 @@ pub(crate) async fn invoke_managed_session(
             | "workspace.reveal"
             | "workspace.changes"
             | "workspace.diff"
+            | "workspace.search_text"
+            | "workspace.branch_diff"
+            | "workspace.snapshots"
+            | "workspace.restore"
             | "terminal.open"
             | "terminal.write"
             | "terminal.resize"
@@ -587,6 +596,40 @@ pub(crate) async fn invoke_managed_session(
                 invocation,
             );
         }
+        if matches!(operation.as_str(), "workspace.snapshots" | "workspace.restore") {
+            if !main_window {
+                return Err("SESSION_WORKSPACE_REQUIRED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SnapshotRequest {
+                workspace_root: String,
+                session_id: String,
+                turn: Option<String>,
+                path: Option<String>,
+                confirm: Option<String>,
+            }
+            let request: SnapshotRequest = serde_json::from_value(input).map_err(|_| "SESSION_COMMAND_INVALID")?;
+            let workspace = registered_workspace(&request.workspace_root)?;
+            let ledger = crate::store::local_runs::LocalRunLedger::open_default().map_err(|e| e.to_string())?;
+            let owner = ledger.session_segment_root(&request.session_id).map_err(|e| e.to_string())?.unwrap_or(request.session_id);
+            let binding = ledger.get_public_session_binding(&owner).map_err(|e| e.to_string())?.ok_or("SESSION_NOT_FOUND")?;
+            if ledger.session_is_deleted(&owner).map_err(|e| e.to_string())?
+                || !binding.workspace_ref.as_deref().is_some_and(|root| crate::workspace_registry::paths_equal(root, &workspace)) {
+                return Err("SESSION_WORKSPACE_REQUIRED".into());
+            }
+            let root = std::path::Path::new(&workspace);
+            if operation == "workspace.snapshots" {
+                return Ok(crate::session_service::turn_snapshots::read(&owner, root));
+            }
+            let turn = request.turn.as_deref().filter(|t| !t.is_empty()).ok_or("SESSION_COMMAND_INVALID")?;
+            match (request.confirm.as_deref(), request.path.as_deref()) {
+                (Some("file"), Some(path)) if !path.is_empty() => snapshot_restore::restore(root, &owner, turn, Some(path)),
+                (Some("turn"), None) => snapshot_restore::restore(root, &owner, turn, None),
+                _ => Err("SESSION_COMMAND_INVALID".into()),
+            }?;
+            return Ok(json!({"restored":true}));
+        }
         if matches!(operation.as_str(), "commands.context" | "usage.read") {
             if !main_window {
                 return Err("SESSION_COMMAND_UNSUPPORTED".into());
@@ -616,6 +659,8 @@ pub(crate) async fn invoke_managed_session(
                 | "workspace.reveal"
                 | "workspace.changes"
                 | "workspace.diff"
+                | "workspace.search_text"
+                | "workspace.branch_diff"
         ) {
             if !main_window {
                 return Err("SESSION_WORKSPACE_REQUIRED".into());
@@ -642,6 +687,8 @@ pub(crate) async fn invoke_managed_session(
                 "workspace.preview_media" => {
                     return workspace_browser::preview_media(&workspace, &request.query)
                 }
+                "workspace.search_text" => return workspace_queries::search_text(&workspace, &request.query),
+                "workspace.branch_diff" => return workspace_queries::branch_diff(&workspace, &request.query),
                 "workspace.changes" => Some(serde_json::to_value(
                     workspace_browser::changes_with_summary(&workspace, request.query == "summary")?,
                 )),

@@ -4316,6 +4316,10 @@ export const agentApi = {
         invoke<AuthoringWorkflowDraft>('export_mission_workflow', { missionId, workflowId, version, name, entrypoint }),
     saveMissionWorkflow: (missionId: string, workflowId: string, version: string, name: string, entrypoint = 'start') =>
         invoke<{ package: { id: string; version: string; name: string }; package_digest: string }>('save_mission_workflow', { missionId, workflowId, version, name, entrypoint }),
+    conversationMissions: (source: string) => invoke<MissionView[]>('conversation_missions', { source }),
+    reviseMissionDraft: (m: MissionView, objective: string, criteria: string[]) => invoke<MissionView>('revise_desktop_mission_draft', {
+        missionId: m.mission_id, expectedRevision: m.plan_revision, expectedHash: m.plan_sha256, objective, criteria,
+    }),
     listMissions: (limit = 50) => invoke<MissionView[]>('list_missions', { limit }),
     getMission: (missionId: string) => invoke<MissionView>('get_mission', { missionId }),
     checkRuntimeWorkspace: (workspace: string) => invoke<RuntimeWorkspaceDiagnosis>('check_runtime_workspace', { workspace }),
@@ -4581,7 +4585,7 @@ export const agentApi = {
     extensionProjects: () => invoke<ExtensionProject[]>('list_extension_projects'),
     extensionActivations: () => invoke<ExtensionActivationReceipt[]>('list_extension_activations'),
     activateExtensionCandidate: (kind: ExtensionProjectKind, input: { id: string; version: string; workspace_root: string; candidate_sha256: string }) =>
-      invoke<unknown>('activate_extension_candidate', { kind, input }),
+      invoke<{ activation: ExtensionActivationReceipt }>('activate_extension_candidate', { kind, input }),
     rollbackExtensionActivation: (kind: ExtensionProjectKind, extensionId: string, workspaceRoot: string) => invoke<{ activation: ExtensionActivationReceipt }>('rollback_extension_activation', { kind, extensionId, workspaceRoot }),
     extensionWorkspace: () => invoke<ExtensionWorkspaceSettings>('get_extension_workspace'),
     setExtensionWorkspace: (root: string) => invoke<ExtensionWorkspaceSettings>('set_extension_workspace', { root }),
@@ -4851,6 +4855,7 @@ export const agentApi = {
     startWorkspaceSessionInspection: (projectId: string, sessionId: string | undefined, query: string, mode: 'text' | 'prompts' | 'files', source?: SessionHistorySource, includeChildren = false) => invoke<string>('start_workspace_session_inspection', { projectId, sessionId: sessionId ?? null, query, mode, source: source ?? null, includeChildren }),
     stepWorkspaceSessionInspection: (projectId: string, token: string) => invoke<WorkspaceHistoryInspection>('step_workspace_session_inspection', { projectId, token }),
     cancelWorkspaceSessionInspection: (projectId: string, token: string) => invoke<void>('cancel_workspace_session_inspection', { projectId, token }),
+    createScratchConversationWorkspace: () => invoke<WorkspaceRegistryProject>('create_scratch_conversation_workspace'),
     upsertWorkspaceProject: (input: Record<string, unknown>) => invoke<WorkspaceRegistryProject>('upsert_workspace_project', { input }),
     deleteWorkspaceProject: (projectId: string, force = false) => invoke<{ deleted: string }>('delete_workspace_project', { projectId, force }),
     previewWorkspaceProjectRemoval: (input: WorkspaceProjectRemovalInput) => invoke<WorkspaceProjectRemovalPreview>('preview_workspace_project_removal', { input }),

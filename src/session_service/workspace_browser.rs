@@ -25,7 +25,7 @@ pub(crate) fn root(workspace: &str) -> Result<PathBuf, &'static str> {
     Ok(path)
 }
 
-fn relative(value: &str) -> Result<PathBuf, &'static str> {
+pub(crate) fn relative(value: &str) -> Result<PathBuf, &'static str> {
     // Leave Git metadata, including a linked worktree's pointer, out of the browser.
     if value.is_empty()
         || value.len() > 4096
@@ -308,13 +308,13 @@ pub(crate) fn git_read(
     ))
 }
 
-struct GitWorkspace {
+pub(crate) struct GitWorkspace {
     root: PathBuf,
     prefix: String,
     filters: Vec<String>,
 }
 
-fn git_workspace(workspace: &str) -> Result<Option<GitWorkspace>, &'static str> {
+pub(crate) fn git_workspace(workspace: &str) -> Result<Option<GitWorkspace>, &'static str> {
     let root = root(workspace)?;
     let mut expected_top = None;
     for parent in root.ancestors() {

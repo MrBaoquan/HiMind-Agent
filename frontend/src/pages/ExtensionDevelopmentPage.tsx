@@ -1,4 +1,5 @@
 import { ExtensionSearch, ExtensionSearchProvider, extensionSearchLabel } from '../components/ExtensionSearch';
+import { enableLocalCandidate, normalizeFsPath, supportsDevelopment, type ExtensionBuildStage } from '../services/extensionBuild';
 import type { WorkflowSubmissionStatus } from '../services/agentApi';
 import type { WorkbenchSubmissionContext, WorkbenchSubmissionScope } from '../services/extensionSubmission';
 import { WorkbenchAudienceDialog } from '../components/WorkbenchAudienceDialog';
@@ -47,7 +48,7 @@ type ProjectModel = {
   submissions: SubmissionRef[];
 };
 
-export type ExtensionBuildStage = 'building' | 'confirming' | 'refreshing';
+export type { ExtensionBuildStage } from '../services/extensionBuild';
 
 /// 左栏的一行：一个本机开发目录。`declared` 是登记表里的扩展数，只在项目列表
 /// 整体读不到时兜底，免得一个明明有内容的目录显示成 0 个扩展。
@@ -78,6 +79,7 @@ function workspaceBuildStatus(progress: WorkspaceBuildProgress) {
   const item = progress.name ? ` · ${progress.name}` : '';
   if (progress.stage === 'planning') return `正在解析${scope}构建计划${item}`;
   if (progress.stage === 'confirming') return `正在测试并冻结候选 ${progress.done}/${progress.total}${item}`;
+  if (progress.stage === 'activating') return `正在启用本机开发版 ${progress.done}/${progress.total}${item}`;
   if (progress.stage === 'refreshing') return `正在刷新项目状态${item}`;
   return `正在${scope}构建 ${progress.done}/${progress.total}${item}`;
 }
@@ -85,6 +87,7 @@ function workspaceBuildStatus(progress: WorkspaceBuildProgress) {
 function workspaceBuildButtonLabel(progress: WorkspaceBuildProgress) {
   if (progress.stage === 'planning') return '分析依赖';
   if (progress.stage === 'confirming') return `确认候选 ${progress.done}/${progress.total}`;
+  if (progress.stage === 'activating') return `启用开发版 ${progress.done}/${progress.total}`;
   if (progress.stage === 'refreshing') return '刷新状态';
   return `构建 ${progress.done}/${progress.total}`;
 }
@@ -289,10 +292,10 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     () => workspaceProjects.filter(project => project.local?.workspace_available),
     [workspaceProjects],
   );
-  // 增量构建只补当前版本还没构建过的项目；全量构建才覆盖整个工作区。
+  // 已确认但未完全启用的开发版也需要补建。
   const unbuiltProjects = useMemo(
-    () => buildableProjects.filter(projectNeedsBuild),
-    [buildableProjects],
+    () => buildableProjects.filter(project => projectNeedsBuild(project, props.extensionActivations)),
+    [buildableProjects, props.extensionActivations],
   );
   const buildPrimaryProjects = unbuiltProjects.length ? unbuiltProjects : buildableProjects;
   const buildPrimaryLabel = !buildableProjects.length
@@ -356,7 +359,7 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     catch (reason) { setActionError(failureText(reason, '添加工作区失败')); }
   };
   /// 工作区批量构建：增量只补未构建，全量覆盖整个工作区。
-  /// 后端先把目标扩展连同依赖解析成拓扑计划，再按序生成并冻结候选，不执行安装或激活。
+  /// 后端先把目标扩展连同依赖解析成拓扑计划，再按序验证并启用本机开发版。
   const buildWorkspace = async (scope: 'incremental' | 'full' = 'incremental', retryIds?: string[]) => {
     if (!activeItem || workspaceBuild) return;
     const pool = retryIds?.length
@@ -520,7 +523,7 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
             {/* 构建是这一页最高频的动作，直接给主按钮；范围放在右侧下拉里，
                 默认增量构建，避免每次一键都把所有扩展重跑一遍。 */}
             <div className="development-build-split">
-                <button type="button" className="btn btn-primary development-build-button" title={!buildableProjects.length ? '当前工作区没有可构建的扩展' : unbuiltProjects.length ? `增量构建：只构建 ${unbuiltProjects.length} 个未构建或版本已变化的扩展` : `全量构建：构建全部 ${buildableProjects.length} 个扩展`} aria-busy={Boolean(workspaceBuild)} disabled={busy || !buildableProjects.length || Boolean(workspaceBuild)} onClick={() => void buildWorkspace(unbuiltProjects.length ? 'incremental' : 'full')}>
+                <button type="button" className="btn btn-primary development-build-button" title={!buildableProjects.length ? '当前工作区没有可构建的扩展' : unbuiltProjects.length ? `增量构建：只构建 ${unbuiltProjects.length} 个尚未就绪的扩展并启用开发版` : `全量构建：构建全部 ${buildableProjects.length} 个扩展并启用支持的本机开发版`} aria-busy={Boolean(workspaceBuild)} disabled={busy || !buildableProjects.length || Boolean(workspaceBuild)} onClick={() => void buildWorkspace(unbuiltProjects.length ? 'incremental' : 'full')}>
                 {workspaceBuild ? <BusyIndicator size={15} /> : <Hammer size={15} />}
                 {workspaceBuild ? workspaceBuildButtonLabel(workspaceBuild) : buildPrimaryLabel}
               </button>
@@ -576,7 +579,7 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
           </aside>
           <main className="development-project-detail">
             <button className="workspace-back development-back" onClick={() => setDetailOpen(false)}><ArrowLeft size={15} />返回扩展列表</button>
-            {selected ? <ProjectDetail key={selected.key} project={selected} activation={activationForProject(selected, props.extensionActivations)} dashboardEnabled={props.dashboardEnabled} accountAuthorized={props.accountAuthorized} availablePlugins={props.availablePlugins} busyAction={props.busyAction} onOpenProject={props.onOpenProject} onAssociateProject={props.onAssociateProject} onBuild={props.onBuild} onDevelopWithAi={props.onDevelopWithAi} onSubmit={async (kind, id, version) => {
+            {selected ? <ProjectDetail key={selected.key} project={selected} activation={activationForProject(selected, props.extensionActivations)} dashboardEnabled={props.dashboardEnabled} accountAuthorized={props.accountAuthorized} availablePlugins={props.availablePlugins} busyAction={props.busyAction} onOpenProject={props.onOpenProject} onAssociateProject={props.onAssociateProject} onBuild={props.onBuild} onRefresh={props.onRefresh} onDevelopWithAi={props.onDevelopWithAi} onSubmit={async (kind, id, version) => {
               if (kind === 'expert' || kind === 'instruction') return props.onSubmit(kind, id, version);
               setAudienceRequest({ kind, id, version, name: selected.name, action: 'submit' });
             }} onEditAudience={(submissionId, version) => setAudienceRequest({ kind: selected.kind, id: selected.extensionId, version, name: selected.name, action: selected.submissions.some(item => item.value.id === submissionId && item.value.release_status === 'published') ? 'change' : 'update', submissionId })} onPublishInstruction={props.onPublishInstruction} onOpenFolder={props.onOpenFolder} onRequestRemove={setRemoveProject} onUpdateSource={props.onUpdateSource} onSetDistributionTargets={props.onSetDistributionTargets} onPublishDistribution={async (kind, id, version, expected) => {
@@ -664,7 +667,7 @@ function ProjectListItem({ project, activation, dashboardEnabled, busyAction, se
   </button>;
 }
 
-function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorized, availablePlugins, busyAction, onOpenProject, onAssociateProject, onBuild, onDevelopWithAi, onSubmit, onEditAudience, onPublishInstruction, onOpenFolder, onRequestRemove, onUpdateSource, onSetDistributionTargets, onPublishDistribution, onLoadCollaboration, onSearchCollaborators, onInviteCollaborator, onRemoveCollaborator }: {
+function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorized, availablePlugins, busyAction, onOpenProject, onAssociateProject, onBuild, onRefresh, onDevelopWithAi, onSubmit, onEditAudience, onPublishInstruction, onOpenFolder, onRequestRemove, onUpdateSource, onSetDistributionTargets, onPublishDistribution, onLoadCollaboration, onSearchCollaborators, onInviteCollaborator, onRemoveCollaborator }: {
   project: ProjectModel;
   activation?: ExtensionActivationReceipt;
   dashboardEnabled: boolean;
@@ -674,6 +677,7 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
   onOpenProject: () => Promise<void>;
   onAssociateProject: DevelopmentPageProps['onAssociateProject'];
   onBuild: DevelopmentPageProps['onBuild'];
+  onRefresh: DevelopmentPageProps['onRefresh'];
   onDevelopWithAi: DevelopmentPageProps['onDevelopWithAi'];
   onSubmit: DevelopmentPageProps['onSubmit'];
   onEditAudience: (submissionId: string, version: string) => void;
@@ -697,23 +701,21 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
   const dependencies = draftDependencies(draft, availablePlugins);
   const [activating, setActivating] = useState(false);
   const [activationMessage, setActivationMessage] = useState('');
-  const [activatedSha, setActivatedSha] = useState('');
   const candidateWorkspace = draft?.kind === 'workflow' ? draft.value.workspace_root || draft.value.source_root
     : draft?.kind === 'plugin' || draft?.kind === 'skill' ? draft.value.workspace_path : undefined;
-  const canActivate = Boolean(candidateWorkspace && draftIsActivated(draft) && draft
-    && activatedSha !== draft.value.candidate_sha256
-    && (!activation || !activationMatchesDraft(activation, draft)));
+  const canActivate = Boolean(candidateWorkspace && draftIsConfirmed(draft) && draft
+    && (activation?.status !== 'active' || !activationMatchesDraft(activation, draft)));
   const activateCandidate = async () => {
     if (!draft || !candidateWorkspace || activating) return;
     setActivating(true);
     setActivationMessage('');
     try {
-      await agentApi.activateExtensionCandidate(draft.kind, {
+      await enableLocalCandidate(agentApi, draft.kind, {
         id: project.extensionId, version: draftVersion(draft), workspace_root: candidateWorkspace,
         candidate_sha256: draft.value.candidate_sha256,
-      });
-      setActivatedSha(draft.value.candidate_sha256);
-      setActivationMessage('本机开发版已激活');
+      }, draft.kind === 'workflow' ? draft.value.source_root : candidateWorkspace);
+      setActivationMessage('本机开发版已启用');
+      onRefresh();
     } catch (error) {
       setActivationMessage(failureText(error, '本机开发版激活失败'));
     } finally {
@@ -733,7 +735,7 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
       <div className="development-detail-actions">
         {project.local?.workspace_available ? <>
           {/* 构建是最高频动作，放在第一位并保持主按钮；「打开目录」这类辅助动作收进 ⋯。 */}
-          <button type="button" className="btn btn-primary development-build-button" title={buildStage ? '正在构建项目' : '构建并生成测试制品'} aria-busy={Boolean(buildStage)} disabled={busy || Boolean(buildStage)} onClick={() => void buildProject()}>{buildStage ? <BusyIndicator size={15} /> : <Hammer size={15} />}{buildStage ? '构建中' : '构建'}</button>
+          <button type="button" className="btn btn-primary development-build-button" title={buildStage ? '正在构建项目' : supportsDevelopment(project.kind) ? '测试通过后自动启用本机开发版' : '构建并确认候选'} aria-busy={Boolean(buildStage)} disabled={busy || Boolean(buildStage)} onClick={() => void buildProject()}>{buildStage ? <BusyIndicator size={15} /> : <Hammer size={15} />}{buildStage ? '构建中' : supportsDevelopment(project.kind) ? '构建并启用' : '构建'}</button>
           <button className="btn" title="在这个项目目录里开一条 AI 会话" disabled={busy} onClick={() => onDevelopWithAi(project.local!)}><MessageCircle size={15} />用 AI 开发</button>
           <ActionMenu variant="icon" icon={<MoreHorizontal size={16} />} title={`${project.name} · 更多操作`} disabled={busy} panelWidth={196}>
             {close => <ActionMenuItem icon={<FolderOpen size={15} />} label="打开目录" onClick={() => { close(); onOpenFolder(project.local!.workspace_path); }} />}
@@ -752,7 +754,7 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
         {/* 源码目录拿不到时，本机残留的构建记录与当前代码已经对不上，展示它只会
             让人以为这个项目还有一份可用的测试制品；等内容源恢复后再显示。 */}
         {project.local?.workspace_available ? <section className="development-section"><h4>最近构建</h4>{draft ? <BuildSummary project={project} activation={activation} dashboardEnabled={dashboardEnabled} draft={draft} active={active} busy={busy} onSubmit={onSubmit} onPublishInstruction={onPublishInstruction} /> : <div className="development-empty-line"><span>尚未构建</span></div>}</section> : null}
-        {canActivate ? <button type="button" className="btn" disabled={busy || activating} onClick={() => void activateCandidate()}>{activating ? '正在激活…' : '激活本机开发版'}</button> : null}
+        {canActivate ? <button type="button" className="btn" disabled={busy || activating} onClick={() => void activateCandidate()}>{activating ? '正在激活…' : '重试启用开发版'}</button> : null}
         {activationMessage ? <p role="status">{activationMessage}</p> : null}
         <section className="development-section"><h4>依赖</h4>{dependencies.length ? <div className="development-dependency-list">{dependencies.map(item => <div key={item.id}><strong>{item.name}</strong><small>{item.required ? '必需' : '可选'}{item.version ? ` · ${item.version}` : ''}</small></div>)}</div> : <p className="muted">无依赖</p>}</section>
       </> : null}
@@ -767,6 +769,7 @@ function BuildProgress({ kind, stage }: { kind: ExtensionProjectKind; stage: Ext
   const stages: Array<{ id: ExtensionBuildStage; label: string }> = [
     { id: 'building', label: '构建' },
     { id: 'confirming', label: '测试候选' },
+    ...(supportsDevelopment(kind) ? [{ id: 'activating' as const, label: '启用' }] : []),
     { id: 'refreshing', label: '刷新' },
   ];
   const current = stages.findIndex(item => item.id === stage);
@@ -774,7 +777,7 @@ function BuildProgress({ kind, stage }: { kind: ExtensionProjectKind; stage: Ext
     ? '正在检查项目并生成版本'
     : stage === 'confirming'
       ? '正在测试并冻结不可变候选'
-      : '正在更新可用状态';
+      : stage === 'activating' ? '正在启用本机开发版' : '正在更新可用状态';
   return <div className="development-build-progress" role="status" aria-live="polite">
     <div className="development-build-progress-copy"><BusyIndicator size={16} /><div><strong>{message}</strong><small>请不要关闭应用</small></div></div>
     <ol>{stages.map((item, index) => <li key={item.id} className={index < current ? 'complete' : index === current ? 'active' : ''}><span>{index < current ? <CheckCircle2 size={12} /> : index + 1}</span>{item.label}</li>)}</ol>
@@ -856,23 +859,23 @@ function BuildSummary({ project, activation, dashboardEnabled, draft, active, bu
   const id = project.extensionId;
   const version = draftVersion(draft);
   const developmentActive = Boolean(activation && activationMatchesDraft(activation, draft));
-  const confirmed = Boolean((draft.value as { confirmed_at?: string | null }).confirmed_at);
+  const confirmed = draftIsConfirmed(draft);
   const developmentLabel = developmentActive
     ? activation?.status === 'partial' ? '开发版已激活 · 部分目标待验证' : '开发版已激活'
-    : '候选已确认 · 开发版未激活';
+    : !confirmed ? '候选待验证' : supportsDevelopment(project.kind) ? '候选已确认 · 开发版未启用' : '候选已确认';
   // 项目规则不进工作台审核：构建即生成并确认候选，收敛动作是发布到本机规则库。
   if (draft.kind === 'instruction') {
     const published = Boolean(draft.value.published_at);
     return <div className="development-build-summary"><div><span><CheckCircle2 size={16} /></span><div><strong>{published ? '已发布到本机规则库' : developmentLabel} · v{version}</strong><small>{formatStamp(draft.value.updated_at)} · SHA {shortSha(draft.value.candidate_sha256)}</small></div></div><ActivationFactStrip confirmed={confirmed} activation={activation} published={published} />{published ? <small>可在「AI 对话 → 项目规则」里选择并同步到客户端。</small> : <button className="btn btn-primary" disabled={busy} onClick={() => void onPublishInstruction(id, version)}><Send size={15} />发布到规则库</button>}</div>;
   }
   if (!dashboardEnabled) {
-    return <div className="development-build-summary"><div><span><CheckCircle2 size={16} /></span><div><strong>{developmentLabel} · v{version}</strong><small>{formatStamp(draft.value.updated_at)} · SHA {shortSha(draft.value.candidate_sha256)}</small></div></div><ActivationFactStrip confirmed={confirmed} activation={activation} /><small>{developmentActive ? `作用范围：${activation?.target.profile || '--'} · ${activation?.target.scope === 'workspace' ? '当前工作区' : activation?.target.deployment_id || '已有安装目标'}` : '候选已生成，但未找到与当前候选 SHA 匹配的本机开发激活记录。'}</small></div>;
+    return <div className="development-build-summary"><div><span><CheckCircle2 size={16} /></span><div><strong>{developmentLabel} · v{version}</strong><small>{formatStamp(draft.value.updated_at)} · SHA {shortSha(draft.value.candidate_sha256)}</small></div></div><ActivationFactStrip confirmed={confirmed} activation={activation} /><small>{developmentActive ? `作用范围：${activation?.target.profile || '--'} · ${activation?.target.scope === 'workspace' ? '当前工作区' : activation?.target.deployment_id || '已有安装目标'}` : supportsDevelopment(project.kind) ? '尚未启用当前候选，可重新构建或重试启用。' : '请在专家管理中选择需要使用的版本。'}</small></div>;
   }
   const published = active?.value.version === version && active.value.release_status === 'published';
   const submitted = buildMatchesSubmission(draft, active) || (project.kind === 'workflow' && Boolean(draft.value.submitted_at));
   const canSubmit = projectCanSubmit(project);
   const sourceReady = projectSourceReady(project);
-  return <div className="development-build-summary"><div><span><CheckCircle2 size={16} /></span><div><strong>{published ? '组织发布版' : submitted ? '工作台审核中' : developmentLabel} · v{version}</strong><small>{formatStamp(draft.value.updated_at)} · SHA {shortSha(draft.value.candidate_sha256)}</small></div></div><ActivationFactStrip confirmed={confirmed} activation={activation} published={published} submitted={submitted} />{published ? <small>该制品已发布并可供安装，请更新版本号后继续开发。</small> : submitted ? <Pill kind="warn">已提交，等待审核</Pill> : canSubmit && sourceReady ? <button className="btn btn-primary" disabled={busy} onClick={() => void onSubmit(project.kind, id, version)}><Send size={15} />{active ? '更新提交' : '提交审核'}</button> : <small>{project.kind === 'workflow' ? (draft.kind === 'workflow' && draft.value.lock ? '开发版已激活；需要发布时可提交审核' : '工作流还未完成检查') : sourceReady ? '当前账号不能提交审核' : '未能读取代码版本，请确认项目位于 Git 仓库中'}</small>}</div>;
+  return <div className="development-build-summary"><div><span><CheckCircle2 size={16} /></span><div><strong>{published ? '组织发布版' : submitted ? '工作台审核中' : developmentLabel} · v{version}</strong><small>{formatStamp(draft.value.updated_at)} · SHA {shortSha(draft.value.candidate_sha256)}</small></div></div><ActivationFactStrip confirmed={confirmed} activation={activation} published={published} submitted={submitted} />{published ? <small>该制品已发布并可供安装，请更新版本号后继续开发。</small> : submitted ? <Pill kind="warn">已提交，等待审核</Pill> : canSubmit && sourceReady ? <button className="btn btn-primary" disabled={busy} onClick={() => void onSubmit(project.kind, id, version)}><Send size={15} />{active ? '更新提交' : '提交审核'}</button> : <small>{project.kind === 'workflow' ? (draft.kind === 'workflow' && draft.value.lock ? '工作流已通过检查，可按需提交审核' : '工作流还未完成检查') : sourceReady ? '当前账号不能提交审核' : '未能读取代码版本，请确认项目位于 Git 仓库中'}</small>}</div>;
 }
 
 function ActivationFactStrip({ confirmed, activation, published = false, submitted = false }: { confirmed: boolean; activation?: ExtensionActivationReceipt; published?: boolean; submitted?: boolean }) {
@@ -1180,11 +1183,13 @@ function projectSourceReady(project: ProjectModel) {
 }
 function projectUpdatedAt(project: ProjectModel) { const values = [project.local?.updated_at || '', project.remote?.updated_at || '', ...project.drafts.map(item => item.value.updated_at), ...project.submissions.map(item => item.value.updated_at)].sort(); return values[values.length - 1] || ''; }
 
-/// 工作区增量构建默认补哪些项目：从未构建，或当前版本和最近构建版本不一致。
-function projectNeedsBuild(project: ProjectModel) {
+function projectNeedsBuild(project: ProjectModel, activations: ExtensionActivationReceipt[]) {
   if (!project.local?.workspace_available) return false;
   const draft = currentDraft(project);
-  return !draft || draftVersion(draft) !== project.local.version;
+  if (!draft || draftVersion(draft) !== project.local.version || !draftIsConfirmed(draft)) return true;
+  if (!supportsDevelopment(project.kind)) return false;
+  const receipt = activationForProject(project, activations);
+  return receipt?.status !== 'active' || !activationMatchesDraft(receipt, draft);
 }
 
 function projectState(project: ProjectModel, dashboardEnabled: boolean, draft?: DraftRef, submission?: SubmissionRef, activation?: ExtensionActivationReceipt): { label: string; tone: 'success' | 'warn' | 'danger' | 'neutral' } {
@@ -1194,12 +1199,14 @@ function projectState(project: ProjectModel, dashboardEnabled: boolean, draft?: 
   // 「未构建」既准确又指出了下一步动作。
   if (!draft || draftVersion(draft) !== project.local.version) return { label: '未构建', tone: 'neutral' };
   // 候选与本机启用是两件事：确认那一步没过时要说清，否则用户以为本地已经能用。
-  if (!dashboardEnabled) {
+  if (!draftIsConfirmed(draft)) return { label: '待验证', tone: 'warn' };
+  if (supportsDevelopment(project.kind)) {
     if (!activation || !activationMatchesDraft(activation, draft)) return { label: '已构建·未激活', tone: 'warn' };
     return activation.status === 'partial'
       ? { label: '部分激活', tone: 'warn' }
       : { label: '开发版已激活', tone: 'success' };
   }
+  if (!dashboardEnabled) return { label: '已确认', tone: 'success' };
   if (draft) {
     const currentRelease = project.submissions.find(item => item.value.version === draftVersion(draft) && item.value.release_status === 'published');
     if (currentRelease) return submissionStatus(currentRelease);
@@ -1210,7 +1217,12 @@ function projectState(project: ProjectModel, dashboardEnabled: boolean, draft?: 
 
 function activationForProject(project: ProjectModel, activations: ExtensionActivationReceipt[]) {
   if (!project.local) return undefined;
-  const workspace = normalizeFsPath(project.local.workspace_path);
+  const source = normalizeFsPath(project.local.workspace_path);
+  const draft = currentDraft(project);
+  // MCP 聚合仓构建的插件和技能绑定仓库根，工作流收据绑定源码目录。
+  const bound = draft?.kind === 'plugin' || draft?.kind === 'skill' ? draft.value.workspace_path : undefined;
+  const workspace = bound ? normalizeFsPath(bound) : source;
+  if (workspace !== source && !source.startsWith(workspace + '/')) return undefined;
   return activations.find(item =>
     item.kind === project.kind
     && item.extension_id === project.extensionId
@@ -1220,7 +1232,9 @@ function activationForProject(project: ProjectModel, activations: ExtensionActiv
 
 function activationMatchesDraft(activation: ExtensionActivationReceipt, draft: DraftRef) {
   const draftSha = String(draft.value.candidate_sha256 || '').replace(/^sha256:/i, '').toLowerCase();
-  return Boolean(draftSha) && activation.candidate_sha256.toLowerCase() === draftSha;
+  return Boolean(draftSha) && activation.version === draftVersion(draft)
+    && (activation.status === 'active' || activation.status === 'partial')
+    && activation.candidate_sha256.toLowerCase() === draftSha;
 }
 
 function submissionStatus(submission: SubmissionRef): { label: string; tone: 'success' | 'warn' | 'danger' | 'neutral' } {
@@ -1240,7 +1254,7 @@ function retryableFailure(message: string): boolean {
 }
 
 /// 候选建出来 ≠ 本机已经能用了：试运行 + 确认那一步失败时，只报「已构建」会误导。
-function draftIsActivated(draft: DraftRef | undefined): boolean {
+function draftIsConfirmed(draft: DraftRef | undefined): boolean {
   if (!draft) return false;
   if (draft.kind === 'workflow') return draft.value.state === 'confirmed' || draft.value.state === 'submitted';
   return Boolean(draft.value.confirmed_at);
@@ -1405,13 +1419,6 @@ function looksLikeLocalPath(value: string) {
   return /^[a-z]:[\\/]/i.test(value) || value.includes('\\\\');
 }
 
-function normalizeFsPath(value: string) {
-  let normalized = value.trim().replace(/\\/g, '/');
-  // Windows canonicalize() returns extended-length paths. The backend uses
-  // the same normalization when it keys activation receipts and workspaces.
-  normalized = normalized.replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, '');
-  return normalized.replace(/\/+$/, '').toLowerCase();
-}
 
 /// 列表副行只保留「类型 + 版本」：类型已由左侧图标表达，完整信息在悬停提示里。
 /**

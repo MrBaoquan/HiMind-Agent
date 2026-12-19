@@ -1,6 +1,8 @@
 import { FileCode2, Folder, Maximize2, MessageSquare, Minimize2, PanelRight, PanelsTopLeft, Plus, Terminal, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
+import { SnapshotReview } from './SnapshotReview';
+import { BranchReview } from './BranchReview';
 import { managedSessions } from '../services/managedSessions';
 import { agentApi, type PluginItem } from '../services/agentApi';
 import { WorkspaceDocument, WorkspaceFiles, WorkspaceGitReview } from './ConversationWorkspaceFiles';
@@ -37,7 +39,7 @@ export type ConversationWorkspaceState = {
   expandedDirectories?: string[];
   directoryTarget?: string;
   documentLocation?: ConversationResourceTarget;
-  changeSource?: 'turn' | 'workspace';
+  changeSource?: 'turn' | 'workspace' | 'session' | 'branch';
   gitPath?: string;
   terminalId?: string;
   browserTabs?: Record<string, WorkspaceBrowserState>;
@@ -68,13 +70,14 @@ export function workspacePanelTitle(tab: ConversationWorkspaceTab | null) {
 
 const isBrowser = (tab: ConversationWorkspaceTab | null) => tab === 'browser' || tab?.startsWith('browser:');
 
-export function ConversationWorkspace({ id, titleId, state, onStateChange, results, turn, workspaceRoot, expanded, onExpand, onClose, onReference, resources, onOpenWorkflowRun, diffComments, browserJump, controlledBrowserSession, onBrowserAttach, onBrowserComment, sideChatTitles, renderSideChat }: {
+export function ConversationWorkspace({ id, titleId, snapshotSession, state, onStateChange, results, turn, workspaceRoot, expanded, onExpand, onClose, onReference, resources, onOpenWorkflowRun, diffComments, browserJump, controlledBrowserSession, onBrowserAttach, onBrowserComment, sideChatTitles, renderSideChat }: {
   id: string;
   titleId: string;
   state: ConversationWorkspaceState;
   onStateChange: (state: ConversationWorkspaceState) => void;
   results: ManagedConversationResult[];
   turn?: string;
+  snapshotSession?: string;
   workspaceRoot?: string;
   expanded: boolean;
   onExpand?: () => void;
@@ -91,6 +94,7 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
   renderSideChat: (sessionId: string) => ReactNode;
 }) {
   const root = useRef<HTMLElement>(null);
+  const positions = useRef(new Map<string, { top: number; left: number }>());
   const { active, tabs } = state;
   const paneId = id + '-pane';
   const tabId = (tab: ConversationWorkspaceTab) => id + '-' + encodeURIComponent(tab);
@@ -144,8 +148,8 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
   const selection = (category === 'artifact' ? state.artifact : state.change) ?? candidates[candidates.length - 1];
   const changeSource = state.changeSource ?? (selection || !workspaceRoot ? 'turn' : 'workspace');
   const filePath = active?.startsWith('file:') ? active.slice(5) : undefined;
-  const openFile = (path: string) => onStateChange({
-    ...activateWorkspaceTab(state, `file:${path}`), documentLocation: undefined,
+  const openFile = (path: string, line?: number) => onStateChange({
+    ...activateWorkspaceTab(state, `file:${path}`), documentLocation: line ? { path, line } : undefined,
   });
   const expandedDirectories = state.expandedDirectories ?? [];
   const [previewPlugins, setPreviewPlugins] = useState<PluginItem[]>([]);
@@ -175,10 +179,18 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
     return tools[tab as Tool].label;
   }
   const sourceControls = active === 'changes' && workspaceRoot ? <div className="conversation-workspace-change-sources" role="group" aria-label="变更来源">
+    <select aria-label="选择变更来源" value={changeSource} onChange={e => onStateChange({ ...state, changeSource: e.target.value as typeof changeSource })}>
+      <option value="turn">本轮</option><option value="workspace">工作区变更</option>
+      {snapshotSession && <option value="session">会话快照</option>}<option value="branch">分支比较</option>
+    </select>
     <button type="button" className="btn" aria-pressed={changeSource === 'turn'}
       onClick={() => onStateChange({ ...state, changeSource: 'turn' })}>轮次变更</button>
     <button type="button" className="btn" aria-pressed={changeSource === 'workspace'}
       onClick={() => onStateChange({ ...state, changeSource: 'workspace' })}>工作区变更</button>
+    {snapshotSession && <button type="button" className="btn" aria-pressed={changeSource === 'session'}
+      onClick={() => onStateChange({ ...state, changeSource: 'session' })}>会话快照</button>}
+    <button type="button" className="btn" aria-pressed={changeSource === 'branch'}
+      onClick={() => onStateChange({ ...state, changeSource: 'branch' })}>分支比较</button>
   </div> : undefined;
   return <section ref={root} className="conversation-result-panel" id={id} aria-labelledby={titleId}>
     <h3 id={titleId} className="sr-only" tabIndex={-1} data-initial-focus>{workspacePanelTitle(active)}</h3>
@@ -212,8 +224,11 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
         <h3>打开工具</h3>
         <div>{shortcuts.map(({ tab, icon: Icon, label }) => <button key={tab} type="button" className="btn" onClick={() => openTool(tab)}><Icon size={15} />{label}</button>)}</div>
       </div> : null}
-      {changeSource === 'workspace' || !selection ? sourceControls : null}
-      {active === 'changes' && changeSource === 'workspace' && workspaceRoot ? <WorkspaceGitReview
+      {changeSource !== 'turn' || !selection ? sourceControls : null}
+      {active === 'changes' && changeSource === 'session' && workspaceRoot && snapshotSession && <SnapshotReview
+        key={JSON.stringify([snapshotSession, workspaceRoot])} session={snapshotSession} workspace={workspaceRoot} idle={!!onReference} />}
+      {active === 'changes' && changeSource === 'branch' && workspaceRoot && <BranchReview key={workspaceRoot} workspace={workspaceRoot} />}
+      {active === 'changes' && changeSource === 'workspace' && workspaceRoot ? <WorkspaceGitReview key={workspaceRoot}
         workspace={workspaceRoot} selectedPath={state.gitPath} onOpen={openFile} onReference={onReference} diffComments={diffComments}
         onSelectPath={gitPath => onStateChange({ ...state, gitPath })} /> : null}
       {active === 'artifact' || (active === 'changes' && (changeSource === 'turn' || !workspaceRoot)) ? selection ? <ManagedConversationReviewPanel
@@ -222,10 +237,11 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
         onSelectFile={fileIndex => onStateChange({ ...state, fileIndex })}
         resources={resources} onOpenWorkflowRun={onOpenWorkflowRun} diffComments={diffComments} />
         : <div className="conversation-workspace-empty"><FileCode2 size={21} /><strong>{active === 'artifact' ? '暂无工作流产物' : '当前轮次没有变更记录'}</strong></div> : null}
-      {active === 'files' && workspaceRoot ? <WorkspaceFiles workspace={workspaceRoot} expanded={expandedDirectories} target={state.directoryTarget} onOpen={openFile}
+      {active === 'files' && workspaceRoot ? <WorkspaceFiles key={workspaceRoot} workspace={workspaceRoot} expanded={expandedDirectories} target={state.directoryTarget} onOpen={openFile} onReference={onReference}
+        onReview={gitPath => onStateChange({ ...activateWorkspaceTab(state, 'changes'), changeSource: 'workspace', gitPath })}
         onToggle={path => onStateChange({ ...state, expandedDirectories: expandedDirectories.includes(path)
           ? expandedDirectories.filter(entry => entry !== path) : [...expandedDirectories, path] })} /> : null}
-      {filePath && workspaceRoot ? <WorkspaceDocument key={filePath} workspace={workspaceRoot} path={filePath}
+      {filePath && workspaceRoot ? <WorkspaceDocument positions={positions.current} key={filePath} workspace={workspaceRoot} path={filePath}
         location={state.documentLocation?.path === filePath ? state.documentLocation : undefined} onReference={onReference} /> : null}
       {(filePath || active === 'files') && !workspaceRoot ? <p className="conversation-workspace-notice">请先选择一个工作区。</p> : null}
       {active && isBrowser(active) ? <WorkspaceBrowser key={active} state={state.browserTabs?.[active] ?? emptyWorkspaceBrowser}

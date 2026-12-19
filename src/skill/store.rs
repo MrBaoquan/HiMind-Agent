@@ -69,6 +69,9 @@ pub(crate) struct SkillStore {
 
 impl SkillStore {
     pub(crate) fn new() -> Self {
+        if let Some(root) = super::target::resolve_candidate_root() {
+            return Self::with_root(root.join("store"));
+        }
         #[cfg(not(test))]
         let agent_home = crate::store::paths::agent_home();
         // Tests run in parallel inside one process. Each test thread gets one

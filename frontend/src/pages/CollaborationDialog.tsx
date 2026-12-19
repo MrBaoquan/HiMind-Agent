@@ -11,7 +11,7 @@ export function CollaborationDialog({ titleId, onClose, children, className }: {
     return () => { dialog?.close(); if (trigger?.isConnected) trigger.focus(); };
   }, []);
   return createPortal(<dialog ref={ref} className={className ? 'collaboration-modal ' + className : 'collaboration-modal'} aria-labelledby={titleId} aria-modal="true"
-    onCancel={event => { event.preventDefault(); onClose(); }}
+    onCancel={event => { event.preventDefault(); event.stopPropagation(); onClose(); }}
     onKeyDown={event => {
       if (event.key !== 'Tab') return;
       const dialog = event.currentTarget;

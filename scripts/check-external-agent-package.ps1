@@ -7,7 +7,7 @@ $repository = Split-Path -Parent $PSScriptRoot
 if (-not $FixtureRoot) { $FixtureRoot = Join-Path $repository 'target/external-package-tests' }
 $fixture = Assert-BuildPath (Join-Path $FixtureRoot ([Guid]::NewGuid().ToString('N'))) -Within $FixtureRoot
 $source = Join-Path $fixture 'source with spaces'
-foreach ($directory in @('scripts','installer','icons','contracts/business-integration/v1','target/release')) {
+foreach ($directory in @('scripts','installer','icons','frontend/public/brand','contracts/business-integration/v1','target/release')) {
     [IO.Directory]::CreateDirectory((Join-Path $source $directory)) | Out-Null
 }
 foreach ($name in @('package.ps1','build-pipeline.ps1','build-support.ps1','build-python.ps1','verification-plan.ps1','build-installer.ps1','verify-agent-release-pair.ps1','sign-artifact.ps1','sign-windows-artifact.ps1','repair-storage.ps1')) {
@@ -17,7 +17,9 @@ foreach ($name in @('himind-agent.nsi','generate-installer-assets.ps1')) {
     Copy-Item -LiteralPath (Join-Path $repository "installer/$name") -Destination (Join-Path $source "installer/$name")
 }
 Copy-Item -LiteralPath (Join-Path $repository 'contracts/business-integration/v1/catalog.schema.json') -Destination (Join-Path $source 'contracts/business-integration/v1/catalog.schema.json')
-Copy-Item -LiteralPath (Join-Path $repository 'icons/himind-app.png') -Destination (Join-Path $source 'icons/himind-app.png')
+foreach ($file in @('icons/himind-app.png','icons/icon.ico','frontend/public/brand/himind-lockup-horizontal.png')) {
+    Copy-Item -LiteralPath (Join-Path $repository $file) -Destination (Join-Path $source $file)
+}
 [IO.File]::WriteAllText((Join-Path $source 'Cargo.toml'), "[package]`nname = `"himind-agent`"`nversion = `"0.0.0`"`n")
 # PE-shaped fixture inputs exercise the real packaging/subsystem gates. They are
 # never launched. The optional VSIX is a small fixture, not an extension build.

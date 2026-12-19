@@ -1165,10 +1165,6 @@ fn uninstall_client_ids(record: &SkillRecord) -> Vec<String> {
     clients
 }
 
-pub(crate) fn uninstall_client_ids_for_record(record: &SkillRecord) -> Vec<String> {
-    uninstall_client_ids(record)
-}
-
 pub(crate) fn capability_facts_from_gateway(
     options: &crate::Options,
     worker_status: Arc<Mutex<LocalWorkerStatus>>,
