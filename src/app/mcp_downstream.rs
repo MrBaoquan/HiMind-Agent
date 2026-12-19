@@ -30,6 +30,7 @@ pub(crate) struct DownstreamCapabilityScan {
 /// 再试一次只会让用户多等几秒，所以直接抛给模型。
 enum ToolCallFailure {
     Transport(Box<dyn Error>),
+    OutcomeUnknown(Box<dyn Error>),
     Tool(String),
 }
 
@@ -200,6 +201,10 @@ impl DownstreamMcpManager {
                 Ok(result) => return Ok(result),
                 // 工具已经收到请求并给出了错误，重试没有意义。
                 Err(ToolCallFailure::Tool(message)) => return Err(message.into()),
+                Err(ToolCallFailure::OutcomeUnknown(error)) => {
+                    self.drop_session(&server.stable_id)?;
+                    return Err(format!("downstream_result_unknown: {} / {tool_name}; check status before retry: {error}",server.stable_id).into());
+                }
                 Err(ToolCallFailure::Transport(error)) => {
                     last_error = Some(error);
                     self.drop_session(&server.stable_id)?;
@@ -234,7 +239,7 @@ impl DownstreamMcpManager {
                 json!({ "name": tool_name, "arguments": input.clone() }),
             )
         }
-        .map_err(ToolCallFailure::Transport)?;
+        .map_err(ToolCallFailure::OutcomeUnknown)?;
         if let Some(error) = response.get("error") {
             return Err(ToolCallFailure::Tool(format!(
                 "downstream_tool_failed: {error}"
